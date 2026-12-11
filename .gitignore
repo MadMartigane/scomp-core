@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Local data and configuration
+*.db
+*.db-wal
+*.db-shm
+/scomp.toml
+/data/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
