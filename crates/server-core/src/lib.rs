@@ -1,0 +1,332 @@
+//! Scomp Core: a standalone MCP server forwarding questions to an ACP harness.
+#![forbid(unsafe_code)]
+
+pub mod config;
+mod mcp;
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use rmcp::ServiceExt;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use scomp_acp_bridge::{AcpHarness, AcpHarnessConfig, Harness, HttpMcpServer};
+use scomp_admin_api::{AdminError, AdminState};
+use scomp_storage::{Store, StoreError};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use config::{Config, ConfigError};
+use mcp::assistant::AssistantServer;
+use mcp::auth::require_api_token;
+use mcp::memory::{self, InternalMcp};
+
+const TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const AGENTS_FILE: &str = "AGENTS.md";
+const LOG_ENV: &str = "SCOMP_LOG";
+const CONFIG_FLAG: &str = "--config";
+const EXIT_FAILURE: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const USAGE: &str = "\
+Usage: scomp-core [--config <path>] <command>
+
+Commands:
+  serve          Serve MCP over Streamable HTTP and the admin UI
+  stdio          Serve MCP over stdio
+  hash-password  Read a password on stdin and print its Argon2 hash
+";
+
+/// Errors that stop the server.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("storage error: {0}")]
+    Store(#[from] StoreError),
+    #[error("admin error: {0}")]
+    Admin(#[from] AdminError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("MCP server error: {0}")]
+    Mcp(String),
+}
+
+type ServerTask = JoinHandle<std::io::Result<()>>;
+
+/// A running `serve` instance.
+pub struct Running {
+    pub mcp_addr: SocketAddr,
+    pub admin_addr: SocketAddr,
+    cancel: CancellationToken,
+    harness: Arc<dyn Harness>,
+    tasks: Vec<ServerTask>,
+}
+
+impl Running {
+    /// Stops the harness and every server, waiting up to 5 s for each task.
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
+        self.harness.shutdown().await;
+        for task in self.tasks {
+            await_task(task).await;
+        }
+    }
+}
+
+async fn await_task(task: ServerTask) {
+    match tokio::time::timeout(TASK_SHUTDOWN_TIMEOUT, task).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => tracing::error!("server task failed: {error}"),
+        Ok(Err(error)) => tracing::error!("server task panicked: {error}"),
+        Err(_) => tracing::warn!("server task did not stop within the shutdown timeout"),
+    }
+}
+
+/// Everything both transports share: store, harness, internal MCP server.
+struct Core {
+    store: Store,
+    harness: Arc<dyn Harness>,
+    server: AssistantServer,
+    internal_task: ServerTask,
+    cancel: CancellationToken,
+}
+
+async fn setup(config: &Config) -> Result<Core, RunError> {
+    let store = Store::open(&config.database)?;
+    let workdir = config
+        .assistant
+        .workdir
+        .canonicalize()
+        .map_err(|_| ConfigError::Invalid {
+            name: "assistant.workdir".to_owned(),
+            message: format!("{} does not exist", config.assistant.workdir.display()),
+        })?;
+    if !workdir.join(AGENTS_FILE).exists() {
+        tracing::warn!("{} has no {AGENTS_FILE}", workdir.display());
+    }
+
+    let cancel = CancellationToken::new();
+    let InternalMcp { url, token, task } = memory::start(store.clone(), cancel.clone()).await?;
+
+    let harness_config = &config.harnesses[&config.default_harness];
+    let harness: Arc<dyn Harness> = Arc::new(AcpHarness::new(AcpHarnessConfig {
+        command: harness_config.command.clone(),
+        args: harness_config.args.clone(),
+        env: harness_config.env.clone(),
+        workdir,
+        turn_timeout: Duration::from_secs(config.assistant.turn_timeout_secs),
+        permission_default: config.assistant.permission_default,
+        mcp_servers: vec![HttpMcpServer {
+            name: mcp::MEMORY_SERVER_NAME.to_owned(),
+            url,
+            headers: vec![("Authorization".to_owned(), format!("Bearer {token}"))],
+        }],
+    }));
+    let server = AssistantServer::new(
+        Arc::clone(&harness),
+        Arc::from(config.default_harness.as_str()),
+        store.clone(),
+    );
+    Ok(Core {
+        store,
+        harness,
+        server,
+        internal_task: task,
+        cancel,
+    })
+}
+
+fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+    })
+}
+
+/// Starts the Streamable HTTP MCP endpoint and the admin server.
+pub async fn start_serve(config: Config) -> Result<Running, RunError> {
+    let core = setup(&config).await?;
+    let Config { http, admin, .. } = config;
+
+    let server = core.server;
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_allowed_hosts(http.allowed_hosts)
+            .with_allowed_origins(http.allowed_origins)
+            .enforce_origin_validation()
+            .with_cancellation_token(core.cancel.child_token()),
+    );
+    let mcp_router =
+        Router::new()
+            .route_service("/mcp", service)
+            .layer(axum::middleware::from_fn_with_state(
+                core.store.clone(),
+                require_api_token,
+            ));
+    let mcp_listener = TcpListener::bind(http.bind).await?;
+    let mcp_addr = mcp_listener.local_addr()?;
+
+    let admin_router = scomp_admin_api::router(AdminState::new(core.store, admin.password_hash)?);
+    let admin_listener = TcpListener::bind(admin.bind).await?;
+    let admin_addr = admin_listener.local_addr()?;
+
+    let tasks = vec![
+        core.internal_task,
+        spawn_server(mcp_listener, mcp_router, core.cancel.clone()),
+        spawn_server(admin_listener, admin_router, core.cancel.clone()),
+    ];
+    Ok(Running {
+        mcp_addr,
+        admin_addr,
+        cancel: core.cancel,
+        harness: core.harness,
+        tasks,
+    })
+}
+
+/// Serves MCP over stdin/stdout until stdin closes.
+pub async fn run_stdio(config: Config) -> Result<(), RunError> {
+    let core = setup(&config).await?;
+    let outcome = async {
+        let running = core
+            .server
+            .serve(rmcp::transport::stdio())
+            .await
+            .map_err(|error| RunError::Mcp(error.to_string()))?;
+        running
+            .waiting()
+            .await
+            .map_err(|error| RunError::Mcp(error.to_string()))?;
+        Ok(())
+    }
+    .await;
+    core.cancel.cancel();
+    core.harness.shutdown().await;
+    await_task(core.internal_task).await;
+    outcome
+}
+
+enum Command {
+    Serve,
+    Stdio,
+    HashPassword,
+}
+
+enum Invocation {
+    Help,
+    Version,
+    Run {
+        config: Option<PathBuf>,
+        command: Command,
+    },
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
+    let mut args = args.into_iter();
+    let mut config = None;
+    let mut command = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Some(Invocation::Help),
+            "-V" | "--version" => return Some(Invocation::Version),
+            CONFIG_FLAG => config = Some(PathBuf::from(args.next()?)),
+            "serve" if command.is_none() => command = Some(Command::Serve),
+            "stdio" if command.is_none() => command = Some(Command::Stdio),
+            "hash-password" if command.is_none() => command = Some(Command::HashPassword),
+            _ => return None,
+        }
+    }
+    command.map(|command| Invocation::Run { config, command })
+}
+
+fn init_logging() {
+    let level = std::env::var(LOG_ENV)
+        .ok()
+        .and_then(|value| value.parse::<tracing::Level>().ok())
+        .unwrap_or(tracing::Level::INFO);
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(level)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+}
+
+fn read_password() -> Result<String, RunError> {
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let password = line.trim_end_matches(['\n', '\r']);
+    if password.is_empty() {
+        return Err(RunError::Admin(AdminError::Hash(
+            "the password must not be empty".to_owned(),
+        )));
+    }
+    Ok(password.to_owned())
+}
+
+fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunError> {
+    if matches!(command, Command::HashPassword) {
+        let hash = scomp_admin_api::hash_password(&read_password()?)?;
+        writeln!(std::io::stdout(), "{hash}")?;
+        return Ok(());
+    }
+    let config = config::load(config_path.as_deref(), &|name| std::env::var(name).ok())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        match command {
+            Command::Stdio => run_stdio(config).await,
+            Command::Serve => {
+                let running = start_serve(config).await?;
+                tracing::info!("MCP endpoint http://{}/mcp", running.mcp_addr);
+                tracing::info!("admin UI http://{}/", running.admin_addr);
+                tokio::signal::ctrl_c().await?;
+                running.shutdown().await;
+                Ok(())
+            }
+            Command::HashPassword => Ok(()),
+        }
+    })
+}
+
+/// Entry point of the `scomp-core` binary.
+pub fn main_entry() -> ExitCode {
+    let Some(invocation) = parse_args(std::env::args().skip(1)) else {
+        let _ = write!(std::io::stderr(), "{USAGE}");
+        return ExitCode::from(EXIT_USAGE);
+    };
+    match invocation {
+        Invocation::Help => {
+            let _ = write!(std::io::stdout(), "{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Invocation::Version => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "scomp-core {}",
+                env!("CARGO_PKG_VERSION")
+            );
+            ExitCode::SUCCESS
+        }
+        Invocation::Run { config, command } => {
+            init_logging();
+            match execute(config, command) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "scomp-core: error: {error}");
+                    ExitCode::from(EXIT_FAILURE)
+                }
+            }
+        }
+    }
+}

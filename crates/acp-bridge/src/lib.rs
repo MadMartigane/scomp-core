@@ -1,0 +1,127 @@
+//! Bridge between Scomp Core and an agent harness driven over ACP.
+
+#![forbid(unsafe_code)]
+
+mod acp;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::str::FromStr;
+
+use serde::Deserialize;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub use acp::{AcpHarness, AcpHarnessConfig, HttpMcpServer};
+
+/// A boxed, sendable future, so that [`Harness`] stays object-safe.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One question put to the harness.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    /// The harness session to continue; `None` opens a new session.
+    pub session_id: Option<String>,
+    /// The question, sent unchanged as one text block.
+    pub question: String,
+}
+
+/// The harness answer to a [`Turn`].
+#[derive(Debug, Clone)]
+pub struct TurnOutcome {
+    pub session_id: String,
+    pub answer: String,
+}
+
+/// What the harness is doing while a turn runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Message,
+    Thought,
+    ToolCall,
+    Other,
+}
+
+impl Progress {
+    /// A short human-readable description of the activity.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Message => "writing answer",
+            Self::Thought => "thinking",
+            Self::ToolCall => "using tools",
+            Self::Other => "working",
+        }
+    }
+}
+
+/// Default answer to the harness `session/request_permission`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionDefault {
+    #[default]
+    Reject,
+    Allow,
+}
+
+impl FromStr for PermissionDefault {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "reject" => Ok(Self::Reject),
+            "allow" => Ok(Self::Allow),
+            other => Err(format!(
+                "invalid permission default \"{other}\", expected \"reject\" or \"allow\""
+            )),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HarnessError {
+    #[error("failed to start harness \"{command}\": {reason}")]
+    Spawn { command: String, reason: String },
+    #[error("harness protocol error: {0}")]
+    Protocol(String),
+    #[error("a turn is already running in this conversation")]
+    Busy,
+    #[error("the harness can neither resume nor load a session")]
+    ResumeUnsupported,
+    #[error("turn timed out after {0}s and was cancelled")]
+    TimedOut(u64),
+    #[error("the turn was cancelled by the harness")]
+    Cancelled,
+    #[error("the harness refused to answer")]
+    Refused,
+}
+
+/// An agent harness able to answer questions; the seam that keeps other
+/// harness kinds possible without touching routing.
+pub trait Harness: Send + Sync {
+    fn ask<'a>(
+        &'a self,
+        turn: Turn,
+        progress: UnboundedSender<Progress>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, HarnessError>>;
+
+    fn shutdown(&self) -> BoxFuture<'_, ()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_default_parses_exact_values() {
+        assert_eq!(
+            "allow".parse::<PermissionDefault>(),
+            Ok(PermissionDefault::Allow)
+        );
+        assert!("yes".parse::<PermissionDefault>().is_err());
+    }
+
+    #[test]
+    fn harness_is_object_safe() {
+        fn _accepts(_: std::sync::Arc<dyn Harness>) {}
+    }
+}

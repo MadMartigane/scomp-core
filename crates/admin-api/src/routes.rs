@@ -1,0 +1,145 @@
+//! JSON API: tokens, memory and conversations.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
+
+use crate::{AdminState, auth};
+
+const TOKEN_NAME_MAX_CHARS: usize = 64;
+
+/// Error answered as `{"error": "<message>"}`.
+pub(crate) struct ApiError {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl ApiError {
+    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+
+    pub(crate) fn internal(message: &'static str) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(error: StoreError) -> Self {
+        tracing::error!(%error, "store operation failed");
+        Self::internal("internal error")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NewToken {
+    name: String,
+}
+
+#[derive(serde::Serialize)]
+struct IssuedToken {
+    token: ApiToken,
+    secret: String,
+}
+
+impl From<(ApiToken, String)> for IssuedToken {
+    fn from((token, secret): (ApiToken, String)) -> Self {
+        Self { token, secret }
+    }
+}
+
+fn token_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "token not found or revoked")
+}
+
+async fn list_tokens(State(state): State<AdminState>) -> Result<Json<Vec<ApiToken>>, ApiError> {
+    Ok(Json(state.store.token_list()?))
+}
+
+async fn create_token(
+    State(state): State<AdminState>,
+    Json(body): Json<NewToken>,
+) -> Result<(StatusCode, Json<IssuedToken>), ApiError> {
+    let name = body.name.trim();
+    if !(1..=TOKEN_NAME_MAX_CHARS).contains(&name.chars().count()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name must be 1 to 64 characters",
+        ));
+    }
+    let issued = state.store.token_create(name)?;
+    Ok((StatusCode::CREATED, Json(issued.into())))
+}
+
+async fn rotate_token(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+) -> Result<Json<IssuedToken>, ApiError> {
+    let issued = state.store.token_rotate(id)?.ok_or_else(token_not_found)?;
+    Ok(Json(issued.into()))
+}
+
+async fn revoke_token(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    if state.store.token_revoke(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(token_not_found())
+    }
+}
+
+async fn list_memory(State(state): State<AdminState>) -> Result<Json<Vec<MemoryEntry>>, ApiError> {
+    Ok(Json(state.store.memory_list(GLOBAL_SECTOR, None)?))
+}
+
+async fn list_conversations(
+    State(state): State<AdminState>,
+) -> Result<Json<Vec<Conversation>>, ApiError> {
+    Ok(Json(state.store.conversation_list()?))
+}
+
+async fn no_store(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// All `/api/*` routes; everything except login requires a session.
+pub(crate) fn api(state: AdminState) -> Router {
+    let protected = Router::new()
+        .route("/api/logout", post(auth::logout))
+        .route("/api/session", get(auth::session))
+        .route("/api/tokens", get(list_tokens).post(create_token))
+        .route("/api/tokens/{id}/rotate", post(rotate_token))
+        .route("/api/tokens/{id}/revoke", post(revoke_token))
+        .route("/api/memory", get(list_memory))
+        .route("/api/conversations", get(list_conversations))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_session,
+        ));
+    Router::new()
+        .route("/api/login", post(auth::login))
+        .merge(protected)
+        .layer(middleware::from_fn(no_store))
+        .with_state(state)
+}

@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/MadMartigane/scomp-core"
+publish = false
+
+[workspace.dependencies]
+scomp-storage = { path = "crates/storage" }
+scomp-acp-bridge = { path = "crates/acp-bridge" }
+scomp-admin-api = { path = "crates/admin-api" }
+scomp-core = { path = "crates/server-core" }
+agent-client-protocol = "5.8.0"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+getrandom = "0.4.4"
+js-sys = "0.3.107"
+reqwest = { version = "0.13.5", default-features = false }
+rmcp = { version = "3.13.0", default-features = false }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+rust-embed = "8.14.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+tokio-util = "0.7.20"
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
+tower = "0.5.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-cli-support = "=0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = "0.3.107"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release.package.scomp-admin-ui]
+opt-level = "z"
+
+[profile.dev.package.argon2]
+opt-level = 3

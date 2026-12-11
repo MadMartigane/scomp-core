@@ -1,0 +1,279 @@
+//! Deterministic ACP v1 agent used by the end-to-end tests.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionId, SessionNotification, SessionResumeCapabilities, SessionUpdate, StopReason,
+    ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+};
+use agent_client_protocol::{Agent, Client, Result, Stdio};
+use rmcp::ServiceExt;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use tokio::sync::Notify;
+
+struct FakeSession {
+    mcp_servers: Vec<McpServer>,
+    prompts: Vec<String>,
+    resumed: bool,
+    cancelled: u32,
+    cancel: Arc<Notify>,
+}
+
+impl FakeSession {
+    fn new(mcp_servers: Vec<McpServer>, resumed: bool) -> Self {
+        Self {
+            mcp_servers,
+            prompts: Vec::new(),
+            resumed,
+            cancelled: 0,
+            cancel: Arc::new(Notify::new()),
+        }
+    }
+}
+
+type Sessions = Arc<Mutex<HashMap<String, FakeSession>>>;
+
+fn lock(sessions: &Sessions) -> Result<std::sync::MutexGuard<'_, HashMap<String, FakeSession>>> {
+    sessions
+        .lock()
+        .map_err(|_| agent_client_protocol::Error::internal_error())
+}
+
+fn send_chunk(connection: &ConnectionTo<Client>, id: &SessionId, text: &str) -> Result<()> {
+    connection.send_notification(SessionNotification::new(
+        id.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(text))),
+    ))
+}
+
+async fn memory_roundtrip(servers: Vec<McpServer>) -> std::result::Result<String, String> {
+    let Some(McpServer::Http(server)) = servers.into_iter().next() else {
+        return Err("no http mcp server".to_owned());
+    };
+    let token = server
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("authorization"))
+        .map(|header| header.value.trim_start_matches("Bearer ").to_owned())
+        .ok_or("no authorization header")?;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(server.url).auth_header(token),
+    );
+    let client = ().serve(transport).await.map_err(|e| e.to_string())?;
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let client = &client;
+        async move {
+            let arguments = arguments.as_object().cloned();
+            let mut params = CallToolRequestParams::new(name);
+            params.arguments = arguments;
+            client.call_tool(params).await.map_err(|e| e.to_string())
+        }
+    };
+    call(
+        "memory_set",
+        serde_json::json!({"key": "fake-key", "content": "fake-value"}),
+    )
+    .await?;
+    let got = call("memory_get", serde_json::json!({"key": "fake-key"})).await?;
+    let content = got
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("content"))
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+        .ok_or("no content in memory_get result")?;
+    let _ = client.cancel().await;
+    Ok(format!("memory: {content}"))
+}
+
+async fn run_prompt(
+    sessions: Sessions,
+    connection: ConnectionTo<Client>,
+    session_id: SessionId,
+    question: String,
+) -> Result<StopReason> {
+    let key = session_id.to_string();
+    let (previous, resumed, cancelled, cancel, servers) = {
+        let guard = lock(&sessions)?;
+        let session = guard
+            .get(&key)
+            .ok_or_else(agent_client_protocol::Error::invalid_params)?;
+        (
+            session.prompts.clone(),
+            session.resumed,
+            session.cancelled,
+            Arc::clone(&session.cancel),
+            session.mcp_servers.clone(),
+        )
+    };
+    let answer = match question.as_str() {
+        "history" => format!("history: {}", previous.join(" | ")),
+        "session" => format!("session {key} resumed={resumed} cancelled={cancelled}"),
+        "memory-roundtrip" => memory_roundtrip(servers)
+            .await
+            .unwrap_or_else(|error| format!("memory error: {error}")),
+        "permission" => {
+            let request = RequestPermissionRequest::new(
+                session_id.clone(),
+                ToolCallUpdate::new(
+                    ToolCallId::new("fake-tool-call"),
+                    ToolCallUpdateFields::new().title("fake action"),
+                ),
+                vec![
+                    PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+                    PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+                ],
+            );
+            match connection.send_request(request).block_task().await?.outcome {
+                RequestPermissionOutcome::Selected(selected) => {
+                    format!("permission: {}", selected.option_id)
+                }
+                _ => "permission: cancelled".to_owned(),
+            }
+        }
+        "sleep" => {
+            cancel.notified().await;
+            if let Some(session) = lock(&sessions)?.get_mut(&key) {
+                session.cancelled += 1;
+            }
+            return Ok(StopReason::Cancelled);
+        }
+        other => {
+            send_chunk(&connection, &session_id, "echo: ")?;
+            send_chunk(&connection, &session_id, other)?;
+            record(&sessions, &key, &question)?;
+            return Ok(StopReason::EndTurn);
+        }
+    };
+    send_chunk(&connection, &session_id, &answer)?;
+    record(&sessions, &key, &question)?;
+    Ok(StopReason::EndTurn)
+}
+
+fn record(sessions: &Sessions, key: &str, question: &str) -> Result<()> {
+    if let Some(session) = lock(sessions)?.get_mut(key) {
+        session.prompts.push(question.to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let load_only = std::env::args().any(|arg| arg == "--load-only");
+    let sessions: Sessions = Arc::default();
+    let counter = Arc::new(Mutex::new(0_u32));
+
+    let new_sessions = Arc::clone(&sessions);
+    let resume_sessions = Arc::clone(&sessions);
+    let load_sessions = Arc::clone(&sessions);
+    let cancel_sessions = Arc::clone(&sessions);
+    let prompt_sessions = Arc::clone(&sessions);
+
+    Agent
+        .v1()
+        .name("fake-acp-agent")
+        .on_receive_request(
+            async move |request: InitializeRequest, responder, _connection| {
+                let session_capabilities = if load_only {
+                    SessionCapabilities::new()
+                } else {
+                    SessionCapabilities::new().resume(SessionResumeCapabilities::new())
+                };
+                responder.respond(
+                    InitializeResponse::new(request.protocol_version)
+                        .agent_capabilities(
+                            AgentCapabilities::new()
+                                .load_session(true)
+                                .mcp_capabilities(McpCapabilities::new().http(true))
+                                .session_capabilities(session_capabilities),
+                        )
+                        .agent_info(Implementation::new("fake-acp-agent", "0.0.0")),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: NewSessionRequest, responder, _connection| {
+                let number = {
+                    let mut counter = counter
+                        .lock()
+                        .map_err(|_| agent_client_protocol::Error::internal_error())?;
+                    *counter += 1;
+                    *counter
+                };
+                let id = format!("fake-session-{}-{number}", std::process::id());
+                lock(&new_sessions)?
+                    .insert(id.clone(), FakeSession::new(request.mcp_servers, false));
+                responder.respond(NewSessionResponse::new(id))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ResumeSessionRequest, responder, _connection| {
+                if load_only {
+                    return responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found());
+                }
+                lock(&resume_sessions)?.insert(
+                    request.session_id.to_string(),
+                    FakeSession::new(request.mcp_servers, true),
+                );
+                responder.respond(ResumeSessionResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoadSessionRequest, responder, _connection| {
+                lock(&load_sessions)?.insert(
+                    request.session_id.to_string(),
+                    FakeSession::new(request.mcp_servers, true),
+                );
+                responder.respond(LoadSessionResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |notification: CancelNotification, _connection| {
+                if let Some(session) =
+                    lock(&cancel_sessions)?.get(&notification.session_id.to_string())
+                {
+                    session.cancel.notify_one();
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: PromptRequest, responder, connection: ConnectionTo<Client>| {
+                let question = request
+                    .prompt
+                    .iter()
+                    .find_map(|block| match block {
+                        ContentBlock::Text(text) => Some(text.text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let sessions = Arc::clone(&prompt_sessions);
+                let task_connection = connection.clone();
+                connection.spawn(async move {
+                    match run_prompt(sessions, task_connection, request.session_id, question).await
+                    {
+                        Ok(reason) => responder.respond(PromptResponse::new(reason)),
+                        Err(error) => responder.respond_with_error(error),
+                    }
+                })
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_to(Stdio::new())
+        .await
+}

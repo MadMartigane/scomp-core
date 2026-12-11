@@ -1,0 +1,28 @@
+[package]
+name = "scomp-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fake-acp-agent"
+path = "src/bin/fake-acp-agent.rs"
+
+[[bin]]
+name = "scomp-core-e2e"
+path = "src/bin/scomp-core-e2e.rs"
+
+[dependencies]
+scomp-core = { workspace = true }
+scomp-storage = { workspace = true }
+agent-client-protocol = { workspace = true, features = ["stdio"] }
+rmcp = { workspace = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+reqwest = { workspace = true }
