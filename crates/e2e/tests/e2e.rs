@@ -7,10 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use reqwest::Method;
+
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, NumberOrString, ProgressNotificationParam, ProgressToken,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest,
+    ProgressNotificationParam, ProgressToken, ServerResult,
 };
-use rmcp::service::{NotificationContext, RunningService};
+use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
@@ -102,16 +105,44 @@ args = [{args}]
     }
 }
 
-#[derive(Clone, Default)]
-struct ProgressCounter(Arc<AtomicUsize>);
+#[derive(Clone)]
+struct ProgressCounter {
+    count: Arc<AtomicUsize>,
+    tokens: tokio::sync::watch::Sender<Vec<ProgressToken>>,
+}
+
+impl Default for ProgressCounter {
+    fn default() -> Self {
+        let (tokens, _) = tokio::sync::watch::channel(Vec::new());
+        Self {
+            count: Arc::default(),
+            tokens,
+        }
+    }
+}
+
+impl ProgressCounter {
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_token(&self, token: &ProgressToken) {
+        let mut rx = self.tokens.subscribe();
+        rx.wait_for(|tokens| tokens.iter().any(|seen| seen == token))
+            .await
+            .unwrap();
+    }
+}
 
 impl ClientHandler for ProgressCounter {
     async fn on_progress(
         &self,
-        _params: ProgressNotificationParam,
+        params: ProgressNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.tokens
+            .send_modify(|tokens| tokens.push(params.progress_token));
     }
 }
 
@@ -125,22 +156,47 @@ async fn http_client(running: &Running, secret: &str, progress: &ProgressCounter
     progress.clone().serve(transport).await.unwrap()
 }
 
+fn ask_params(question: &str, conversation_id: Option<&str>) -> CallToolRequestParams {
+    let mut arguments = serde_json::json!({ "question": question });
+    if let Some(id) = conversation_id {
+        arguments["conversation_id"] = id.into();
+    }
+    CallToolRequestParams::new("ask_assistant")
+        .with_arguments(arguments.as_object().cloned().unwrap())
+}
+
+async fn start_ask(
+    client: &RunningService<RoleClient, impl ClientHandler>,
+    question: &str,
+    conversation_id: Option<&str>,
+) -> (ProgressToken, RequestHandle<RoleClient>) {
+    let request =
+        ClientRequest::CallToolRequest(CallToolRequest::new(ask_params(question, conversation_id)));
+    let handle = client
+        .peer()
+        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .await
+        .unwrap();
+    (handle.progress_token.clone(), handle)
+}
+
+async fn finish_ask(handle: RequestHandle<RoleClient>) -> CallToolResult {
+    match handle.await_response().await.unwrap() {
+        ServerResult::CallToolResult(result) => Some(result),
+        _ => None,
+    }
+    .unwrap()
+}
+
 async fn ask(
     client: &RunningService<RoleClient, impl ClientHandler>,
     question: &str,
     conversation_id: Option<&str>,
 ) -> CallToolResult {
-    let mut arguments = serde_json::json!({ "question": question });
-    if let Some(id) = conversation_id {
-        arguments["conversation_id"] = id.into();
-    }
-    let mut params = CallToolRequestParams::new("ask_assistant")
-        .with_arguments(arguments.as_object().cloned().unwrap());
-    rmcp::model::RequestParamsMeta::set_progress_token(
-        &mut params,
-        ProgressToken(NumberOrString::Number(1)),
-    );
-    client.call_tool(params).await.unwrap()
+    client
+        .call_tool(ask_params(question, conversation_id))
+        .await
+        .unwrap()
 }
 
 /// `(answer, conversation_id)` of a successful result.
@@ -204,26 +260,23 @@ async fn http_requires_token_and_valid_origin() {
         let (token, secret) = env.store().token_create("e2e").unwrap();
         let url = format!("http://{}/mcp", running.mcp_addr);
         let http = reqwest::Client::new();
-        let post = |authorization: Option<String>, origin: Option<&str>| {
-            let mut request = http
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json, text/event-stream")
-                .header("MCP-Protocol-Version", "2025-11-25")
-                .body(LIST_BODY);
-            if let Some(value) = authorization {
-                request = request.header("Authorization", value);
-            }
-            if let Some(value) = origin {
-                request = request.header("Origin", value);
-            }
-            async move { request.send().await.unwrap().status().as_u16() }
-        };
-        let bearer = Some(format!("Bearer {secret}"));
-        assert_eq!(post(None, None).await, 401);
-        assert_eq!(post(bearer.clone(), Some("http://evil.example")).await, 403);
+        assert_eq!(post_mcp_status(&http, &url, None, None, None).await, 401);
+        assert_eq!(
+            post_mcp_status(
+                &http,
+                &url,
+                Some(&secret),
+                None,
+                Some("http://evil.example")
+            )
+            .await,
+            403
+        );
         assert!(env.store().token_revoke(token.id).unwrap());
-        assert_eq!(post(bearer, None).await, 401);
+        assert_eq!(
+            post_mcp_status(&http, &url, Some(&secret), None, None).await,
+            401
+        );
         running.shutdown().await;
     })
     .await;
@@ -239,7 +292,7 @@ async fn http_answers_with_progress() {
         let client = http_client(&running, &secret, &progress).await;
         let (answer, _) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(answer, "echo: hello");
-        assert!(progress.0.load(Ordering::SeqCst) >= 1);
+        assert!(progress.count() >= 1);
         let _ = client.cancel().await;
         running.shutdown().await;
     })
@@ -360,7 +413,7 @@ async fn turn_timeout_cancels_the_turn() {
 async fn post_mcp_status(
     http: &reqwest::Client,
     url: &str,
-    secret: &str,
+    secret: Option<&str>,
     host: Option<&str>,
     origin: Option<&str>,
 ) -> u16 {
@@ -369,8 +422,10 @@ async fn post_mcp_status(
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2025-11-25")
-        .header("Authorization", format!("Bearer {secret}"))
         .body(LIST_BODY);
+    if let Some(secret) = secret {
+        request = request.header("Authorization", format!("Bearer {secret}"));
+    }
     if let Some(value) = host {
         request = request.header("Host", value);
     }
@@ -396,13 +451,13 @@ async fn http_validates_host_and_allowed_origins() {
             format!("[::1]:{port}"),
         ] {
             assert_eq!(
-                post_mcp_status(&http, &url, &secret, Some(&host), None).await,
+                post_mcp_status(&http, &url, Some(&secret), Some(&host), None).await,
                 200,
                 "expected 200 for Host: {host}"
             );
         }
         assert_eq!(
-            post_mcp_status(&http, &url, &secret, Some("evil.example"), None).await,
+            post_mcp_status(&http, &url, Some(&secret), Some("evil.example"), None).await,
             403
         );
         running.shutdown().await;
@@ -412,11 +467,25 @@ async fn http_validates_host_and_allowed_origins() {
         let (_, secret) = env.store().token_create("e2e").unwrap();
         let url = format!("http://{}/mcp", running.mcp_addr);
         assert_eq!(
-            post_mcp_status(&http, &url, &secret, None, Some("http://allowed.example")).await,
+            post_mcp_status(
+                &http,
+                &url,
+                Some(&secret),
+                None,
+                Some("http://allowed.example")
+            )
+            .await,
             200
         );
         assert_eq!(
-            post_mcp_status(&http, &url, &secret, None, Some("http://evil.example")).await,
+            post_mcp_status(
+                &http,
+                &url,
+                Some(&secret),
+                None,
+                Some("http://evil.example")
+            )
+            .await,
             403
         );
         running.shutdown().await;
@@ -510,13 +579,124 @@ fn cli_help_version_usage_and_hash_password() {
     assert_eq!(missing_cfg.status.code(), Some(1));
 }
 
+#[test]
+fn cli_init_inspects_creates_and_preserves_custom_config() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("scomp.toml");
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let missing = run_cli(&["--config", cfg_arg, "init", "--show"], None);
+    assert!(missing.status.success(), "{missing:?}");
+    let missing_out = String::from_utf8(missing.stdout).unwrap();
+    assert!(missing_out.contains("exists=false\n"), "{missing_out}");
+    assert!(
+        missing_out.contains("default_harness=omp\n"),
+        "{missing_out}"
+    );
+    assert!(
+        missing_out.contains("has_password=false\n"),
+        "{missing_out}"
+    );
+
+    let created = run_cli(
+        &[
+            "--config",
+            cfg_arg,
+            "init",
+            "--default-harness",
+            "agy",
+            "--http-bind",
+            "127.0.0.1:9100",
+            "--admin-bind",
+            "127.0.0.1:9101",
+            "--password-hash-stdin",
+        ],
+        Some("$argon2id$v=19$m=19456,t=2,p=1$salt$hash\n"),
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let shown = run_cli(&["--config", cfg_arg, "init", "--show"], None);
+    assert!(shown.status.success());
+    let shown_out = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown_out.contains("exists=true\n"), "{shown_out}");
+    assert!(shown_out.contains("default_harness=agy\n"), "{shown_out}");
+    assert!(
+        shown_out.contains("http_bind=127.0.0.1:9100\n"),
+        "{shown_out}"
+    );
+    assert!(
+        shown_out.contains("admin_bind=127.0.0.1:9101\n"),
+        "{shown_out}"
+    );
+    assert!(shown_out.contains("has_password=true\n"), "{shown_out}");
+
+    let custom_toml = "\
+database = \"custom/scomp.db\"
+default_harness = \"custom\"
+
+[assistant]
+workdir = \"custom-assistant\"
+turn_timeout_secs = 42
+permission_default = \"allow\"
+
+[http]
+bind = \"127.0.0.1:8787\"
+allowed_hosts = [\"custom.local\"]
+allowed_origins = [\"https://ui.local\"]
+
+[admin]
+bind = \"127.0.0.1:8788\"
+password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$keep$hash\"
+
+[harnesses.custom]
+command = \"my-acp-bin\"
+args = [\"--acp\"]
+";
+    std::fs::write(&cfg_path, custom_toml).unwrap();
+
+    let updated = run_cli(
+        &["--config", cfg_arg, "init", "--http-bind", "127.0.0.1:9200"],
+        None,
+    );
+    assert!(
+        updated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+
+    let loaded = config::load(Some(&cfg_path), &|_| None).unwrap();
+    assert_eq!(loaded.database, dir.path().join("custom/scomp.db"));
+    assert_eq!(loaded.default_harness, "custom");
+    assert_eq!(loaded.assistant.turn_timeout_secs, 42);
+    assert_eq!(loaded.http.allowed_hosts, ["custom.local"]);
+    assert_eq!(loaded.http.allowed_origins, ["https://ui.local"]);
+    assert_eq!(
+        loaded.http.bind,
+        std::net::SocketAddr::from(([127, 0, 0, 1], 9200))
+    );
+    assert_eq!(
+        loaded.admin.password_hash.as_deref(),
+        Some("$argon2id$v=19$m=19456,t=2,p=1$keep$hash")
+    );
+    assert_eq!(loaded.harnesses["custom"].command, "my-acp-bin");
+
+    std::fs::write(&cfg_path, "invalid = [toml\n").unwrap();
+    let corrupt = run_cli(&["--config", cfg_arg, "init", "--show"], None);
+    assert_eq!(corrupt.status.code(), Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_question_refusal_and_concurrent_busy_errors() {
     within(async {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let progress = ProgressCounter::default();
+        let client = http_client(&running, &secret, &progress).await;
 
         let empty_err = error_text(&ask(&client, "   ", None).await);
         assert!(
@@ -531,10 +711,13 @@ async fn empty_question_refusal_and_concurrent_busy_errors() {
         );
 
         let (_, id) = answer_of(&ask(&client, "hello", None).await);
-        let slow_fut = ask(&client, "slow-busy", Some(&id));
+        let (slow_token, slow_handle) = start_ask(&client, "slow-busy", Some(&id)).await;
+        let slow_fut = finish_ask(slow_handle);
         let busy_fut = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            ask(&client, "hello", Some(&id)).await
+            progress.wait_for_token(&slow_token).await;
+            let busy_res = ask(&client, "hello", Some(&id)).await;
+            answer_of(&ask(&client, "release-slow", None).await);
+            busy_res
         };
         let (slow_res, busy_res) = tokio::join!(slow_fut, busy_fut);
         let (slow_answer, _) = answer_of(&slow_res);
@@ -549,6 +732,41 @@ async fn empty_question_refusal_and_concurrent_busy_errors() {
         running.shutdown().await;
     })
     .await;
+}
+
+struct AdminReply {
+    status: u16,
+    set_cookie: Option<String>,
+    body: serde_json::Value,
+}
+
+async fn admin_call(
+    http: &reqwest::Client,
+    method: Method,
+    url: &str,
+    cookie: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> AdminReply {
+    let mut request = http.request(method, url);
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
+    if let Some(json) = body {
+        request = request.json(&json);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let set_cookie = response
+        .headers()
+        .get("set-cookie")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = response.bytes().await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    AdminReply {
+        status,
+        set_cookie,
+        body,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -567,48 +785,50 @@ async fn admin_api_end_to_end_with_mcp() {
         let mcp_url = format!("http://{}/mcp", running.mcp_addr);
         let http = reqwest::Client::new();
 
-        let index = http.get(format!("{admin_base}/")).send().await.unwrap();
+        let index = admin_call(&http, Method::GET, &format!("{admin_base}/"), None, None).await;
         assert!(
-            matches!(index.status().as_u16(), 200 | 503),
+            matches!(index.status, 200 | 503),
             "unexpected status for GET /: {}",
-            index.status()
+            index.status
         );
-        let missing = http
-            .get(format!("{admin_base}/missing.js"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(missing.status().as_u16(), 404);
+        let missing = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/missing.js"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(missing.status, 404);
 
-        let login_res = http
-            .post(format!("{admin_base}/api/login"))
-            .json(&serde_json::json!({ "password": "admin-pass" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(login_res.status().as_u16(), 204);
-        let cookie = login_res
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
+        let login = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/login"),
+            None,
+            Some(serde_json::json!({ "password": "admin-pass" })),
+        )
+        .await;
+        assert_eq!(login.status, 204);
+        let cookie = login
+            .set_cookie
             .unwrap()
             .split(';')
             .next()
             .unwrap()
             .to_owned();
 
-        let create_res = http
-            .post(format!("{admin_base}/api/tokens"))
-            .header("Cookie", &cookie)
-            .json(&serde_json::json!({ "name": "e2e-admin" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(create_res.status().as_u16(), 201);
-        let created: serde_json::Value = create_res.json().await.unwrap();
-        let token_id = created["token"]["id"].as_i64().unwrap();
-        let secret1 = created["secret"].as_str().unwrap().to_owned();
+        let created = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/tokens"),
+            Some(&cookie),
+            Some(serde_json::json!({ "name": "e2e-admin" })),
+        )
+        .await;
+        assert_eq!(created.status, 201);
+        let token_id = created.body["token"]["id"].as_i64().unwrap();
+        let secret1 = created.body["secret"].as_str().unwrap().to_owned();
 
         let client = http_client(&running, &secret1, &ProgressCounter::default()).await;
         let (hello_ans, _) = answer_of(&ask(&client, "hello", None).await);
@@ -617,79 +837,90 @@ async fn admin_api_end_to_end_with_mcp() {
         assert_eq!(mem_ans, "memory: fake-value");
         let _ = client.cancel().await;
 
-        let convs_res = http
-            .get(format!("{admin_base}/api/conversations"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(convs_res.status().as_u16(), 200);
-        let convs: Vec<serde_json::Value> = convs_res.json().await.unwrap();
+        let convs = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/api/conversations"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(convs.status, 200);
+        let conv_list = convs.body.as_array().unwrap();
         assert!(
-            convs.len() >= 2,
+            conv_list.len() >= 2,
             "expected >= 2 conversations, got {}",
-            convs.len()
+            conv_list.len()
         );
 
-        let mem_res = http
-            .get(format!("{admin_base}/api/memory"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(mem_res.status().as_u16(), 200);
-        let mem_entries: Vec<serde_json::Value> = mem_res.json().await.unwrap();
+        let mem = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/api/memory"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(mem.status, 200);
+        let mem_entries = mem.body.as_array().unwrap();
         assert!(
             mem_entries.iter().any(|e| e["key"] == "fake-key"),
             "expected fake-key in {mem_entries:?}"
         );
 
-        let rotate_res = http
-            .post(format!("{admin_base}/api/tokens/{token_id}/rotate"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rotate_res.status().as_u16(), 200);
-        let rotated: serde_json::Value = rotate_res.json().await.unwrap();
-        let secret2 = rotated["secret"].as_str().unwrap().to_owned();
+        let rotated = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/tokens/{token_id}/rotate"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(rotated.status, 200);
+        let secret2 = rotated.body["secret"].as_str().unwrap().to_owned();
 
         assert_eq!(
-            post_mcp_status(&http, &mcp_url, &secret1, None, None).await,
+            post_mcp_status(&http, &mcp_url, Some(&secret1), None, None).await,
             401
         );
         assert_eq!(
-            post_mcp_status(&http, &mcp_url, &secret2, None, None).await,
+            post_mcp_status(&http, &mcp_url, Some(&secret2), None, None).await,
             200
         );
 
-        let revoke_res = http
-            .post(format!("{admin_base}/api/tokens/{token_id}/revoke"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(revoke_res.status().as_u16(), 204);
+        let revoked = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/tokens/{token_id}/revoke"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(revoked.status, 204);
         assert_eq!(
-            post_mcp_status(&http, &mcp_url, &secret2, None, None).await,
+            post_mcp_status(&http, &mcp_url, Some(&secret2), None, None).await,
             401
         );
 
-        let logout_res = http
-            .post(format!("{admin_base}/api/logout"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(logout_res.status().as_u16(), 204);
+        let logout = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/logout"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(logout.status, 204);
 
-        let session_res = http
-            .get(format!("{admin_base}/api/session"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(session_res.status().as_u16(), 401);
+        let session = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/api/session"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(session.status, 401);
 
         running.shutdown().await;
     })

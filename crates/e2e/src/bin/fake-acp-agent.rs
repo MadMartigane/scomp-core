@@ -200,6 +200,7 @@ async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String
 
 async fn run_prompt(
     sessions: Sessions,
+    slow_release: Arc<Notify>,
     connection: ConnectionTo<Client>,
     session_id: SessionId,
     question: String,
@@ -229,8 +230,13 @@ async fn run_prompt(
             .unwrap_or_else(|error| format!("memory error: {error}")),
         "refuse" => return Ok(StopReason::Refusal),
         "slow-busy" => {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            "slow-busy: done".to_owned()
+            send_chunk(&connection, &session_id, "slow-busy: ")?;
+            slow_release.notified().await;
+            "done".to_owned()
+        }
+        "release-slow" => {
+            slow_release.notify_one();
+            "released".to_owned()
         }
         "permission" => {
             let request = RequestPermissionRequest::new(
@@ -281,6 +287,7 @@ fn record(sessions: &Sessions, key: &str, question: &str) -> Result<()> {
 async fn main() -> Result<()> {
     let load_only = std::env::args().any(|arg| arg == "--load-only");
     let sessions: Sessions = Arc::default();
+    let slow_release = Arc::new(Notify::new());
     let counter = Arc::new(Mutex::new(0_u32));
 
     let new_sessions = Arc::clone(&sessions);
@@ -374,9 +381,17 @@ async fn main() -> Result<()> {
                     })
                     .unwrap_or_default();
                 let sessions = Arc::clone(&prompt_sessions);
+                let slow_release = Arc::clone(&slow_release);
                 let task_connection = connection.clone();
                 connection.spawn(async move {
-                    match run_prompt(sessions, task_connection, request.session_id, question).await
+                    match run_prompt(
+                        sessions,
+                        slow_release,
+                        task_connection,
+                        request.session_id,
+                        question,
+                    )
+                    .await
                     {
                         Ok(reason) => responder.respond(PromptResponse::new(reason)),
                         Err(error) => responder.respond_with_error(error),

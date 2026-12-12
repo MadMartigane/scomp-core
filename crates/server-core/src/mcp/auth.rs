@@ -62,14 +62,12 @@ pub(crate) async fn require_internal_token(
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use axum::Router;
-    use axum::http::HeaderValue;
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request};
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tower::ServiceExt;
 
     use super::*;
 
@@ -81,20 +79,23 @@ mod tests {
         headers
     }
 
-    async fn send_get(addr: SocketAddr, auth_header: Option<&str>) -> std::io::Result<String> {
-        let mut stream = TcpStream::connect(addr).await?;
-        let mut request =
-            String::from("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-        if let Some(auth) = auth_header {
-            request.push_str("Authorization: ");
-            request.push_str(auth);
-            request.push_str("\r\n");
+    async fn assert_auth(app: &Router, auth: Option<&str>, expected: StatusCode) -> TestResult {
+        let mut builder = Request::builder().uri("/");
+        if let Some(auth) = auth {
+            builder = builder.header(AUTHORIZATION, auth);
         }
-        request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).await?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await?;
-        Ok(response)
+        let response = app.clone().oneshot(builder.body(Body::empty())?).await?;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::UNAUTHORIZED {
+            assert_eq!(
+                response
+                    .headers()
+                    .get(WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer")
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -126,32 +127,16 @@ mod tests {
         let app = Router::new()
             .route("/", get(|| async { StatusCode::OK }))
             .layer(from_fn_with_state(store.clone(), require_api_token));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
 
-        let missing = send_get(addr, None).await?;
-        assert!(missing.starts_with("HTTP/1.1 401"));
-        assert!(
-            missing
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("www-authenticate: Bearer"))
-        );
-
-        let wrong = send_get(addr, Some("Bearer wrong-token")).await?;
-        assert!(wrong.starts_with("HTTP/1.1 401"));
+        assert_auth(&app, None, StatusCode::UNAUTHORIZED).await?;
+        assert_auth(&app, Some("Bearer wrong-token"), StatusCode::UNAUTHORIZED).await?;
 
         let auth_value = format!("Bearer {plaintext}");
-        let valid = send_get(addr, Some(&auth_value)).await?;
-        assert!(valid.starts_with("HTTP/1.1 200"));
+        assert_auth(&app, Some(&auth_value), StatusCode::OK).await?;
 
         assert!(store.token_revoke(created.id)?);
-        let revoked = send_get(addr, Some(&auth_value)).await?;
-        assert!(revoked.starts_with("HTTP/1.1 401"));
+        assert_auth(&app, Some(&auth_value), StatusCode::UNAUTHORIZED).await?;
 
-        server.abort();
         Ok(())
     }
 
@@ -161,27 +146,11 @@ mod tests {
         let app = Router::new()
             .route("/", get(|| async { StatusCode::OK }))
             .layer(from_fn_with_state(expected_hash, require_internal_token));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
 
-        let missing = send_get(addr, None).await?;
-        assert!(missing.starts_with("HTTP/1.1 401"));
-        assert!(
-            missing
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("www-authenticate: Bearer"))
-        );
+        assert_auth(&app, None, StatusCode::UNAUTHORIZED).await?;
+        assert_auth(&app, Some("Bearer wrong-secret"), StatusCode::UNAUTHORIZED).await?;
+        assert_auth(&app, Some("Bearer internal-secret"), StatusCode::OK).await?;
 
-        let wrong = send_get(addr, Some("Bearer wrong-secret")).await?;
-        assert!(wrong.starts_with("HTTP/1.1 401"));
-
-        let valid = send_get(addr, Some("Bearer internal-secret")).await?;
-        assert!(valid.starts_with("HTTP/1.1 200"));
-
-        server.abort();
         Ok(())
     }
 }

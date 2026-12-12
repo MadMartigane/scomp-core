@@ -40,6 +40,14 @@ Commands:
   serve          Serve MCP over Streamable HTTP and the admin UI
   stdio          Serve MCP over stdio
   hash-password  Read a password on stdin and print its Argon2 hash
+  init           Inspect, create or update the configuration file
+
+Init options:
+  --show                     Print current configuration summary and exit
+  --default-harness <name>   Set default_harness
+  --http-bind <addr>         Set http.bind
+  --admin-bind <addr>        Set admin.bind
+  --password-hash-stdin      Read admin.password_hash from stdin
 ";
 
 /// Errors that stop the server.
@@ -216,11 +224,30 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
     outcome
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InitArgs {
+    show: bool,
+    default_harness: Option<String>,
+    http_bind: Option<String>,
+    admin_bind: Option<String>,
+    password_hash_stdin: bool,
+}
+
+impl InitArgs {
+    fn has_updates(&self) -> bool {
+        self.default_harness.is_some()
+            || self.http_bind.is_some()
+            || self.admin_bind.is_some()
+            || self.password_hash_stdin
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve,
     Stdio,
     HashPassword,
+    Init(InitArgs),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,6 +258,14 @@ enum Invocation {
         config: Option<PathBuf>,
         command: Command,
     },
+}
+
+fn set_unique(slot: &mut Option<String>, value: Option<String>) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value?);
+    Some(())
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
@@ -245,6 +280,35 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
             "serve" if command.is_none() => command = Some(Command::Serve),
             "stdio" if command.is_none() => command = Some(Command::Stdio),
             "hash-password" if command.is_none() => command = Some(Command::HashPassword),
+            "init" if command.is_none() => command = Some(Command::Init(InitArgs::default())),
+            "--show" => match &mut command {
+                Some(Command::Init(init)) if !init.show && !init.has_updates() => init.show = true,
+                _ => return None,
+            },
+            "--default-harness" => match &mut command {
+                Some(Command::Init(init)) if !init.show => {
+                    set_unique(&mut init.default_harness, args.next())?;
+                }
+                _ => return None,
+            },
+            "--http-bind" => match &mut command {
+                Some(Command::Init(init)) if !init.show => {
+                    set_unique(&mut init.http_bind, args.next())?;
+                }
+                _ => return None,
+            },
+            "--admin-bind" => match &mut command {
+                Some(Command::Init(init)) if !init.show => {
+                    set_unique(&mut init.admin_bind, args.next())?;
+                }
+                _ => return None,
+            },
+            "--password-hash-stdin" => match &mut command {
+                Some(Command::Init(init)) if !init.show && !init.password_hash_stdin => {
+                    init.password_hash_stdin = true;
+                }
+                _ => return None,
+            },
             _ => return None,
         }
     }
@@ -263,35 +327,90 @@ fn init_logging() {
         .init();
 }
 
-fn read_password_from(mut reader: impl BufRead) -> Result<String, RunError> {
+fn read_trimmed_line(mut reader: impl BufRead) -> Result<Option<String>, std::io::Error> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let password = line.trim_end_matches(['\n', '\r']);
-    if password.is_empty() {
-        return Err(RunError::Admin(AdminError::Hash(
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+fn read_password_from(reader: impl BufRead) -> Result<String, RunError> {
+    read_trimmed_line(reader)?.ok_or_else(|| {
+        RunError::Admin(AdminError::Hash(
             "the password must not be empty".to_owned(),
-        )));
-    }
-    Ok(password.to_owned())
+        ))
+    })
 }
 
 fn read_password() -> Result<String, RunError> {
     read_password_from(std::io::stdin().lock())
 }
 
-fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunError> {
-    if matches!(command, Command::HashPassword) {
-        let hash = scomp_admin_api::hash_password(&read_password()?)?;
-        writeln!(std::io::stdout(), "{hash}")?;
-        return Ok(());
+fn write_init_summary(
+    mut writer: impl Write,
+    summary: &config::InitSummary,
+) -> Result<(), RunError> {
+    writeln!(writer, "exists={}", summary.exists)?;
+    writeln!(writer, "database={}", summary.database)?;
+    writeln!(writer, "default_harness={}", summary.default_harness)?;
+    writeln!(writer, "http_bind={}", summary.http_bind)?;
+    writeln!(writer, "admin_bind={}", summary.admin_bind)?;
+    writeln!(writer, "has_password={}", summary.has_password)?;
+    for harness in &summary.harnesses {
+        writeln!(writer, "harness={}", harness.name)?;
+        writeln!(writer, "harness_cmd={}", harness.command)?;
     }
-    let config = config::load(config_path.as_deref(), &|name| std::env::var(name).ok())?;
+    Ok(())
+}
+
+fn execute_init(
+    config_path: Option<&PathBuf>,
+    init: InitArgs,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), RunError> {
+    if init.show {
+        let summary = config::inspect_init(config_path.map(PathBuf::as_path), env)?;
+        return write_init_summary(std::io::stdout(), &summary);
+    }
+    let password_hash = if init.password_hash_stdin {
+        let Some(hash) = read_trimmed_line(std::io::stdin().lock())? else {
+            return Err(ConfigError::Invalid {
+                name: "admin.password_hash".to_owned(),
+                message: "must not be empty".to_owned(),
+            }
+            .into());
+        };
+        Some(hash)
+    } else {
+        None
+    };
+    let update = config::InitUpdate {
+        default_harness: init.default_harness,
+        http_bind: init.http_bind,
+        admin_bind: init.admin_bind,
+        password_hash,
+    };
+    config::apply_init(config_path.map(PathBuf::as_path), &update, env)?;
+    Ok(())
+}
+
+fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunError> {
+    let env = |name: &str| std::env::var(name).ok();
+    match command {
+        Command::HashPassword => {
+            let hash = scomp_admin_api::hash_password(&read_password()?)?;
+            writeln!(std::io::stdout(), "{hash}")?;
+            return Ok(());
+        }
+        Command::Init(init) => return execute_init(config_path.as_ref(), init, &env),
+        Command::Serve | Command::Stdio => {}
+    }
+    let config = config::load(config_path.as_deref(), &env)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         match command {
-            Command::Stdio => run_stdio(config).await,
             Command::Serve => {
                 let running = start_serve(config).await?;
                 tracing::info!("MCP endpoint http://{}/mcp", running.mcp_addr);
@@ -300,7 +419,8 @@ fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunErro
                 running.shutdown().await;
                 Ok(())
             }
-            Command::HashPassword => Ok(()),
+            Command::Stdio => run_stdio(config).await,
+            Command::HashPassword | Command::Init(_) => Ok(()),
         }
     })
 }
@@ -382,6 +502,38 @@ mod tests {
                 command: Command::Stdio,
             })
         );
+        assert_eq!(
+            parse(&["--config", "c.toml", "init", "--show"]),
+            Some(Invocation::Run {
+                config: Some(PathBuf::from("c.toml")),
+                command: Command::Init(InitArgs {
+                    show: true,
+                    ..InitArgs::default()
+                }),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "init",
+                "--default-harness",
+                "agy",
+                "--http-bind",
+                "127.0.0.1:9000",
+                "--admin-bind",
+                "127.0.0.1:9001",
+                "--password-hash-stdin",
+            ]),
+            Some(Invocation::Run {
+                config: None,
+                command: Command::Init(InitArgs {
+                    show: false,
+                    default_harness: Some("agy".to_owned()),
+                    http_bind: Some("127.0.0.1:9000".to_owned()),
+                    admin_bind: Some("127.0.0.1:9001".to_owned()),
+                    password_hash_stdin: true,
+                }),
+            })
+        );
     }
 
     #[test]
@@ -400,6 +552,15 @@ mod tests {
         assert_eq!(parse(&["serve", "serve"]), None);
         assert_eq!(parse(&["--config"]), None);
         assert_eq!(parse(&["serve", "--config"]), None);
+        assert_eq!(parse(&["--show", "init"]), None);
+        assert_eq!(parse(&["serve", "--show"]), None);
+        assert_eq!(parse(&["init", "--show", "--default-harness", "omp"]), None);
+        assert_eq!(parse(&["init", "--default-harness", "omp", "--show"]), None);
+        assert_eq!(parse(&["init", "--default-harness"]), None);
+        assert_eq!(
+            parse(&["init", "--http-bind", "a", "--http-bind", "b"]),
+            None
+        );
     }
 
     #[test]
