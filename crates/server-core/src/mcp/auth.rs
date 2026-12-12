@@ -48,6 +48,17 @@ pub(crate) async fn require_api_token(
     }
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 /// Lets a request through only when it carries the per-process internal token.
 pub(crate) async fn require_internal_token(
     State(expected_hash): State<Arc<str>>,
@@ -55,7 +66,11 @@ pub(crate) async fn require_internal_token(
     next: Next,
 ) -> Response {
     match bearer(request.headers()) {
-        Some(token) if hash_secret(token) == *expected_hash => next.run(request).await,
+        Some(token)
+            if constant_time_eq(hash_secret(token).as_bytes(), expected_hash.as_bytes()) =>
+        {
+            next.run(request).await
+        }
         _ => unauthorized(),
     }
 }
@@ -96,6 +111,14 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes() {
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"xbcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdex", b"abcdef"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 
     #[test]

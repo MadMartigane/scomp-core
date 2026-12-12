@@ -74,6 +74,7 @@ pub struct InitSummary {
     pub exists: bool,
     pub database: String,
     pub default_harness: String,
+    pub permission_default: String,
     pub http_bind: SocketAddr,
     pub admin_bind: SocketAddr,
     pub has_password: bool,
@@ -83,7 +84,9 @@ pub struct InitSummary {
 /// Fields updated in-place by [`apply_init`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InitUpdate {
+    pub database: Option<String>,
     pub default_harness: Option<String>,
+    pub permission_default: Option<String>,
     pub http_bind: Option<String>,
     pub admin_bind: Option<String>,
     pub password_hash: Option<String>,
@@ -379,10 +382,16 @@ fn summarize_text(exists: bool, text: &str, base_dir: &Path) -> Result<InitSumma
     reject_newlines("database", &database)?;
     reject_newlines("default_harness", &config.default_harness)?;
     let harnesses = ordered_harnesses(&table, &config)?;
+    let permission_default = match config.assistant.permission_default {
+        PermissionDefault::Reject => "reject",
+        PermissionDefault::Allow => "allow",
+    }
+    .to_owned();
     Ok(InitSummary {
         exists,
         database,
         default_harness: config.default_harness,
+        permission_default,
         http_bind: config.http.bind,
         admin_bind: config.admin.bind,
         has_password: config.admin.password_hash.is_some(),
@@ -421,8 +430,18 @@ fn apply_init_to_text(
         toml::from_str(seed).map_err(|error| ConfigError::Toml(error.to_string()))?;
     let mut changed = existing.is_none();
 
+    if let Some(database) = &update.database {
+        if database.trim().is_empty() {
+            return Err(invalid("database", "must not be empty"));
+        }
+        changed |= set_string(&mut table, "database", database);
+    }
     if let Some(harness) = &update.default_harness {
         changed |= set_string(&mut table, "default_harness", harness);
+    }
+    if let Some(permission_default) = &update.permission_default {
+        let assistant = ensure_subtable(&mut table, "assistant")?;
+        changed |= set_string(assistant, "permission_default", permission_default);
     }
     if let Some(http_bind) = &update.http_bind {
         let http = ensure_subtable(&mut table, "http")?;
@@ -663,6 +682,7 @@ mod tests {
                 http_bind: Some("127.0.0.1:9001".to_owned()),
                 admin_bind: Some("127.0.0.1:9002".to_owned()),
                 password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$salt$hash".to_owned()),
+                ..InitUpdate::default()
             },
         )?
         .ok_or("expected new file contents")?;
@@ -717,7 +737,9 @@ env = { FOO = \"bar\" }
             Some(custom),
             Path::new(BASE),
             &InitUpdate {
+                database: Some("custom/updated.db".to_owned()),
                 default_harness: Some("claude".to_owned()),
+                permission_default: Some("reject".to_owned()),
                 http_bind: Some("127.0.0.1:9999".to_owned()),
                 admin_bind: Some("127.0.0.1:8788".to_owned()),
                 password_hash: None,
@@ -726,7 +748,7 @@ env = { FOO = \"bar\" }
         .ok_or("expected updated file contents")?;
 
         let reparsed = parse_with(&updated, &no_env)?;
-        assert_eq!(reparsed.database, Path::new("/base/custom/scomp.db"));
+        assert_eq!(reparsed.database, Path::new("/base/custom/updated.db"));
         assert_eq!(reparsed.default_harness, "claude");
         assert_eq!(
             reparsed.assistant.workdir,
@@ -735,7 +757,7 @@ env = { FOO = \"bar\" }
         assert_eq!(reparsed.assistant.turn_timeout_secs, 120);
         assert_eq!(
             reparsed.assistant.permission_default,
-            PermissionDefault::Allow
+            PermissionDefault::Reject
         );
         assert_eq!(reparsed.http.bind, SocketAddr::from(([127, 0, 0, 1], 9999)));
         assert_eq!(reparsed.http.allowed_hosts, ["example.com"]);
@@ -757,7 +779,9 @@ env = { FOO = \"bar\" }
             Some(custom),
             Path::new(BASE),
             &InitUpdate {
+                database: None,
                 default_harness: Some("omp".to_owned()),
+                permission_default: None,
                 http_bind: Some("127.0.0.1:8787".to_owned()),
                 admin_bind: Some("127.0.0.1:8788".to_owned()),
                 password_hash: None,
@@ -786,6 +810,29 @@ env = { FOO = \"bar\" }
         assert!(matches!(
             bad_harness,
             Err(ConfigError::Invalid { ref name, .. }) if name == "default_harness"
+        ));
+
+        let bad_permission = apply_init_to_text(
+            Some(custom),
+            Path::new(BASE),
+            &InitUpdate {
+                permission_default: Some("maybe".to_owned()),
+                ..InitUpdate::default()
+            },
+        );
+        assert!(matches!(bad_permission, Err(ConfigError::Toml(_))));
+
+        let bad_database = apply_init_to_text(
+            Some(custom),
+            Path::new(BASE),
+            &InitUpdate {
+                database: Some("   ".to_owned()),
+                ..InitUpdate::default()
+            },
+        );
+        assert!(matches!(
+            bad_database,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "database"
         ));
 
         let bad_corrupt = summarize_text(true, "bogus = 1\n", Path::new(BASE));

@@ -26,7 +26,7 @@ ensure-ui:
 
 # Lance le serveur en mode développement (MCP HTTP + Admin UI)
 dev: require-init ensure-ui
-    cargo run --locked -p scomp-core -- --config scomp.toml serve
+    SCOMP_LOG="${SCOMP_LOG:-debug}" cargo run --locked -p scomp-core -- --config scomp.toml serve
 
 # Lance le serveur MCP en mode stdio
 stdio: require-init
@@ -48,6 +48,9 @@ fmt:
 # Construit le binaire autonome release avec l'UI WASM embarquée
 dist:
     cargo xtask dist
+
+# Exécute lint + tests rapidement
+check: lint test
 
 # Exécute toutes les vérifications CI localement (lint + test + dist)
 ci: lint test dist

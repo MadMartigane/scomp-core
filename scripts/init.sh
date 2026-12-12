@@ -12,6 +12,7 @@ INIT_INFO="$(cargo run --locked -q -p scomp-core -- --config "$CONFIG_FILE" init
 CONFIG_EXISTS="false"
 CUR_DATABASE="data/scomp.db"
 CUR_HARNESS="omp"
+CUR_PERMISSION_DEFAULT="reject"
 CUR_HTTP_BIND="127.0.0.1:8787"
 CUR_ADMIN_BIND="127.0.0.1:8788"
 HAS_PW_HASH="false"
@@ -23,6 +24,7 @@ while IFS='=' read -r key value; do
         exists) CONFIG_EXISTS="$value" ;;
         database) CUR_DATABASE="$value" ;;
         default_harness) CUR_HARNESS="$value" ;;
+        permission_default) CUR_PERMISSION_DEFAULT="$value" ;;
         http_bind) CUR_HTTP_BIND="$value" ;;
         admin_bind) CUR_ADMIN_BIND="$value" ;;
         has_password) HAS_PW_HASH="$value" ;;
@@ -91,25 +93,47 @@ while true; do
     echo "Choix invalide. Entre un numéro [$CHOICE_RANGE] ou un nom de harnais défini."
 done
 
-# 2. HTTP MCP bind
-read -r -p "2) Adresse d'écoute MCP HTTP [$CUR_HTTP_BIND] : " HTTP_BIND
+# 2. Default permission policy
+echo "2) Politique de permission par défaut (session/request_permission) :"
+echo "   [1] reject (recommandé)"
+echo "   [2] allow"
+PERM_DEFAULT_CHOICE="1"
+if [ "$CUR_PERMISSION_DEFAULT" = "allow" ]; then
+    PERM_DEFAULT_CHOICE="2"
+fi
+while true; do
+    read -r -p "Choix [1/2] (actuel: $CUR_PERMISSION_DEFAULT, défaut: $PERM_DEFAULT_CHOICE) : " PERM_CHOICE
+    PERM_CHOICE="${PERM_CHOICE:-$PERM_DEFAULT_CHOICE}"
+    case "$PERM_CHOICE" in
+        1|reject) PERMISSION_DEFAULT="reject"; break ;;
+        2|allow) PERMISSION_DEFAULT="allow"; break ;;
+        *) echo "Choix invalide. Entre 1, 2, reject ou allow." ;;
+    esac
+done
+
+# 3. HTTP MCP bind
+read -r -p "3) Adresse d'écoute MCP HTTP [$CUR_HTTP_BIND] : " HTTP_BIND
 HTTP_BIND="${HTTP_BIND:-$CUR_HTTP_BIND}"
 
-# 3. Admin UI/API bind
-read -r -p "3) Adresse d'écoute Admin UI/API [$CUR_ADMIN_BIND] : " ADMIN_BIND
+# 4. Admin UI/API bind
+read -r -p "4) Adresse d'écoute Admin UI/API [$CUR_ADMIN_BIND] : " ADMIN_BIND
 ADMIN_BIND="${ADMIN_BIND:-$CUR_ADMIN_BIND}"
 
-# 4. Admin password
+# 5. SQLite database path
+read -r -p "5) Chemin de la base SQLite [$CUR_DATABASE] : " DATABASE
+DATABASE="${DATABASE:-$CUR_DATABASE}"
+
+# 6. Admin password
 NEW_PASSWORD_HASH=""
 while true; do
     if [ "$HAS_PW_HASH" = "true" ]; then
-        read -r -s -p "4) Mot de passe Admin (Entrée pour conserver l'actuel) : " ADMIN_PW
+        read -r -s -p "6) Mot de passe Admin (Entrée pour conserver l'actuel) : " ADMIN_PW
         echo ""
         if [ -z "$ADMIN_PW" ]; then
             break
         fi
     else
-        read -r -s -p "4) Mot de passe Admin (obligatoire) : " ADMIN_PW
+        read -r -s -p "6) Mot de passe Admin (obligatoire) : " ADMIN_PW
         echo ""
         if [ -z "$ADMIN_PW" ]; then
             echo "Le mot de passe administrateur est obligatoire."
@@ -132,7 +156,9 @@ done
 INIT_ARGS=(
     --config "$CONFIG_FILE"
     init
+    --database "$DATABASE"
     --default-harness "$DEFAULT_HARNESS"
+    --permission-default "$PERMISSION_DEFAULT"
     --http-bind "$HTTP_BIND"
     --admin-bind "$ADMIN_BIND"
 )
@@ -143,14 +169,15 @@ else
     cargo run --locked -q -p scomp-core -- "${INIT_ARGS[@]}"
 fi
 
-mkdir -p "$(dirname "$CUR_DATABASE")"
+mkdir -p "$(dirname "$DATABASE")"
 
 echo ""
 echo "Configuration écrite dans scomp.toml :"
 echo "  - Harnais par défaut : $DEFAULT_HARNESS"
+echo "  - Permission défaut  : $PERMISSION_DEFAULT"
 echo "  - MCP HTTP           : http://$HTTP_BIND/mcp"
 echo "  - Admin UI/API       : http://$ADMIN_BIND/"
-echo "  - Base SQLite        : $CUR_DATABASE"
+echo "  - Base SQLite        : $DATABASE"
 
 HARNESS_CMD="$DEFAULT_HARNESS"
 for i in "${!HARNESS_NAMES[@]}"; do

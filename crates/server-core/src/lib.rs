@@ -43,11 +43,13 @@ Commands:
   init           Inspect, create or update the configuration file
 
 Init options:
-  --show                     Print current configuration summary and exit
-  --default-harness <name>   Set default_harness
-  --http-bind <addr>         Set http.bind
-  --admin-bind <addr>        Set admin.bind
-  --password-hash-stdin      Read admin.password_hash from stdin
+  --show                         Print current configuration summary and exit
+  --database <path>              Set database
+  --default-harness <name>       Set default_harness
+  --permission-default <policy>  Set assistant.permission_default (reject|allow)
+  --http-bind <addr>             Set http.bind
+  --admin-bind <addr>            Set admin.bind
+  --password-hash-stdin          Read admin.password_hash from stdin
 ";
 
 /// Errors that stop the server.
@@ -227,7 +229,9 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct InitArgs {
     show: bool,
+    database: Option<String>,
     default_harness: Option<String>,
+    permission_default: Option<String>,
     http_bind: Option<String>,
     admin_bind: Option<String>,
     password_hash_stdin: bool,
@@ -235,7 +239,9 @@ struct InitArgs {
 
 impl InitArgs {
     fn has_updates(&self) -> bool {
-        self.default_harness.is_some()
+        self.database.is_some()
+            || self.default_harness.is_some()
+            || self.permission_default.is_some()
             || self.http_bind.is_some()
             || self.admin_bind.is_some()
             || self.password_hash_stdin
@@ -285,9 +291,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
                 Some(Command::Init(init)) if !init.show && !init.has_updates() => init.show = true,
                 _ => return None,
             },
+            "--database" => match &mut command {
+                Some(Command::Init(init)) if !init.show => {
+                    set_unique(&mut init.database, args.next())?;
+                }
+                _ => return None,
+            },
             "--default-harness" => match &mut command {
                 Some(Command::Init(init)) if !init.show => {
                     set_unique(&mut init.default_harness, args.next())?;
+                }
+                _ => return None,
+            },
+            "--permission-default" => match &mut command {
+                Some(Command::Init(init)) if !init.show => {
+                    set_unique(&mut init.permission_default, args.next())?;
                 }
                 _ => return None,
             },
@@ -353,6 +371,7 @@ fn write_init_summary(
     writeln!(writer, "exists={}", summary.exists)?;
     writeln!(writer, "database={}", summary.database)?;
     writeln!(writer, "default_harness={}", summary.default_harness)?;
+    writeln!(writer, "permission_default={}", summary.permission_default)?;
     writeln!(writer, "http_bind={}", summary.http_bind)?;
     writeln!(writer, "admin_bind={}", summary.admin_bind)?;
     writeln!(writer, "has_password={}", summary.has_password)?;
@@ -385,7 +404,9 @@ fn execute_init(
         None
     };
     let update = config::InitUpdate {
+        database: init.database,
         default_harness: init.default_harness,
+        permission_default: init.permission_default,
         http_bind: init.http_bind,
         admin_bind: init.admin_bind,
         password_hash,
@@ -515,8 +536,12 @@ mod tests {
         assert_eq!(
             parse(&[
                 "init",
+                "--database",
+                "custom/scomp.db",
                 "--default-harness",
                 "agy",
+                "--permission-default",
+                "allow",
                 "--http-bind",
                 "127.0.0.1:9000",
                 "--admin-bind",
@@ -527,7 +552,9 @@ mod tests {
                 config: None,
                 command: Command::Init(InitArgs {
                     show: false,
+                    database: Some("custom/scomp.db".to_owned()),
                     default_harness: Some("agy".to_owned()),
+                    permission_default: Some("allow".to_owned()),
                     http_bind: Some("127.0.0.1:9000".to_owned()),
                     admin_bind: Some("127.0.0.1:9001".to_owned()),
                     password_hash_stdin: true,
