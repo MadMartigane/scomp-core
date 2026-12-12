@@ -194,3 +194,142 @@ pub(crate) async fn start(
     });
     Ok(InternalMcp { url, token, task })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn memory_crud_and_prefix_listing() -> TestResult {
+        let server = MemoryServer::new(Store::open_in_memory()?);
+
+        let created = server
+            .memory_set(Parameters(SetInput {
+                key: "beta/1".to_owned(),
+                content: "b1".to_owned(),
+            }))
+            .await?;
+        assert_eq!(created.0.sector_id, GLOBAL_SECTOR);
+        assert_eq!(created.0.key, "beta/1");
+        assert_eq!(created.0.content, "b1");
+
+        server
+            .memory_set(Parameters(SetInput {
+                key: "alpha/2".to_owned(),
+                content: "a2".to_owned(),
+            }))
+            .await?;
+        server
+            .memory_set(Parameters(SetInput {
+                key: "alpha/1".to_owned(),
+                content: "a1".to_owned(),
+            }))
+            .await?;
+        server
+            .memory_set(Parameters(SetInput {
+                key: "a%literal".to_owned(),
+                content: "pct".to_owned(),
+            }))
+            .await?;
+
+        let got = server
+            .memory_get(Parameters(KeyInput {
+                key: "alpha/1".to_owned(),
+            }))
+            .await?;
+        assert_eq!(got.0.content, "a1");
+
+        let all = server
+            .memory_list(Parameters(ListInput { prefix: None }))
+            .await?;
+        let all_keys: Vec<&str> = all.0.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(all_keys, ["a%literal", "alpha/1", "alpha/2", "beta/1"]);
+
+        let alpha = server
+            .memory_list(Parameters(ListInput {
+                prefix: Some("alpha/".to_owned()),
+            }))
+            .await?;
+        let alpha_keys: Vec<&str> = alpha.0.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(alpha_keys, ["alpha/1", "alpha/2"]);
+
+        let literal = server
+            .memory_list(Parameters(ListInput {
+                prefix: Some("a%".to_owned()),
+            }))
+            .await?;
+        let literal_keys: Vec<&str> = literal.0.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(literal_keys, ["a%literal"]);
+
+        let first_del = server
+            .memory_delete(Parameters(KeyInput {
+                key: "alpha/1".to_owned(),
+            }))
+            .await?;
+        assert!(first_del.0.deleted);
+
+        let second_del = server
+            .memory_delete(Parameters(KeyInput {
+                key: "alpha/1".to_owned(),
+            }))
+            .await?;
+        assert!(!second_del.0.deleted);
+
+        let missing = server
+            .memory_get(Parameters(KeyInput {
+                key: "alpha/1".to_owned(),
+            }))
+            .await;
+        assert!(matches!(
+            missing,
+            Err(ref msg) if msg == "no memory entry for key alpha/1"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_set_validates_key_length() -> TestResult {
+        let server = MemoryServer::new(Store::open_in_memory()?);
+
+        for invalid_key in ["".to_owned(), "   ".to_owned(), "x".repeat(257)] {
+            let result = server
+                .memory_set(Parameters(SetInput {
+                    key: invalid_key,
+                    content: "val".to_owned(),
+                }))
+                .await;
+            assert!(matches!(
+                result,
+                Err(ref msg) if msg == "key must be 1 to 256 characters"
+            ));
+        }
+
+        let max_key = "k".repeat(256);
+        let accepted = server
+            .memory_set(Parameters(SetInput {
+                key: max_key.clone(),
+                content: "ok".to_owned(),
+            }))
+            .await?;
+        assert_eq!(accepted.0.key, max_key);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_binds_loopback_and_shuts_down_on_cancel() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let cancel = CancellationToken::new();
+        let mcp = start(store, cancel.clone()).await?;
+
+        assert!(mcp.url.starts_with("http://127.0.0.1:"));
+        assert!(mcp.url.ends_with("/mcp"));
+        assert_eq!(mcp.token.len(), 64);
+        assert!(mcp.token.chars().all(|c| c.is_ascii_hexdigit()));
+
+        cancel.cancel();
+        mcp.task.await??;
+        Ok(())
+    }
+}

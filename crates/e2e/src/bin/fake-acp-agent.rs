@@ -55,7 +55,9 @@ fn send_chunk(connection: &ConnectionTo<Client>, id: &SessionId, text: &str) -> 
     ))
 }
 
-async fn memory_roundtrip(servers: Vec<McpServer>) -> std::result::Result<String, String> {
+async fn connect_mcp(
+    servers: Vec<McpServer>,
+) -> std::result::Result<rmcp::service::RunningService<rmcp::RoleClient, ()>, String> {
     let Some(McpServer::Http(server)) = servers.into_iter().next() else {
         return Err("no http mcp server".to_owned());
     };
@@ -68,22 +70,33 @@ async fn memory_roundtrip(servers: Vec<McpServer>) -> std::result::Result<String
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(server.url).auth_header(token),
     );
-    let client = ().serve(transport).await.map_err(|e| e.to_string())?;
-    let call = |name: &'static str, arguments: serde_json::Value| {
-        let client = &client;
-        async move {
-            let arguments = arguments.as_object().cloned();
-            let mut params = CallToolRequestParams::new(name);
-            params.arguments = arguments;
-            client.call_tool(params).await.map_err(|e| e.to_string())
-        }
-    };
-    call(
+    ().serve(transport).await.map_err(|e| e.to_string())
+}
+
+async fn call_mcp(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &'static str,
+    arguments: serde_json::Value,
+) -> std::result::Result<rmcp::model::CallToolResult, String> {
+    let mut params = CallToolRequestParams::new(name);
+    params.arguments = arguments.as_object().cloned();
+    client.call_tool(params).await.map_err(|e| e.to_string())
+}
+
+async fn memory_roundtrip(servers: Vec<McpServer>) -> std::result::Result<String, String> {
+    let client = connect_mcp(servers).await?;
+    call_mcp(
+        &client,
         "memory_set",
         serde_json::json!({"key": "fake-key", "content": "fake-value"}),
     )
     .await?;
-    let got = call("memory_get", serde_json::json!({"key": "fake-key"})).await?;
+    let got = call_mcp(
+        &client,
+        "memory_get",
+        serde_json::json!({"key": "fake-key"}),
+    )
+    .await?;
     let content = got
         .structured_content
         .as_ref()
@@ -95,8 +108,99 @@ async fn memory_roundtrip(servers: Vec<McpServer>) -> std::result::Result<String
     Ok(format!("memory: {content}"))
 }
 
+async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String, String> {
+    let client = connect_mcp(servers).await?;
+    for (key, content) in [("alpha/one", "v1"), ("alpha/two", "v2"), ("beta/one", "v3")] {
+        call_mcp(
+            &client,
+            "memory_set",
+            serde_json::json!({"key": key, "content": content}),
+        )
+        .await?;
+    }
+
+    let alpha = call_mcp(
+        &client,
+        "memory_list",
+        serde_json::json!({"prefix": "alpha/"}),
+    )
+    .await?;
+    let alpha_entries = alpha
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("entries"))
+        .and_then(|v| v.as_array())
+        .ok_or("missing entries in alpha memory_list")?;
+    if alpha_entries.len() != 2 {
+        return Err(format!(
+            "expected 2 alpha entries, got {}",
+            alpha_entries.len()
+        ));
+    }
+
+    let all = call_mcp(&client, "memory_list", serde_json::json!({})).await?;
+    let all_entries = all
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("entries"))
+        .and_then(|v| v.as_array())
+        .ok_or("missing entries in full memory_list")?;
+    if all_entries.len() < 3 {
+        return Err(format!(
+            "expected at least 3 entries, got {}",
+            all_entries.len()
+        ));
+    }
+
+    let first_del = call_mcp(
+        &client,
+        "memory_delete",
+        serde_json::json!({"key": "alpha/one"}),
+    )
+    .await?;
+    if first_del
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("deleted"))
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
+        return Err("expected first memory_delete to return deleted: true".to_owned());
+    }
+
+    let second_del = call_mcp(
+        &client,
+        "memory_delete",
+        serde_json::json!({"key": "alpha/one"}),
+    )
+    .await?;
+    if second_del
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("deleted"))
+        .and_then(|v| v.as_bool())
+        != Some(false)
+    {
+        return Err("expected second memory_delete to return deleted: false".to_owned());
+    }
+
+    let missing = call_mcp(
+        &client,
+        "memory_get",
+        serde_json::json!({"key": "alpha/one"}),
+    )
+    .await?;
+    if missing.is_error != Some(true) {
+        return Err("expected memory_get on deleted key to fail".to_owned());
+    }
+
+    let _ = client.cancel().await;
+    Ok("memory-lifecycle: ok".to_owned())
+}
+
 async fn run_prompt(
     sessions: Sessions,
+    slow_release: Arc<Notify>,
     connection: ConnectionTo<Client>,
     session_id: SessionId,
     question: String,
@@ -121,6 +225,19 @@ async fn run_prompt(
         "memory-roundtrip" => memory_roundtrip(servers)
             .await
             .unwrap_or_else(|error| format!("memory error: {error}")),
+        "memory-lifecycle" => memory_lifecycle(servers)
+            .await
+            .unwrap_or_else(|error| format!("memory error: {error}")),
+        "refuse" => return Ok(StopReason::Refusal),
+        "slow-busy" => {
+            send_chunk(&connection, &session_id, "slow-busy: ")?;
+            slow_release.notified().await;
+            "done".to_owned()
+        }
+        "release-slow" => {
+            slow_release.notify_one();
+            "released".to_owned()
+        }
         "permission" => {
             let request = RequestPermissionRequest::new(
                 session_id.clone(),
@@ -170,6 +287,7 @@ fn record(sessions: &Sessions, key: &str, question: &str) -> Result<()> {
 async fn main() -> Result<()> {
     let load_only = std::env::args().any(|arg| arg == "--load-only");
     let sessions: Sessions = Arc::default();
+    let slow_release = Arc::new(Notify::new());
     let counter = Arc::new(Mutex::new(0_u32));
 
     let new_sessions = Arc::clone(&sessions);
@@ -263,9 +381,17 @@ async fn main() -> Result<()> {
                     })
                     .unwrap_or_default();
                 let sessions = Arc::clone(&prompt_sessions);
+                let slow_release = Arc::clone(&slow_release);
                 let task_connection = connection.clone();
                 connection.spawn(async move {
-                    match run_prompt(sessions, task_connection, request.session_id, question).await
+                    match run_prompt(
+                        sessions,
+                        slow_release,
+                        task_connection,
+                        request.session_id,
+                        question,
+                    )
+                    .await
                     {
                         Ok(reason) => responder.respond(PromptResponse::new(reason)),
                         Err(error) => responder.respond_with_error(error),

@@ -126,3 +126,66 @@ impl AssistantServer {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use scomp_acp_bridge::{BoxFuture, HarnessError, Progress, TurnOutcome};
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct DummyHarness;
+
+    impl Harness for DummyHarness {
+        fn ask<'a>(
+            &'a self,
+            _turn: Turn,
+            _progress: UnboundedSender<Progress>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, HarnessError>> {
+            Box::pin(async { Err(HarnessError::Refused) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn test_server(store: Store, harness_name: &str) -> AssistantServer {
+        AssistantServer::new(Arc::new(DummyHarness), Arc::from(harness_name), store)
+    }
+
+    #[test]
+    fn resolve_session_rejects_unknown_conversation_id() -> TestResult {
+        let server = test_server(Store::open_in_memory()?, "omp");
+        assert_eq!(
+            server.resolve_session("missing"),
+            Err("unknown conversation_id: missing".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_session_rejects_mismatched_harness() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.conversation_insert("c1", "agy", "acp-sess-1")?;
+        let server = test_server(store, "omp");
+
+        assert_eq!(
+            server.resolve_session("c1"),
+            Err("conversation c1 belongs to harness agy, but the active harness is omp".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_session_returns_session_id_for_matching_harness() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.conversation_insert("c1", "omp", "acp-sess-1")?;
+        let server = test_server(store, "omp");
+
+        assert_eq!(server.resolve_session("c1"), Ok("acp-sess-1".to_owned()));
+        Ok(())
+    }
+}

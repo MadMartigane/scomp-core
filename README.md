@@ -37,6 +37,7 @@ scomp-core [--config <path>] <command>
 | `serve`         | Serve MCP over Streamable HTTP and the admin UI        |
 | `stdio`         | Serve MCP over stdio                                   |
 | `hash-password` | Read a password on stdin and print its Argon2 hash     |
+| `init`          | Inspect, create or update the configuration file       |
 
 First run:
 

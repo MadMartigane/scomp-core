@@ -1,6 +1,6 @@
 use axum::Router;
 use axum::body::Body;
-use axum::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{Request, StatusCode};
 use scomp_admin_api::{AdminError, AdminState, hash_password, router};
 use scomp_storage::{GLOBAL_SECTOR, Store};
@@ -12,6 +12,7 @@ const PASSWORD: &str = "correct horse";
 struct Reply {
     status: StatusCode,
     set_cookie: Option<String>,
+    cache_control: Option<String>,
     body: Value,
 }
 
@@ -44,11 +45,17 @@ async fn call(
         .get(SET_COOKIE)
         .map(|value| value.to_str().map(str::to_owned))
         .transpose()?;
+    let cache_control = response
+        .headers()
+        .get(CACHE_CONTROL)
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()?;
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     Ok(Reply {
         status,
         set_cookie,
+        cache_control,
         body,
     })
 }
@@ -222,5 +229,30 @@ async fn login_without_configured_password() -> Result<(), Box<dyn std::error::E
 fn invalid_hash_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
     let result = AdminState::new(Store::open_in_memory()?, Some("not-a-phc".into()));
     assert!(matches!(result, Err(AdminError::InvalidHash(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_sets_no_store_and_unknown_api_returns_404() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+
+    let login_reply = call(
+        &app,
+        "POST",
+        "/api/login",
+        None,
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await?;
+    assert_eq!(login_reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(login_reply.cache_control.as_deref(), Some("no-store"));
+
+    let cookie = login(&app).await?;
+    let tokens_reply = call(&app, "GET", "/api/tokens", Some(&cookie), None).await?;
+    assert_eq!(tokens_reply.status, StatusCode::OK);
+    assert_eq!(tokens_reply.cache_control.as_deref(), Some("no-store"));
+
+    let unknown_reply = call(&app, "GET", "/api/unknown", Some(&cookie), None).await?;
+    assert_eq!(unknown_reply.status, StatusCode::NOT_FOUND);
     Ok(())
 }
