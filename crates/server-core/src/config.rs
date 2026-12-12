@@ -397,4 +397,19 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn zero_turn_timeout_is_rejected() {
+        let result = parse_with("[assistant]\nturn_timeout_secs = 0\n", &no_env);
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "assistant.turn_timeout_secs"
+        ));
+    }
+
+    #[test]
+    fn load_rejects_missing_explicit_file() {
+        let result = load(Some(Path::new("/nonexistent/scomp-missing.toml")), &no_env);
+        assert!(matches!(result, Err(ConfigError::Read { .. })));
+    }
 }

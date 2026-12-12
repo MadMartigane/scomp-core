@@ -1,4 +1,5 @@
 //! End-to-end tests: the real `scomp-core` against the deterministic fake ACP agent.
+#![allow(clippy::unwrap_used)]
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -36,6 +37,16 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(turn_timeout_secs: u64, permission_default: &str, fake_args: &[&str]) -> Self {
+        Self::with_options(turn_timeout_secs, permission_default, fake_args, &[], None)
+    }
+
+    fn with_options(
+        turn_timeout_secs: u64,
+        permission_default: &str,
+        fake_args: &[&str],
+        allowed_origins: &[&str],
+        admin_password_hash: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assistant")).unwrap();
         std::fs::write(dir.path().join("assistant/AGENTS.md"), "test assistant").unwrap();
@@ -44,6 +55,15 @@ impl TestEnv {
             .map(|arg| format!("{arg:?}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let origins = allowed_origins
+            .iter()
+            .map(|origin| format!("{origin:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let password_line = match admin_password_hash {
+            Some(hash) => format!("password_hash = {hash:?}\n"),
+            None => String::new(),
+        };
         let text = format!(
             r#"database = "scomp.db"
 default_harness = "fake"
@@ -55,10 +75,11 @@ permission_default = "{permission_default}"
 
 [http]
 bind = "127.0.0.1:0"
+allowed_origins = [{origins}]
 
 [admin]
 bind = "127.0.0.1:0"
-
+{password_line}
 [harnesses.fake]
 command = {FAKE_AGENT:?}
 args = [{args}]
@@ -331,6 +352,345 @@ async fn turn_timeout_cancels_the_turn() {
         let (answer, _) = answer_of(&ask(&client, "session", Some(&id)).await);
         assert!(answer.ends_with("cancelled=1"), "{answer}");
         let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+async fn post_mcp_status(
+    http: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> u16 {
+    let mut request = http
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("Authorization", format!("Bearer {secret}"))
+        .body(LIST_BODY);
+    if let Some(value) = host {
+        request = request.header("Host", value);
+    }
+    if let Some(value) = origin {
+        request = request.header("Origin", value);
+    }
+    request.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_validates_host_and_allowed_origins() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let url = format!("http://{}/mcp", running.mcp_addr);
+        let port = running.mcp_addr.port();
+        let http = reqwest::Client::new();
+
+        for host in [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            assert_eq!(
+                post_mcp_status(&http, &url, &secret, Some(&host), None).await,
+                200,
+                "expected 200 for Host: {host}"
+            );
+        }
+        assert_eq!(
+            post_mcp_status(&http, &url, &secret, Some("evil.example"), None).await,
+            403
+        );
+        running.shutdown().await;
+
+        let env = TestEnv::with_options(60, "reject", &[], &["http://allowed.example"], None);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let url = format!("http://{}/mcp", running.mcp_addr);
+        assert_eq!(
+            post_mcp_status(&http, &url, &secret, None, Some("http://allowed.example")).await,
+            200
+        );
+        assert_eq!(
+            post_mcp_status(&http, &url, &secret, None, Some("http://evil.example")).await,
+            403
+        );
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_lists_and_deletes_shared_memory() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (answer, _) = answer_of(&ask(&client, "memory-lifecycle", None).await);
+        assert_eq!(answer, "memory-lifecycle: ok");
+        let store = env.store();
+        assert!(store.memory_get("global", "alpha/one").unwrap().is_none());
+        assert_eq!(
+            store
+                .memory_get("global", "alpha/two")
+                .unwrap()
+                .unwrap()
+                .content,
+            "v2"
+        );
+        assert_eq!(
+            store
+                .memory_get("global", "beta/one")
+                .unwrap()
+                .unwrap()
+                .content,
+            "v3"
+        );
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+fn run_cli(args: &[&str], stdin_data: Option<&str>) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(SCOMP_CORE);
+    command.args(args);
+    for (name, _) in std::env::vars() {
+        if name.starts_with("SCOMP_") {
+            command.env_remove(name);
+        }
+    }
+    if stdin_data.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(data) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(data.as_bytes()).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn cli_help_version_usage_and_hash_password() {
+    for flag in ["--help", "-h", "--version", "-V"] {
+        let output = run_cli(&[flag], None);
+        assert!(
+            output.status.success(),
+            "{flag} failed: {:?}",
+            output.status
+        );
+        assert!(!output.stdout.is_empty(), "{flag} produced empty stdout");
+    }
+
+    let bogus = run_cli(&["bogus"], None);
+    assert_eq!(bogus.status.code(), Some(2));
+
+    let valid_hash = run_cli(&["hash-password"], Some("admin-pass\n"));
+    assert!(valid_hash.status.success());
+    let hash = String::from_utf8(valid_hash.stdout).unwrap();
+    assert!(hash.trim().starts_with("$argon2id$v=19$"), "{hash}");
+
+    let empty_hash = run_cli(&["hash-password"], Some(""));
+    assert_eq!(empty_hash.status.code(), Some(1));
+
+    let missing_cfg = run_cli(&["--config", "/nonexistent/scomp.toml", "serve"], None);
+    assert_eq!(missing_cfg.status.code(), Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_question_refusal_and_concurrent_busy_errors() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let empty_err = error_text(&ask(&client, "   ", None).await);
+        assert!(
+            empty_err.contains("question must not be empty"),
+            "{empty_err}"
+        );
+
+        let refuse_err = error_text(&ask(&client, "refuse", None).await);
+        assert!(
+            refuse_err.contains("the harness refused to answer"),
+            "{refuse_err}"
+        );
+
+        let (_, id) = answer_of(&ask(&client, "hello", None).await);
+        let slow_fut = ask(&client, "slow-busy", Some(&id));
+        let busy_fut = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ask(&client, "hello", Some(&id)).await
+        };
+        let (slow_res, busy_res) = tokio::join!(slow_fut, busy_fut);
+        let (slow_answer, _) = answer_of(&slow_res);
+        assert_eq!(slow_answer, "slow-busy: done");
+        let busy_err = error_text(&busy_res);
+        assert!(
+            busy_err.contains("a turn is already running in this conversation"),
+            "{busy_err}"
+        );
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_api_end_to_end_with_mcp() {
+    within(async {
+        let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
+        assert!(hash_out.status.success());
+        let hash = String::from_utf8(hash_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+        let admin_base = format!("http://{}", running.admin_addr);
+        let mcp_url = format!("http://{}/mcp", running.mcp_addr);
+        let http = reqwest::Client::new();
+
+        let index = http.get(format!("{admin_base}/")).send().await.unwrap();
+        assert!(
+            matches!(index.status().as_u16(), 200 | 503),
+            "unexpected status for GET /: {}",
+            index.status()
+        );
+        let missing = http
+            .get(format!("{admin_base}/missing.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status().as_u16(), 404);
+
+        let login_res = http
+            .post(format!("{admin_base}/api/login"))
+            .json(&serde_json::json!({ "password": "admin-pass" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_res.status().as_u16(), 204);
+        let cookie = login_res
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let create_res = http
+            .post(format!("{admin_base}/api/tokens"))
+            .header("Cookie", &cookie)
+            .json(&serde_json::json!({ "name": "e2e-admin" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_res.status().as_u16(), 201);
+        let created: serde_json::Value = create_res.json().await.unwrap();
+        let token_id = created["token"]["id"].as_i64().unwrap();
+        let secret1 = created["secret"].as_str().unwrap().to_owned();
+
+        let client = http_client(&running, &secret1, &ProgressCounter::default()).await;
+        let (hello_ans, _) = answer_of(&ask(&client, "hello", None).await);
+        assert_eq!(hello_ans, "echo: hello");
+        let (mem_ans, _) = answer_of(&ask(&client, "memory-roundtrip", None).await);
+        assert_eq!(mem_ans, "memory: fake-value");
+        let _ = client.cancel().await;
+
+        let convs_res = http
+            .get(format!("{admin_base}/api/conversations"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(convs_res.status().as_u16(), 200);
+        let convs: Vec<serde_json::Value> = convs_res.json().await.unwrap();
+        assert!(
+            convs.len() >= 2,
+            "expected >= 2 conversations, got {}",
+            convs.len()
+        );
+
+        let mem_res = http
+            .get(format!("{admin_base}/api/memory"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mem_res.status().as_u16(), 200);
+        let mem_entries: Vec<serde_json::Value> = mem_res.json().await.unwrap();
+        assert!(
+            mem_entries.iter().any(|e| e["key"] == "fake-key"),
+            "expected fake-key in {mem_entries:?}"
+        );
+
+        let rotate_res = http
+            .post(format!("{admin_base}/api/tokens/{token_id}/rotate"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rotate_res.status().as_u16(), 200);
+        let rotated: serde_json::Value = rotate_res.json().await.unwrap();
+        let secret2 = rotated["secret"].as_str().unwrap().to_owned();
+
+        assert_eq!(
+            post_mcp_status(&http, &mcp_url, &secret1, None, None).await,
+            401
+        );
+        assert_eq!(
+            post_mcp_status(&http, &mcp_url, &secret2, None, None).await,
+            200
+        );
+
+        let revoke_res = http
+            .post(format!("{admin_base}/api/tokens/{token_id}/revoke"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status().as_u16(), 204);
+        assert_eq!(
+            post_mcp_status(&http, &mcp_url, &secret2, None, None).await,
+            401
+        );
+
+        let logout_res = http
+            .post(format!("{admin_base}/api/logout"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status().as_u16(), 204);
+
+        let session_res = http
+            .get(format!("{admin_base}/api/session"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(session_res.status().as_u16(), 401);
+
         running.shutdown().await;
     })
     .await;

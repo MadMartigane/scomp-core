@@ -171,7 +171,11 @@ fn clear_error() {
 }
 
 fn field(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or_default().to_owned()
+    match &value[key] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn text_cell(text: &str) -> Result<Element, JsValue> {
@@ -466,4 +470,43 @@ fn token_button(
 
 fn append(parent: &Element, child: &Element) -> Result<(), JsValue> {
     parent.append_child(child).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_extracts_strings_numbers_and_defaults() {
+        let value = json!({
+            "str": "s",
+            "id": 42,
+            "empty": null,
+        });
+        assert_eq!(field(&value, "str"), "s");
+        assert_eq!(field(&value, "id"), "42");
+        assert_eq!(field(&value, "empty"), "");
+        assert_eq!(field(&value, "missing"), "");
+    }
+
+    #[test]
+    fn reply_error_message_uses_server_error_or_fallback() {
+        let with_error = Reply {
+            status: 400,
+            body: json!({ "error": "name must be 1 to 64 characters" }),
+        };
+        assert_eq!(
+            with_error.error_message(),
+            "Request failed (400): name must be 1 to 64 characters"
+        );
+
+        let without_error = Reply {
+            status: 500,
+            body: Value::Null,
+        };
+        assert_eq!(
+            without_error.error_message(),
+            "Request failed (500): unexpected response"
+        );
+    }
 }

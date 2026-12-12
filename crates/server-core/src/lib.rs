@@ -216,12 +216,14 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
     outcome
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve,
     Stdio,
     HashPassword,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Help,
     Version,
@@ -261,9 +263,9 @@ fn init_logging() {
         .init();
 }
 
-fn read_password() -> Result<String, RunError> {
+fn read_password_from(mut reader: impl BufRead) -> Result<String, RunError> {
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    reader.read_line(&mut line)?;
     let password = line.trim_end_matches(['\n', '\r']);
     if password.is_empty() {
         return Err(RunError::Admin(AdminError::Hash(
@@ -271,6 +273,10 @@ fn read_password() -> Result<String, RunError> {
         )));
     }
     Ok(password.to_owned())
+}
+
+fn read_password() -> Result<String, RunError> {
+    read_password_from(std::io::stdin().lock())
 }
 
 fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunError> {
@@ -328,5 +334,85 @@ pub fn main_entry() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Option<Invocation> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parse_args_accepts_commands_and_config_positions() {
+        assert_eq!(
+            parse(&["serve"]),
+            Some(Invocation::Run {
+                config: None,
+                command: Command::Serve,
+            })
+        );
+        assert_eq!(
+            parse(&["stdio"]),
+            Some(Invocation::Run {
+                config: None,
+                command: Command::Stdio,
+            })
+        );
+        assert_eq!(
+            parse(&["hash-password"]),
+            Some(Invocation::Run {
+                config: None,
+                command: Command::HashPassword,
+            })
+        );
+        assert_eq!(
+            parse(&["--config", "a.toml", "serve"]),
+            Some(Invocation::Run {
+                config: Some(PathBuf::from("a.toml")),
+                command: Command::Serve,
+            })
+        );
+        assert_eq!(
+            parse(&["stdio", "--config", "b.toml"]),
+            Some(Invocation::Run {
+                config: Some(PathBuf::from("b.toml")),
+                command: Command::Stdio,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_args_handles_help_and_version() {
+        assert_eq!(parse(&["-h"]), Some(Invocation::Help));
+        assert_eq!(parse(&["--help"]), Some(Invocation::Help));
+        assert_eq!(parse(&["-V"]), Some(Invocation::Version));
+        assert_eq!(parse(&["--version"]), Some(Invocation::Version));
+    }
+
+    #[test]
+    fn parse_args_rejects_invalid_combinations() {
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["unknown"]), None);
+        assert_eq!(parse(&["serve", "stdio"]), None);
+        assert_eq!(parse(&["serve", "serve"]), None);
+        assert_eq!(parse(&["--config"]), None);
+        assert_eq!(parse(&["serve", "--config"]), None);
+    }
+
+    #[test]
+    fn read_password_from_trims_newlines_and_rejects_empty() {
+        assert_eq!(read_password_from(&b"secret\n"[..]).unwrap(), "secret");
+        assert_eq!(read_password_from(&b"secret\r\n"[..]).unwrap(), "secret");
+        assert!(matches!(
+            read_password_from(&b"\n"[..]),
+            Err(RunError::Admin(AdminError::Hash(_)))
+        ));
+        assert!(matches!(
+            read_password_from(&b""[..]),
+            Err(RunError::Admin(AdminError::Hash(_)))
+        ));
     }
 }

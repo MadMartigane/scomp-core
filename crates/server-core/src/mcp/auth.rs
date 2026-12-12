@@ -59,3 +59,129 @@ pub(crate) async fn require_internal_token(
         _ => unauthorized(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::Router;
+    use axum::http::HeaderValue;
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn headers_with_auth(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    async fn send_get(addr: SocketAddr, auth_header: Option<&str>) -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(addr).await?;
+        let mut request =
+            String::from("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(auth) = auth_header {
+            request.push_str("Authorization: ");
+            request.push_str(auth);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok(response)
+    }
+
+    #[test]
+    fn bearer_parses_valid_and_rejects_invalid_headers() {
+        assert_eq!(bearer(&HeaderMap::new()), None);
+        assert_eq!(
+            bearer(&headers_with_auth("Bearer tok-123")),
+            Some("tok-123")
+        );
+        assert_eq!(
+            bearer(&headers_with_auth("bearer tok-123")),
+            Some("tok-123")
+        );
+        assert_eq!(
+            bearer(&headers_with_auth("BEARER   tok-123  ")),
+            Some("tok-123")
+        );
+        assert_eq!(bearer(&headers_with_auth("Bearer ")), None);
+        assert_eq!(bearer(&headers_with_auth("Bearer    ")), None);
+        assert_eq!(bearer(&headers_with_auth("Basic dXNlcjpwYXNz")), None);
+        assert_eq!(bearer(&headers_with_auth("BearerNoSpace")), None);
+    }
+
+    #[tokio::test]
+    async fn require_api_token_enforces_valid_and_revoked_tokens() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let (created, plaintext) = store.token_create("test-token")?;
+
+        let app = Router::new()
+            .route("/", get(|| async { StatusCode::OK }))
+            .layer(from_fn_with_state(store.clone(), require_api_token));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let missing = send_get(addr, None).await?;
+        assert!(missing.starts_with("HTTP/1.1 401"));
+        assert!(
+            missing
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("www-authenticate: Bearer"))
+        );
+
+        let wrong = send_get(addr, Some("Bearer wrong-token")).await?;
+        assert!(wrong.starts_with("HTTP/1.1 401"));
+
+        let auth_value = format!("Bearer {plaintext}");
+        let valid = send_get(addr, Some(&auth_value)).await?;
+        assert!(valid.starts_with("HTTP/1.1 200"));
+
+        assert!(store.token_revoke(created.id)?);
+        let revoked = send_get(addr, Some(&auth_value)).await?;
+        assert!(revoked.starts_with("HTTP/1.1 401"));
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_internal_token_checks_expected_hash() -> TestResult {
+        let expected_hash: Arc<str> = Arc::from(hash_secret("internal-secret"));
+        let app = Router::new()
+            .route("/", get(|| async { StatusCode::OK }))
+            .layer(from_fn_with_state(expected_hash, require_internal_token));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let missing = send_get(addr, None).await?;
+        assert!(missing.starts_with("HTTP/1.1 401"));
+        assert!(
+            missing
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("www-authenticate: Bearer"))
+        );
+
+        let wrong = send_get(addr, Some("Bearer wrong-secret")).await?;
+        assert!(wrong.starts_with("HTTP/1.1 401"));
+
+        let valid = send_get(addr, Some("Bearer internal-secret")).await?;
+        assert!(valid.starts_with("HTTP/1.1 200"));
+
+        server.abort();
+        Ok(())
+    }
+}
