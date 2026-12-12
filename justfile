@@ -8,16 +8,14 @@ default:
 init:
     @bash scripts/init.sh
 
-# Start the MCP HTTP server and Admin UI in dev mode
-dev:
+_require-config:
     @if [[ ! -f scomp.toml ]]; then \
         echo "Error: scomp.toml is missing. Run 'just init' first." >&2; \
         exit 1; \
     fi
-    @if ! python3 -c 'import sys, tomllib; d = tomllib.load(open("scomp.toml", "rb")); sys.exit(0 if d.get("admin", {}).get("password_hash") else 1)'; then \
-        echo "Error: admin.password_hash is missing or empty in scomp.toml. Run 'just init'." >&2; \
-        exit 1; \
-    fi
+
+# Start the MCP HTTP server and Admin UI in dev mode
+dev: _require-config
     @if [[ ! -f target/admin-ui-dist/index.html ]]; then \
         echo "WASM UI missing in target/admin-ui-dist/ -> running 'cargo xtask dist'..."; \
         cargo xtask dist; \
@@ -25,11 +23,7 @@ dev:
     SCOMP_LOG="${SCOMP_LOG:-debug}" cargo run -p scomp-core -- serve --config scomp.toml
 
 # Start the MCP server in stdio mode
-stdio:
-    @if [[ ! -f scomp.toml ]]; then \
-        echo "Error: scomp.toml is missing. Run 'just init' first." >&2; \
-        exit 1; \
-    fi
+stdio: _require-config
     cargo run -p scomp-core -- stdio --config scomp.toml
 
 # Run all workspace tests

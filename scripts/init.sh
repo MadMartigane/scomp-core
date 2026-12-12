@@ -137,6 +137,7 @@ fi
 python3 - "$CONFIG_FILE" "$new_db" "$new_harness" "$new_perm" "$new_http_bind" "$new_admin_bind" "$new_hash" <<'PY'
 import re
 import sys
+import tomllib
 
 cfg_path, db, harness, perm, http_bind, admin_bind, pwd_hash = sys.argv[1:8]
 
@@ -156,54 +157,108 @@ updates = {
     ("admin", "password_hash"): toml_str(pwd_hash),
 }
 
-section = ""
-seen = set()
-out = []
-section_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
-kv_re = re.compile(r"^\s*#?\s*([A-Za-z0-9_]+)\s*=")
+section_re = re.compile(r"^\s*\[(?!\[)\s*([^\]#\s][^\]#]*?)\s*\]\s*(?:#.*)?$")
+array_section_re = re.compile(r"^\s*\[\[.*\]\]\s*(?:#.*)?$")
+kv_re = re.compile(r"^\s*(#?)\s*([A-Za-z0-9_]+)\s*=")
 
-for line in lines:
+def parse_section_header(line):
     m_sec = section_re.match(line)
     if m_sec:
-        section = m_sec.group(1).strip()
+        return True, m_sec.group(1).strip()
+    if array_section_re.match(line):
+        return True, None
+    return False, None
+
+active_keys = set()
+scan_section = ""
+for line in lines:
+    changed, next_sec = parse_section_header(line)
+    if changed:
+        scan_section = next_sec
+        continue
+    m_kv = kv_re.match(line)
+    if m_kv and not m_kv.group(1):
+        active_keys.add((scan_section, m_kv.group(2)))
+
+section = ""
+seen_sections = {""}
+seen = set()
+out = []
+
+def ensure_newline(buf):
+    if buf and not buf[-1].endswith("\n"):
+        buf[-1] += "\n"
+
+def flush_section(sec):
+    if sec is None:
+        return
+    missing = [
+        f"{key} = {val}\n"
+        for (s, key), val in updates.items()
+        if s == sec and (s, key) not in seen
+    ]
+    if not missing:
+        return
+    trailing = []
+    while out and out[-1].strip() == "":
+        trailing.append(out.pop())
+    ensure_newline(out)
+    out.extend(missing)
+    for s, key in updates:
+        if s == sec:
+            seen.add((s, key))
+    if trailing:
+        out.extend(reversed(trailing))
+
+for line in lines:
+    changed, next_sec = parse_section_header(line)
+    if changed:
+        flush_section(section)
+        section = next_sec
+        if section is not None:
+            seen_sections.add(section)
         out.append(line)
         continue
 
     m_kv = kv_re.match(line)
     if m_kv:
-        key = m_kv.group(1)
-        if (section, key) in updates and (section, key) not in seen:
-            out.append(f"{key} = {updates[(section, key)]}\n")
-            seen.add((section, key))
-            continue
+        is_comment = bool(m_kv.group(1))
+        key = m_kv.group(2)
+        if (section, key) in updates:
+            if (section, key) not in seen and (not is_comment or (section, key) not in active_keys):
+                out.append(f"{key} = {updates[(section, key)]}\n")
+                seen.add((section, key))
+                continue
+            if not is_comment:
+                continue
 
     out.append(line)
 
-# Append any key that was missing from an existing config file
+flush_section(section)
+
+# Append any key belonging to a section never seen in the existing config file
 missing_by_sec = {}
 for (sec, key), val in updates.items():
-    if (sec, key) not in seen:
+    if (sec, key) not in seen and sec not in seen_sections:
         missing_by_sec.setdefault(sec, []).append(f"{key} = {val}\n")
 
-if "" in missing_by_sec:
-    out = missing_by_sec.pop("") + out
-
 for sec, kvs in missing_by_sec.items():
-    out.append(f"\n[{sec}]\n")
+    if out:
+        ensure_newline(out)
+        if out[-1].strip() != "":
+            out.append("\n")
+    out.append(f"[{sec}]\n")
     out.extend(kvs)
 
+rendered = "".join(out)
+tomllib.loads(rendered)
+
 with open(cfg_path, "w", encoding="utf-8") as f:
-    f.writelines(out)
+    f.write(rendered)
 PY
 
 echo
 echo "Configuration saved to $CONFIG_FILE."
-
-if [[ ! -f "target/admin-ui-dist/index.html" ]]; then
-  echo
-  echo "WASM UI is not built yet. Running 'cargo xtask dist'..."
-  cargo xtask dist
-fi
 
 echo
 echo "Initialization complete. Start the app with: just dev"
