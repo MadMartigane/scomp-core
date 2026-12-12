@@ -216,9 +216,13 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
     outcome
 }
 
-enum Command {
+enum RuntimeCommand {
     Serve,
     Stdio,
+}
+
+enum Command {
+    Server(RuntimeCommand),
     HashPassword,
 }
 
@@ -240,8 +244,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
             "-h" | "--help" => return Some(Invocation::Help),
             "-V" | "--version" => return Some(Invocation::Version),
             CONFIG_FLAG => config = Some(PathBuf::from(args.next()?)),
-            "serve" if command.is_none() => command = Some(Command::Serve),
-            "stdio" if command.is_none() => command = Some(Command::Stdio),
+            "serve" if command.is_none() => command = Some(Command::Server(RuntimeCommand::Serve)),
+            "stdio" if command.is_none() => command = Some(Command::Server(RuntimeCommand::Stdio)),
             "hash-password" if command.is_none() => command = Some(Command::HashPassword),
             _ => return None,
         }
@@ -274,19 +278,22 @@ fn read_password() -> Result<String, RunError> {
 }
 
 fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunError> {
-    if matches!(command, Command::HashPassword) {
-        let hash = scomp_admin_api::hash_password(&read_password()?)?;
-        writeln!(std::io::stdout(), "{hash}")?;
-        return Ok(());
-    }
+    let runtime_command = match command {
+        Command::HashPassword => {
+            let hash = scomp_admin_api::hash_password(&read_password()?)?;
+            writeln!(std::io::stdout(), "{hash}")?;
+            return Ok(());
+        }
+        Command::Server(cmd) => cmd,
+    };
     let config = config::load(config_path.as_deref(), &|name| std::env::var(name).ok())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        match command {
-            Command::Stdio => run_stdio(config).await,
-            Command::Serve => {
+        match runtime_command {
+            RuntimeCommand::Stdio => run_stdio(config).await,
+            RuntimeCommand::Serve => {
                 let running = start_serve(config).await?;
                 tracing::info!("MCP endpoint http://{}/mcp", running.mcp_addr);
                 tracing::info!("admin UI http://{}/", running.admin_addr);
@@ -294,7 +301,6 @@ fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunErro
                 running.shutdown().await;
                 Ok(())
             }
-            Command::HashPassword => Ok(()),
         }
     })
 }

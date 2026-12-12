@@ -7,8 +7,10 @@ use rmcp::model::ProgressNotificationParam;
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, schemars, tool, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
-use scomp_storage::{Store, StoreError, random_hex};
+use scomp_storage::{Store, random_hex};
 use serde::{Deserialize, Serialize};
+
+use crate::mcp::storage_error;
 
 const CONVERSATION_ID_BYTES: usize = 16;
 
@@ -36,10 +38,6 @@ struct AskAssistantOutput {
     conversation_id: String,
 }
 
-fn storage_error(error: StoreError) -> String {
-    format!("storage error: {error}")
-}
-
 impl AssistantServer {
     pub(crate) fn new(harness: Arc<dyn Harness>, harness_name: Arc<str>, store: Store) -> Self {
         Self {
@@ -49,7 +47,7 @@ impl AssistantServer {
         }
     }
 
-    /// The harness session to continue, or `None` for a new conversation.
+    /// Looks up the harness session for an existing conversation.
     fn resolve_session(&self, conversation_id: &str) -> Result<String, String> {
         let conversation = self
             .store

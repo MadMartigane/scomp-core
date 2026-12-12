@@ -171,7 +171,11 @@ fn clear_error() {
 }
 
 fn field(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or_default().to_owned()
+    match &value[key] {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn text_cell(text: &str) -> Result<Element, JsValue> {
@@ -466,4 +470,18 @@ fn token_button(
 
 fn append(parent: &Element, child: &Element) -> Result<(), JsValue> {
     parent.append_child(child).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::field;
+    use serde_json::json;
+
+    #[test]
+    fn field_extracts_strings_numbers_and_defaults_others() {
+        assert_eq!(field(&json!({ "name": "cli" }), "name"), "cli");
+        assert_eq!(field(&json!({ "id": 42 }), "id"), "42");
+        assert_eq!(field(&json!({ "revoked_at": null }), "revoked_at"), "");
+        assert_eq!(field(&json!({}), "missing"), "");
+    }
 }

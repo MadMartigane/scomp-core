@@ -9,12 +9,13 @@ use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{schemars, tool, tool_router};
-use scomp_storage::{GLOBAL_SECTOR, MemoryEntry, Store, StoreError, hash_secret, random_hex};
+use scomp_storage::{GLOBAL_SECTOR, MemoryEntry, Store, hash_secret, random_hex};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::RunError;
 use crate::mcp::auth::require_internal_token;
+use crate::mcp::storage_error;
 
 const MAX_KEY_CHARS: usize = 256;
 const INTERNAL_TOKEN_BYTES: usize = 32;
@@ -86,10 +87,6 @@ struct MemoryKeys {
 #[schemars(crate = "rmcp::schemars")]
 struct MemoryDeleted {
     deleted: bool,
-}
-
-fn storage_error(error: StoreError) -> String {
-    format!("storage error: {error}")
 }
 
 impl MemoryServer {

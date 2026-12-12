@@ -1,5 +1,7 @@
 //! End-to-end tests: the real `scomp-core` against the deterministic fake ACP agent.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +38,15 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(turn_timeout_secs: u64, permission_default: &str, fake_args: &[&str]) -> Self {
+        Self::with_admin_password(turn_timeout_secs, permission_default, fake_args, None)
+    }
+
+    fn with_admin_password(
+        turn_timeout_secs: u64,
+        permission_default: &str,
+        fake_args: &[&str],
+        password_hash: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assistant")).unwrap();
         std::fs::write(dir.path().join("assistant/AGENTS.md"), "test assistant").unwrap();
@@ -44,6 +55,9 @@ impl TestEnv {
             .map(|arg| format!("{arg:?}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let admin_password_line = password_hash
+            .map(|hash| format!("password_hash = {hash:?}\n"))
+            .unwrap_or_default();
         let text = format!(
             r#"database = "scomp.db"
 default_harness = "fake"
@@ -58,7 +72,7 @@ bind = "127.0.0.1:0"
 
 [admin]
 bind = "127.0.0.1:0"
-
+{admin_password_line}
 [harnesses.fake]
 command = {FAKE_AGENT:?}
 args = [{args}]
@@ -330,6 +344,159 @@ async fn turn_timeout_cancels_the_turn() {
         assert!(started.elapsed() < Duration::from_secs(10));
         let (answer, _) = answer_of(&ask(&client, "session", Some(&id)).await);
         assert!(answer.ends_with("cancelled=1"), "{answer}");
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_api_drives_token_and_displays_memory_and_conversations() {
+    within(async {
+        use tokio::io::AsyncWriteExt;
+
+        let mut cmd = tokio::process::Command::new(SCOMP_CORE);
+        cmd.arg("hash-password")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"e2e-admin-password\n").await.unwrap();
+        stdin.shutdown().await.unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "hash-password failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hash = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        assert!(hash.starts_with("$argon2"), "unexpected hash: {hash}");
+
+        let env = TestEnv::with_admin_password(60, "reject", &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+
+        let base = format!("http://{}", running.admin_addr);
+        let http = reqwest::Client::new();
+
+        let wrong_login = http
+            .post(format!("{base}/api/login"))
+            .json(&serde_json::json!({ "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_login.status().as_u16(), 401);
+
+        let login = http
+            .post(format!("{base}/api/login"))
+            .json(&serde_json::json!({ "password": "e2e-admin-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status().as_u16(), 204);
+        let cookie = login
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(cookie.starts_with("scomp_admin="), "bad cookie: {cookie}");
+
+        let session = http
+            .get(format!("{base}/api/session"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(session.status().as_u16(), 204);
+
+        let created = http
+            .post(format!("{base}/api/tokens"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({ "name": "e2e-admin" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status().as_u16(), 201);
+        let created_json: serde_json::Value = created.json().await.unwrap();
+        let token_id = created_json["token"]["id"].as_i64().unwrap();
+        let old_secret = created_json["secret"].as_str().unwrap().to_owned();
+
+        let client = http_client(&running, &old_secret, &ProgressCounter::default()).await;
+        let (answer, conversation_id) = answer_of(&ask(&client, "memory-roundtrip", None).await);
+        assert_eq!(answer, "memory: fake-value");
+
+        let memory_resp = http
+            .get(format!("{base}/api/memory"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(memory_resp.status().as_u16(), 200);
+        let memory_list: Vec<serde_json::Value> = memory_resp.json().await.unwrap();
+        assert!(
+            memory_list
+                .iter()
+                .any(|entry| entry["key"] == "fake-key" && entry["content"] == "fake-value"),
+            "missing fake-key in memory: {memory_list:?}"
+        );
+
+        let conv_resp = http
+            .get(format!("{base}/api/conversations"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conv_resp.status().as_u16(), 200);
+        let conv_list: Vec<serde_json::Value> = conv_resp.json().await.unwrap();
+        assert!(
+            conv_list
+                .iter()
+                .any(|entry| entry["conversation_id"] == conversation_id
+                    && entry["harness"] == "fake"),
+            "missing conversation {conversation_id} in {conv_list:?}"
+        );
+
+        let rotated = http
+            .post(format!("{base}/api/tokens/{token_id}/rotate"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rotated.status().as_u16(), 200);
+        let rotated_json: serde_json::Value = rotated.json().await.unwrap();
+        let new_secret = rotated_json["secret"].as_str().unwrap();
+        assert_ne!(new_secret, old_secret);
+
+        let revoked = http
+            .post(format!("{base}/api/tokens/{token_id}/revoke"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status().as_u16(), 204);
+
+        let logout = http
+            .post(format!("{base}/api/logout"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status().as_u16(), 204);
+
+        let session_after = http
+            .get(format!("{base}/api/session"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(session_after.status().as_u16(), 401);
+
         let _ = client.cancel().await;
         running.shutdown().await;
     })
