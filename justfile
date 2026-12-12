@@ -1,56 +1,56 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Liste les commandes disponibles
+# List available recipes
 default:
     @just --list
 
-# Initialisation interactive (obligatoire avant le premier `just dev`, relançable à tout moment)
+# Interactive initialization (required before the first `just dev`, safe to re-run anytime)
 init:
     ./scripts/init.sh
 
-# Vérifie que `just init` a bien été exécuté
+# Verify that `just init` has been run
 [private]
 require-init:
     @if [ ! -f scomp.toml ]; then \
-        echo "Erreur : scomp.toml est absent. Lance d'abord 'just init'." >&2; \
+        echo "Error: scomp.toml is missing. Run 'just init' first." >&2; \
         exit 1; \
     fi
 
-# Construit l'interface WASM embarquée si absente
+# Build the embedded WASM UI if missing
 [private]
 ensure-ui:
     @if [ ! -f target/admin-ui-dist/index.html ]; then \
-        echo "Interface WASM absente — construction via 'cargo xtask dist'..."; \
+        echo "WASM UI missing — building via 'cargo xtask dist'..."; \
         cargo xtask dist; \
     fi
 
-# Lance le serveur en mode développement (MCP HTTP + Admin UI)
+# Start the server in development mode (MCP HTTP + Admin UI)
 dev: require-init ensure-ui
     SCOMP_LOG="${SCOMP_LOG:-debug}" cargo run --locked -p scomp-core -- --config scomp.toml serve
 
-# Lance le serveur MCP en mode stdio
+# Start the MCP server in stdio mode
 stdio: require-init
     cargo run --locked -p scomp-core -- --config scomp.toml stdio
 
-# Lance tous les tests du workspace (unitaires, intégration, concurrence, E2E)
+# Run all workspace tests (unit, integration, concurrency, E2E)
 test:
     cargo test --locked --workspace
 
-# Vérifie le formatage et les lints Clippy (même niveau strict que la CI)
+# Check formatting and Clippy lints (same strict level as CI)
 lint:
     cargo fmt --all --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
 
-# Formate tout le workspace avec rustfmt
+# Format the entire workspace with rustfmt
 fmt:
     cargo fmt --all
 
-# Construit le binaire autonome release avec l'UI WASM embarquée
+# Build the standalone release binary with the embedded WASM UI
 dist:
     cargo xtask dist
 
-# Exécute lint + tests rapidement
+# Run lint and tests quickly
 check: lint test
 
-# Exécute toutes les vérifications CI localement (lint + test + dist)
+# Run all CI checks locally (lint + test + dist)
 ci: lint test dist

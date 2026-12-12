@@ -34,20 +34,20 @@ while IFS='=' read -r key value; do
 done <<< "$INIT_INFO"
 
 if [ "${#HARNESS_NAMES[@]}" -eq 0 ]; then
-    echo "Erreur : aucun harnais défini dans [harnesses]." >&2
+    echo "Error: no harnesses defined in [harnesses]." >&2
     exit 1
 fi
 
-echo "=== Initialisation de Scomp Core ==="
+echo "=== Scomp Core Initialization ==="
 if [ "$CONFIG_EXISTS" = "true" ]; then
-    echo "Configuration existante détectée (scomp.toml) — appuie sur Entrée pour conserver les valeurs actuelles."
+    echo "Existing configuration detected (scomp.toml) — press Enter to keep current values."
 else
-    echo "Première initialisation : création de scomp.toml et du dossier data/."
+    echo "First-time initialization: creating scomp.toml and the data/ directory."
 fi
 echo ""
 
 # 1. Default harness (interactive menu preserving any configured harness)
-echo "1) Harnais ACP par défaut :"
+echo "1) Default ACP harness:"
 DEFAULT_CHOICE=""
 CHOICE_RANGE=""
 for i in "${!HARNESS_NAMES[@]}"; do
@@ -66,10 +66,10 @@ done
 
 while true; do
     if [ -n "$DEFAULT_CHOICE" ]; then
-        read -r -p "Choix [$CHOICE_RANGE] (actuel: $CUR_HARNESS, défaut: $DEFAULT_CHOICE) : " HARNESS_CHOICE
+        read -r -p "Choice [$CHOICE_RANGE] (current: $CUR_HARNESS, default: $DEFAULT_CHOICE): " HARNESS_CHOICE
         HARNESS_CHOICE="${HARNESS_CHOICE:-$DEFAULT_CHOICE}"
     else
-        read -r -p "Choix [$CHOICE_RANGE] (actuel: $CUR_HARNESS) : " HARNESS_CHOICE
+        read -r -p "Choice [$CHOICE_RANGE] (current: $CUR_HARNESS): " HARNESS_CHOICE
         if [ -z "$HARNESS_CHOICE" ]; then
             DEFAULT_HARNESS="$CUR_HARNESS"
             break
@@ -90,65 +90,65 @@ while true; do
         DEFAULT_HARNESS="$SELECTED_HARNESS"
         break
     fi
-    echo "Choix invalide. Entre un numéro [$CHOICE_RANGE] ou un nom de harnais défini."
+    echo "Invalid choice. Enter a number [$CHOICE_RANGE] or a configured harness name."
 done
 
 # 2. Default permission policy
-echo "2) Politique de permission par défaut (session/request_permission) :"
-echo "   [1] reject (recommandé)"
+echo "2) Default permission policy (session/request_permission):"
+echo "   [1] reject (recommended)"
 echo "   [2] allow"
 PERM_DEFAULT_CHOICE="1"
 if [ "$CUR_PERMISSION_DEFAULT" = "allow" ]; then
     PERM_DEFAULT_CHOICE="2"
 fi
 while true; do
-    read -r -p "Choix [1/2] (actuel: $CUR_PERMISSION_DEFAULT, défaut: $PERM_DEFAULT_CHOICE) : " PERM_CHOICE
+    read -r -p "Choice [1/2] (current: $CUR_PERMISSION_DEFAULT, default: $PERM_DEFAULT_CHOICE): " PERM_CHOICE
     PERM_CHOICE="${PERM_CHOICE:-$PERM_DEFAULT_CHOICE}"
     case "$PERM_CHOICE" in
         1|reject) PERMISSION_DEFAULT="reject"; break ;;
         2|allow) PERMISSION_DEFAULT="allow"; break ;;
-        *) echo "Choix invalide. Entre 1, 2, reject ou allow." ;;
+        *) echo "Invalid choice. Enter 1, 2, reject, or allow." ;;
     esac
 done
 
 # 3. HTTP MCP bind
-read -r -p "3) Adresse d'écoute MCP HTTP [$CUR_HTTP_BIND] : " HTTP_BIND
+read -r -p "3) MCP HTTP listen address [$CUR_HTTP_BIND]: " HTTP_BIND
 HTTP_BIND="${HTTP_BIND:-$CUR_HTTP_BIND}"
 
 # 4. Admin UI/API bind
-read -r -p "4) Adresse d'écoute Admin UI/API [$CUR_ADMIN_BIND] : " ADMIN_BIND
+read -r -p "4) Admin UI/API listen address [$CUR_ADMIN_BIND]: " ADMIN_BIND
 ADMIN_BIND="${ADMIN_BIND:-$CUR_ADMIN_BIND}"
 
 # 5. SQLite database path
-read -r -p "5) Chemin de la base SQLite [$CUR_DATABASE] : " DATABASE
+read -r -p "5) SQLite database path [$CUR_DATABASE]: " DATABASE
 DATABASE="${DATABASE:-$CUR_DATABASE}"
 
 # 6. Admin password
 NEW_PASSWORD_HASH=""
 while true; do
     if [ "$HAS_PW_HASH" = "true" ]; then
-        read -r -s -p "6) Mot de passe Admin (Entrée pour conserver l'actuel) : " ADMIN_PW
+        read -r -s -p "6) Admin password (press Enter to keep current): " ADMIN_PW
         echo ""
         if [ -z "$ADMIN_PW" ]; then
             break
         fi
     else
-        read -r -s -p "6) Mot de passe Admin (obligatoire) : " ADMIN_PW
+        read -r -s -p "6) Admin password (required): " ADMIN_PW
         echo ""
         if [ -z "$ADMIN_PW" ]; then
-            echo "Le mot de passe administrateur est obligatoire."
+            echo "Admin password is required."
             continue
         fi
     fi
 
-    read -r -s -p "   Confirmer le mot de passe Admin : " ADMIN_PW_CONFIRM
+    read -r -s -p "   Confirm Admin password: " ADMIN_PW_CONFIRM
     echo ""
     if [ "$ADMIN_PW" != "$ADMIN_PW_CONFIRM" ]; then
-        echo "Les mots de passe ne correspondent pas, recommence."
+        echo "Passwords do not match, please try again."
         continue
     fi
 
-    echo "   Hachage Argon2 du mot de passe..."
+    echo "   Hashing password with Argon2..."
     NEW_PASSWORD_HASH="$(printf '%s\n' "$ADMIN_PW" | cargo run --locked -q -p scomp-core -- hash-password)"
     break
 done
@@ -172,12 +172,12 @@ fi
 mkdir -p "$(dirname "$DATABASE")"
 
 echo ""
-echo "Configuration écrite dans scomp.toml :"
-echo "  - Harnais par défaut : $DEFAULT_HARNESS"
-echo "  - Permission défaut  : $PERMISSION_DEFAULT"
+echo "Configuration written to scomp.toml:"
+echo "  - Default harness    : $DEFAULT_HARNESS"
+echo "  - Default permission : $PERMISSION_DEFAULT"
 echo "  - MCP HTTP           : http://$HTTP_BIND/mcp"
 echo "  - Admin UI/API       : http://$ADMIN_BIND/"
-echo "  - Base SQLite        : $DATABASE"
+echo "  - SQLite database    : $DATABASE"
 
 HARNESS_CMD="$DEFAULT_HARNESS"
 for i in "${!HARNESS_NAMES[@]}"; do
@@ -189,5 +189,5 @@ done
 
 if ! command -v "$HARNESS_CMD" >/dev/null 2>&1; then
     echo ""
-    echo "Attention : la commande '$HARNESS_CMD' est introuvable dans le PATH."
+    echo "Warning: command '$HARNESS_CMD' was not found in PATH."
 fi
