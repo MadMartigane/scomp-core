@@ -1,0 +1,171 @@
+//! SQLite storage for Scomp Core: shared memory, conversations and API tokens.
+#![forbid(unsafe_code)]
+
+mod conversations;
+mod memory;
+mod tokens;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::{Connection, TransactionBehavior};
+use sha2::{Digest, Sha256};
+
+pub use conversations::Conversation;
+pub use memory::MemoryEntry;
+pub use tokens::ApiToken;
+
+/// Sector holding the memory shared by the whole assistant in V1.
+pub const GLOBAL_SECTOR: &str = "global";
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const WAL_MODE: &str = "wal";
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+
+/// Errors raised by the storage layer.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("cannot create database directory {path}: {source}")]
+    CreateDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("database lock poisoned")]
+    Poisoned,
+    #[error("system random generator failed: {0}")]
+    Random(String),
+    #[error("unexpected journal mode {0}, expected wal")]
+    JournalMode(String),
+}
+
+/// Handle on one SQLite connection, cheap to clone and safe to share between tasks.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    /// Opens (creating it when missing) a WAL database file and migrates it.
+    pub fn open(path: &Path) -> Result<Store, StoreError> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|source| StoreError::CreateDir {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let journal_mode: String =
+            conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case(WAL_MODE) {
+            return Err(StoreError::JournalMode(journal_mode));
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::finish_open(conn)
+    }
+
+    /// Opens a private in-memory database, mainly for tests.
+    pub fn open_in_memory() -> Result<Store, StoreError> {
+        Self::finish_open(Connection::open_in_memory()?)
+    }
+
+    fn finish_open(mut conn: Connection) -> Result<Store, StoreError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        migrate(&mut conn)?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Returns the schema version stored in `PRAGMA user_version`.
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        self.with_conn(|conn| read_user_version(conn))
+    }
+
+    fn with_conn<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        operation(&mut conn)
+    }
+}
+
+fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
+    Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = read_user_version(&transaction)?;
+    for (index, script) in MIGRATIONS.iter().enumerate() {
+        let target_version = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        if target_version <= version {
+            continue;
+        }
+        transaction.execute_batch(script)?;
+        transaction.pragma_update(None, "user_version", target_version)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Returns `bytes` random bytes as lowercase hex (two characters per byte).
+pub fn random_hex(bytes: usize) -> Result<String, StoreError> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer).map_err(|error| StoreError::Random(error.to_string()))?;
+    Ok(to_hex(&buffer))
+}
+
+/// Returns the lowercase hex SHA-256 of the UTF-8 bytes of `secret`.
+pub fn hash_secret(secret: &str) -> String {
+    to_hex(&Sha256::digest(secret.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn migration_sets_schema_version() -> TestResult {
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_a_file_database_keeps_the_version() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested").join("scomp.db");
+        Store::open(&path)?;
+        assert_eq!(Store::open(&path)?.schema_version()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn random_hex_is_lowercase_hex() -> TestResult {
+        let value = random_hex(16)?;
+        assert_eq!(value.len(), 32);
+        assert!(value.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        Ok(())
+    }
+
+    #[test]
+    fn hash_secret_is_sha256_hex() {
+        assert_eq!(
+            hash_secret("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

@@ -1,0 +1,40 @@
+# Scomp Core example configuration. Copy to scomp.toml.
+
+# SQLite database file (relative to this file).
+database = "data/scomp.db"
+# Harness used for every question; must exist in [harnesses].
+default_harness = "omp"
+
+[assistant]
+# Session workdir holding AGENTS.md and .agents/skills.
+workdir = "assistant"
+# Turn timeout in seconds (at least 1); the turn is cancelled after it.
+turn_timeout_secs = 600
+# Default answer to session/request_permission: "reject" or "allow".
+permission_default = "reject"
+
+[http]
+# Bind address of the public MCP endpoint (POST /mcp).
+bind = "127.0.0.1:8787"
+# Accepted Host header values.
+allowed_hosts = ["localhost", "127.0.0.1", "::1"]
+# Accepted Origin header values (empty: no browser origin accepted).
+allowed_origins = []
+
+[admin]
+# Bind address of the admin UI and API.
+bind = "127.0.0.1:8788"
+# paste the output of: scomp-core hash-password
+# password_hash = ""
+
+[harnesses.omp]
+# Command started for the omp harness.
+command = "omp"
+# Arguments passed to the command.
+args = ["acp"]
+
+[harnesses.agy]
+# Command started for the Antigravity harness.
+command = "agy"
+# Arguments passed to the command.
+args = ["acp"]
