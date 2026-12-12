@@ -7,13 +7,33 @@ All repository artifacts MUST be written in **English**, regardless of the langu
 - Source code, identifiers, comments, and docstrings
 - Scripts, configuration comments, and `justfile` recipes
 - CLI output, UI strings, and error/log messages
-- Documentation (`README.md`, `AGENTS.md`, etc.)
+- Documentation (`README.md`, `AGENTS.md`, `docs/`, etc.)
 - Commit messages and pull request titles/descriptions
+
+## Workspace Rust Standards
+
+- **Edition & Safety**: Workspace uses Rust `edition = "2024"` and enforces `#![forbid(unsafe_code)]`.
+- **Workspace Clippy Lints**: `Cargo.toml` denies `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, and `dbg_macro` outside `#[cfg(test)]`. Use safe iteration (`.get()`, `.zip()`) and propagate `Result` errors cleanly.
+- **Formatting**: All Rust code must pass `cargo fmt --all --check`.
+- **Locked Dependencies**: Use `--locked` for `cargo clippy` and `cargo test`, and do not add unnecessary crate dependencies.
+
+## Admin UI & Design System Rules
+
+All work on `crates/admin-ui/`, `crates/admin-api/src/assets.rs`, or `crates/xtask/` MUST follow the normative specification in [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md):
+
+- **Zero JS/CSS Frameworks**: Pure Rust + `wasm-bindgen`/`web-sys` + vanilla CSS only. No Node.js, npm, or external build tools.
+- **Strict CSP**: Preserve `"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; frame-ancestors 'none'"`. Never introduce inline `<style>`, `style="..."` attributes, inline `<script>`, `data:` URIs, or external `http://`/`https://` URLs.
+- **Tokens-Only CSS**: Define all colors and design primitives inside `@layer tokens { :root { ... } }` in `crates/admin-ui/static/style.css`. Raw color literals (`#...`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `oklch(...)`, etc.) are forbidden outside `@layer tokens`.
+- **Mobile-First & Accessible**: Use `@media (min-width: ...)` breakpoints only (never `@media (max-width: ...)`). Maintain WCAG 2.1 AA contrast (`>= 4.5:1`), `:focus-visible` outlines, and `@media (prefers-reduced-motion: reduce)`.
+- **Safe DOM Construction**: In `crates/admin-ui/src/lib.rs`, use `set_text_content` and typed DOM helpers only—never `set_inner_html` or `inner_html`. Set `data-label` on every table cell (`<td>`) for mobile stacked cards, and preserve `role`/`aria-live` attributes on `#error` and `.secret-panel`.
+- **Static Asset Parity**: Keep `UI_STATIC_FILES` in `crates/xtask/src/main.rs` in exact sync with `crates/admin-ui/static/`.
 
 ## Verification & Quality
 
-Before finishing any change:
+Before finishing any change, run the mandatory validation suite:
 
-- Run `just check` (`cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`).
-- Run `just ci` (adds `cargo xtask dist`) when changing UI, WASM, or build/packaging configuration.
-- Keep `cargo fmt --all --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` completely clean with zero warnings.
+- `just check-ui` (runs `cargo xtask check-ui` to verify CSS tokens, WCAG AA contrast, accessibility, DOM/CSP hygiene, and doc parity)
+- `just check` (runs `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo xtask check-ui`, and `cargo test --locked --workspace`)
+- `just ci` (adds `cargo xtask dist` to build WASM and package the embedded binary)
+
+Keep `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo xtask check-ui`, and `cargo test --locked --workspace` completely clean with zero warnings.

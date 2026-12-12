@@ -1,6 +1,8 @@
 //! Build tooling: `cargo xtask dist` produces the single `scomp-core` binary with the admin UI embedded.
 #![forbid(unsafe_code)]
 
+mod ui_guard;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -12,10 +14,10 @@ use wasm_bindgen_cli_support::Bindgen;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "usage: cargo xtask dist";
+const USAGE: &str = "usage: cargo xtask <dist|check-ui>";
 const UI_PACKAGE: &str = "scomp-admin-ui";
 const UI_WASM_NAME: &str = "scomp_admin_ui";
-const UI_STATIC_FILES: [&str; 3] = ["index.html", "bootstrap.js", "style.css"];
+const UI_STATIC_FILES: [&str; 4] = ["index.html", "bootstrap.js", "style.css", "favicon.svg"];
 const BINARY_NAME: &str = "scomp-core";
 const WASM_OPT_FLAGS: [&str; 7] = [
     "-Oz",
@@ -29,11 +31,15 @@ const WASM_OPT_FLAGS: [&str; 7] = [
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
-    if arguments != ["dist"] {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
-    match dist() {
+    let result = match arguments.as_slice() {
+        [cmd] if cmd == "dist" => dist(),
+        [cmd] if cmd == "check-ui" => check_ui(),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("xtask: error: {error}");
@@ -42,14 +48,33 @@ fn main() -> ExitCode {
     }
 }
 
+fn workspace_root() -> Result<PathBuf> {
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?)
+}
+
+fn check_ui() -> Result<()> {
+    let root = workspace_root()?;
+    step("verify admin UI guardrails");
+    ui_guard::check_workspace(&root, &UI_STATIC_FILES)
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
+    println!(
+        "xtask: check-ui passed ({} static files verified)",
+        UI_STATIC_FILES.len()
+    );
+    Ok(())
+}
+
 fn step(description: &str) {
     eprintln!("xtask: {description}");
 }
 
 fn dist() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()?;
+    let root = workspace_root()?;
+    step("verify admin UI guardrails");
+    ui_guard::check_workspace(&root, &UI_STATIC_FILES)
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)

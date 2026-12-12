@@ -41,6 +41,10 @@ lint:
     cargo fmt --all --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
 
+# Verify Admin UI guardrails (CSS tokens, WCAG AA contrast, accessibility, CSP)
+check-ui:
+    cargo xtask check-ui
+
 # Format the entire workspace with rustfmt
 fmt:
     cargo fmt --all
@@ -49,8 +53,8 @@ fmt:
 dist:
     cargo xtask dist
 
-# Run lint and tests quickly
-check: lint test
+# Run lint, UI guardrails, and tests quickly
+check: lint check-ui test
 
-# Run all CI checks locally (lint + test + dist)
-ci: lint test dist
+# Run all CI checks locally (lint + check-ui + test + dist)
+ci: lint check-ui test dist
