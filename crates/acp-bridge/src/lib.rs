@@ -4,6 +4,7 @@
 
 mod acp;
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
@@ -63,6 +64,23 @@ pub enum PermissionDefault {
     Allow,
 }
 
+impl PermissionDefault {
+    /// Lowercase configuration representation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+impl fmt::Display for PermissionDefault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl FromStr for PermissionDefault {
     type Err = String;
 
@@ -117,6 +135,14 @@ mod tests {
             "allow".parse::<PermissionDefault>(),
             Ok(PermissionDefault::Allow)
         );
+        assert_eq!(
+            "reject".parse::<PermissionDefault>(),
+            Ok(PermissionDefault::Reject)
+        );
+        assert_eq!(PermissionDefault::Reject.as_str(), "reject");
+        assert_eq!(PermissionDefault::Allow.as_str(), "allow");
+        assert_eq!(PermissionDefault::Reject.to_string(), "reject");
+        assert_eq!(PermissionDefault::Allow.to_string(), "allow");
         assert!("yes".parse::<PermissionDefault>().is_err());
     }
 

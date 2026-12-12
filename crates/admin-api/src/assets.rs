@@ -144,11 +144,24 @@ mod tests {
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         let root = app
+            .clone()
             .oneshot(Request::builder().uri("/").body(Body::empty())?)
             .await?;
         if UiAssets::get(INDEX_FILE).is_some() {
             assert_eq!(root.status(), StatusCode::OK);
             assert_security_headers(root.headers(), "text/html; charset=utf-8");
+
+            for (uri, expected_content_type) in [
+                ("/bootstrap.js", "text/javascript; charset=utf-8"),
+                ("/scomp_admin_ui_bg.wasm", "application/wasm"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_security_headers(response.headers(), expected_content_type);
+            }
         } else {
             assert_eq!(root.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body = axum::body::to_bytes(root.into_body(), usize::MAX).await?;

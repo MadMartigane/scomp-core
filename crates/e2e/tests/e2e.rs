@@ -684,6 +684,16 @@ args = [\"--acp\"]
     );
     assert_eq!(loaded.harnesses["custom"].command, "my-acp-bin");
 
+    for bad_stdin in ["", "   \n"] {
+        let bad_pw = run_cli(
+            &["--config", cfg_arg, "init", "--password-hash-stdin"],
+            Some(bad_stdin),
+        );
+        assert_eq!(bad_pw.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&bad_pw.stderr);
+        assert!(stderr.contains("admin.password_hash"), "{stderr}");
+    }
+
     std::fs::write(&cfg_path, "invalid = [toml\n").unwrap();
     let corrupt = run_cli(&["--config", cfg_arg, "init", "--show"], None);
     assert_eq!(corrupt.status.code(), Some(1));
