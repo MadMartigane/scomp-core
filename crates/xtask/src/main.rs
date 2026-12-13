@@ -17,7 +17,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const USAGE: &str = "usage: cargo xtask <dist|check-ui>";
 const UI_PACKAGE: &str = "scomp-admin-ui";
 const UI_WASM_NAME: &str = "scomp_admin_ui";
-const UI_STATIC_FILES: [&str; 4] = ["index.html", "bootstrap.js", "style.css", "favicon.svg"];
+pub(crate) const UI_STATIC_FILES: [&str; 4] =
+    ["index.html", "bootstrap.js", "style.css", "favicon.svg"];
 const BINARY_NAME: &str = "scomp-core";
 const WASM_OPT_FLAGS: [&str; 7] = [
     "-Oz",
