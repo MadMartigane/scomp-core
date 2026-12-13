@@ -33,6 +33,20 @@ impl Reply {
     }
 }
 
+struct TableRow {
+    cells: Vec<Element>,
+    muted: bool,
+}
+
+impl TableRow {
+    fn new(cells: Vec<Element>) -> Self {
+        Self {
+            cells,
+            muted: false,
+        }
+    }
+}
+
 /// Elements of the token section that handlers need to refresh.
 #[derive(Clone)]
 struct TokensView {
@@ -122,9 +136,21 @@ fn element(tag: &str, text: Option<&str>) -> Result<Element, JsValue> {
     Ok(created)
 }
 
-fn button(label: &str) -> Result<Element, JsValue> {
-    let created = element("button", Some(label))?;
+fn element_with_class(tag: &str, class: &str, text: Option<&str>) -> Result<Element, JsValue> {
+    let created = element(tag, text)?;
+    created.set_class_name(class);
+    Ok(created)
+}
+
+fn button(label: &str, class: &str) -> Result<Element, JsValue> {
+    let created = element_with_class("button", class, Some(label))?;
     created.set_attribute("type", "button")?;
+    Ok(created)
+}
+
+fn submit_button(label: &str, class: &str) -> Result<Element, JsValue> {
+    let created = element_with_class("button", class, Some(label))?;
+    created.set_attribute("type", "submit")?;
     Ok(created)
 }
 
@@ -154,10 +180,23 @@ fn input_value(id: &str) -> Result<String, JsValue> {
         .ok_or_else(|| JsValue::from_str(&format!("missing input #{id}")))
 }
 
+fn form_field(id: &str, kind: &str, label_text: &str) -> Result<(Element, Element), JsValue> {
+    let wrapper = element_with_class("div", "field", None)?;
+    let label = element_with_class("label", "field-label", Some(label_text))?;
+    label.set_attribute("for", id)?;
+    let field_input = input(id, kind)?;
+    field_input.set_class_name("input");
+    field_input.set_attribute("required", "")?;
+    append(&wrapper, &label)?;
+    append(&wrapper, &field_input)?;
+    Ok((wrapper, field_input))
+}
+
 fn error_paragraph() -> Result<Element, JsValue> {
-    let paragraph = element("p", None)?;
-    paragraph.set_class_name("error");
+    let paragraph = element_with_class("p", "alert alert--error", None)?;
     paragraph.set_id(ERROR_ELEMENT_ID);
+    paragraph.set_attribute("role", "alert")?;
+    paragraph.set_attribute("aria-live", "assertive")?;
     Ok(paragraph)
 }
 
@@ -183,26 +222,47 @@ fn text_cell(text: &str) -> Result<Element, JsValue> {
 }
 
 /// Replaces the content of `container` with a table of ready-made `td` cells.
-fn fill_table(container: &Element, headers: &[&str], rows: &[Vec<Element>]) -> Result<(), JsValue> {
-    let table = element("table", None)?;
+fn fill_table(container: &Element, headers: &[&str], rows: &[TableRow]) -> Result<(), JsValue> {
+    if rows.is_empty() {
+        container.set_text_content(None);
+        append(
+            container,
+            &element_with_class("p", "empty-state", Some("No entries yet."))?,
+        )?;
+        return Ok(());
+    }
+
+    let table = element_with_class("table", "data-table", None)?;
+    let thead = element("thead", None)?;
     let header_row = element("tr", None)?;
     for header in headers {
-        append(&header_row, &element("th", Some(header))?)?;
+        let th = element("th", Some(header))?;
+        th.set_attribute("scope", "col")?;
+        append(&header_row, &th)?;
     }
-    append(&table, &header_row)?;
-    for cells in rows {
+    append(&thead, &header_row)?;
+    append(&table, &thead)?;
+
+    let tbody = element("tbody", None)?;
+    for table_row in rows {
         let row = element("tr", None)?;
-        for cell in cells {
+        if table_row.muted {
+            row.set_class_name("is-revoked");
+        }
+        for (cell, header) in table_row.cells.iter().zip(headers.iter()) {
+            cell.set_attribute("data-label", header)?;
             row.append_child(cell)?;
         }
-        append(&table, &row)?;
+        append(&tbody, &row)?;
     }
+    append(&table, &tbody)?;
+
     container.set_text_content(None);
     append(container, &table)?;
     Ok(())
 }
 
-fn json_rows(reply: &Reply, keys: &[&str]) -> Result<Vec<Vec<Element>>, JsValue> {
+fn json_rows(reply: &Reply, keys: &[&str]) -> Result<Vec<TableRow>, JsValue> {
     reply
         .body
         .as_array()
@@ -210,9 +270,11 @@ fn json_rows(reply: &Reply, keys: &[&str]) -> Result<Vec<Vec<Element>>, JsValue>
         .unwrap_or_default()
         .iter()
         .map(|item| {
-            keys.iter()
+            let cells = keys
+                .iter()
                 .map(|key| text_cell(&field(item, key)))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(TableRow::new(cells))
         })
         .collect()
 }
@@ -231,14 +293,27 @@ async fn show_initial_view() -> Result<(), JsValue> {
 fn render_login() -> Result<(), JsValue> {
     let app = app_root()?;
     app.set_text_content(None);
-    append(&app, &element("h1", Some("Scomp Core"))?)?;
 
-    let form = element("form", None)?;
-    let label = element("label", Some("Password "))?;
-    append(&label, &input("password", "password")?)?;
-    let submit = element("button", Some("Sign in"))?;
-    submit.set_attribute("type", "submit")?;
-    append(&form, &label)?;
+    let shell = element_with_class("main", "auth-shell", None)?;
+    let card = element_with_class("section", "panel auth-card", None)?;
+    append(
+        &card,
+        &element_with_class("p", "brand-kicker", Some("SCOMP // CORE"))?,
+    )?;
+    append(
+        &card,
+        &element_with_class("h1", "auth-title", Some("Scomp Core"))?,
+    )?;
+    append(
+        &card,
+        &element_with_class("p", "auth-subtitle", Some("Admin Console"))?,
+    )?;
+
+    let form = element_with_class("form", "stack-form", None)?;
+    let (password_field, password_input) = form_field("password", "password", "Password")?;
+    password_input.set_attribute("autocomplete", "current-password")?;
+    let submit = submit_button("Sign in", "btn btn--primary btn--block")?;
+    append(&form, &password_field)?;
     append(&form, &submit)?;
     on(&form, "submit", |event| {
         event.prevent_default();
@@ -246,8 +321,11 @@ fn render_login() -> Result<(), JsValue> {
             report(sign_in().await);
         });
     })?;
-    append(&app, &form)?;
-    append(&app, &error_paragraph()?)?;
+
+    append(&card, &form)?;
+    append(&card, &error_paragraph()?)?;
+    append(&shell, &card)?;
+    append(&app, &shell)?;
     Ok(())
 }
 
@@ -267,34 +345,50 @@ fn render_dashboard() -> Result<(), JsValue> {
     let app = app_root()?;
     app.set_text_content(None);
 
-    let header = element("header", None)?;
-    append(&header, &element("h1", Some("Scomp Core"))?)?;
-    let sign_out = button("Sign out")?;
+    let shell = element_with_class("div", "dashboard-shell", None)?;
+    let header = element_with_class("header", "topbar", None)?;
+    let brand = element_with_class("div", "brand", None)?;
+    let dot = element_with_class("span", "brand-dot", None)?;
+    dot.set_attribute("aria-hidden", "true")?;
+    append(&brand, &dot)?;
+    append(
+        &brand,
+        &element_with_class("h1", "topbar-title", Some("Scomp Core"))?,
+    )?;
+    append(&brand, &element_with_class("span", "badge", Some("Admin"))?)?;
+    append(&header, &brand)?;
+
+    let sign_out = button("Sign out", "btn btn--ghost")?;
     on_click(&sign_out, || {
         spawn_local(async {
             report(sign_out_now().await);
         });
     })?;
     append(&header, &sign_out)?;
-    append(&app, &header)?;
-    append(&app, &error_paragraph()?)?;
+    append(&shell, &header)?;
 
-    let tokens = tokens_section(&app)?;
+    let main = element_with_class("main", "dashboard-main", None)?;
+    append(&main, &error_paragraph()?)?;
+
+    let tokens = tokens_section(&main)?;
     spawn_load_tokens(&tokens);
-    let memory = list_section(&app, "Memory")?;
+    let memory = list_section(&main, "Memory")?;
     spawn_load_list(
         memory,
         "/api/memory",
         &["key", "content", "updated_at"],
         &["Key", "Content", "Updated"],
     );
-    let conversations = list_section(&app, "Conversations")?;
+    let conversations = list_section(&main, "Conversations")?;
     spawn_load_list(
         conversations,
         "/api/conversations",
         &["conversation_id", "harness", "session_id", "updated_at"],
         &["Conversation", "Harness", "ACP session", "Updated"],
     );
+
+    append(&shell, &main)?;
+    append(&app, &shell)?;
     Ok(())
 }
 
@@ -303,16 +397,21 @@ async fn sign_out_now() -> Result<(), JsValue> {
     render_login()
 }
 
-fn section(app: &Element, title: &str) -> Result<Element, JsValue> {
-    let created = element("section", None)?;
-    append(&created, &element("h2", Some(title))?)?;
-    append(app, &created)?;
+fn section(parent: &Element, title: &str) -> Result<Element, JsValue> {
+    let created = element_with_class("section", "panel", None)?;
+    let header = element_with_class("div", "panel-header", None)?;
+    append(
+        &header,
+        &element_with_class("h2", "panel-title", Some(title))?,
+    )?;
+    append(&created, &header)?;
+    append(parent, &created)?;
     Ok(created)
 }
 
-fn list_section(app: &Element, title: &str) -> Result<Element, JsValue> {
-    let created = section(app, title)?;
-    let table = element("div", None)?;
+fn list_section(parent: &Element, title: &str) -> Result<Element, JsValue> {
+    let created = section(parent, title)?;
+    let table = element_with_class("div", "table-wrap", None)?;
     append(&created, &table)?;
     Ok(table)
 }
@@ -342,20 +441,22 @@ async fn load_list(
 
 // ---- API tokens ----
 
-fn tokens_section(app: &Element) -> Result<TokensView, JsValue> {
-    let created = section(app, "API tokens")?;
+fn tokens_section(parent: &Element) -> Result<TokensView, JsValue> {
+    let created = section(parent, "API tokens")?;
 
-    let form = element("form", None)?;
-    let label = element("label", Some("Name "))?;
-    append(&label, &input("token-name", "text")?)?;
-    let create = element("button", Some("Create token"))?;
-    create.set_attribute("type", "submit")?;
-    append(&form, &label)?;
+    let form = element_with_class("form", "inline-form", None)?;
+    let (name_field, name_input) = form_field("token-name", "text", "Name")?;
+    name_input.set_attribute("placeholder", "e.g. mcp-client")?;
+    name_input.set_attribute("maxlength", "64")?;
+    let create = submit_button("Create token", "btn btn--primary")?;
+    append(&form, &name_field)?;
     append(&form, &create)?;
     append(&created, &form)?;
 
-    let secret = element("div", None)?;
-    let table = element("div", None)?;
+    let secret = element_with_class("div", "secret-panel", None)?;
+    secret.set_attribute("role", "status")?;
+    secret.set_attribute("aria-live", "polite")?;
+    let table = element_with_class("div", "table-wrap", None)?;
     append(&created, &secret)?;
     append(&created, &table)?;
 
@@ -406,10 +507,15 @@ async fn token_action(
 }
 
 fn show_secret(view: &TokensView, secret: &str) -> Result<(), JsValue> {
-    let code = element("code", Some(secret))?;
-    code.set_class_name("secret");
-    view.secret.set_text_content(Some(SECRET_NOTICE));
-    append(&view.secret, &code)?;
+    view.secret.set_text_content(None);
+    append(
+        &view.secret,
+        &element_with_class("p", "secret-notice", Some(SECRET_NOTICE))?,
+    )?;
+    append(
+        &view.secret,
+        &element_with_class("code", "secret", Some(secret))?,
+    )?;
     Ok(())
 }
 
@@ -429,27 +535,45 @@ async fn load_tokens(view: &TokensView) -> Result<(), JsValue> {
     )
 }
 
-fn token_row(view: &TokensView, token: &Value) -> Result<Vec<Element>, JsValue> {
+fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
     let id = field(token, "id");
-    let actions = element("td", None)?;
-    if token["revoked_at"].is_null() {
+    let actions = element_with_class("td", "table-actions", None)?;
+    let is_active = token["revoked_at"].is_null();
+    if is_active {
         append(
             &actions,
-            &token_button(view, "Rotate", "rotate", &id, true)?,
+            &token_button(
+                view,
+                "Rotate",
+                "rotate",
+                &id,
+                true,
+                "btn btn--secondary btn--sm",
+            )?,
         )?;
         append(
             &actions,
-            &token_button(view, "Revoke", "revoke", &id, false)?,
+            &token_button(
+                view,
+                "Revoke",
+                "revoke",
+                &id,
+                false,
+                "btn btn--danger btn--sm",
+            )?,
         )?;
     }
-    Ok(vec![
-        text_cell(&id)?,
-        text_cell(&field(token, "name"))?,
-        text_cell(&field(token, "created_at"))?,
-        text_cell(&field(token, "last_used_at"))?,
-        text_cell(&field(token, "revoked_at"))?,
-        actions,
-    ])
+    Ok(TableRow {
+        cells: vec![
+            text_cell(&id)?,
+            text_cell(&field(token, "name"))?,
+            text_cell(&field(token, "created_at"))?,
+            text_cell(&field(token, "last_used_at"))?,
+            text_cell(&field(token, "revoked_at"))?,
+            actions,
+        ],
+        muted: !is_active,
+    })
 }
 
 fn token_button(
@@ -458,8 +582,9 @@ fn token_button(
     action: &str,
     id: &str,
     shows_secret: bool,
+    class: &str,
 ) -> Result<Element, JsValue> {
-    let created = button(label)?;
+    let created = button(label, class)?;
     let view = view.clone();
     let path = format!("/api/tokens/{id}/{action}");
     on_click(&created, move || {

@@ -23,6 +23,8 @@ fn content_type(path: &str) -> &'static str {
         Some("js") => "text/javascript; charset=utf-8",
         Some("wasm") => "application/wasm",
         Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     }
 }
@@ -105,6 +107,8 @@ mod tests {
         );
         assert_eq!(content_type("scomp_admin_ui_bg.wasm"), "application/wasm");
         assert_eq!(content_type("style.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("favicon.svg"), "image/svg+xml");
+        assert_eq!(content_type("font.woff2"), "font/woff2");
         assert_eq!(content_type("data.bin"), "application/octet-stream");
         assert_eq!(content_type("README"), "application/octet-stream");
     }
@@ -154,6 +158,7 @@ mod tests {
             for (uri, expected_content_type) in [
                 ("/bootstrap.js", "text/javascript; charset=utf-8"),
                 ("/scomp_admin_ui_bg.wasm", "application/wasm"),
+                ("/style.css", "text/css; charset=utf-8"),
             ] {
                 let response = app
                     .clone()
@@ -161,6 +166,15 @@ mod tests {
                     .await?;
                 assert_eq!(response.status(), StatusCode::OK);
                 assert_security_headers(response.headers(), expected_content_type);
+            }
+
+            if UiAssets::get("favicon.svg").is_some() {
+                let response = app
+                    .clone()
+                    .oneshot(Request::builder().uri("/favicon.svg").body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_security_headers(response.headers(), "image/svg+xml");
             }
         } else {
             assert_eq!(root.status(), StatusCode::SERVICE_UNAVAILABLE);
