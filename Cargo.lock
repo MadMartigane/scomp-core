@@ -1840,6 +1840,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "scomp-mcp-workbench"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "rmcp",
+ "scomp-admin-api",
+ "scomp-core",
+ "scomp-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "scomp-storage"
 version = "0.1.0"
 dependencies = [
@@ -2243,6 +2265,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
