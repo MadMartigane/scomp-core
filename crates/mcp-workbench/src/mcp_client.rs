@@ -1,0 +1,752 @@
+//! Native `rmcp` Streamable HTTP and stdio client, progress relay, and HTTP auth probe.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotification,
+    CancelledNotificationParam, ClientRequest, NumberOrString, ProgressNotificationParam,
+    ProgressToken, ServerResult,
+};
+use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, RunningService};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::{ClientHandler, RoleClient, ServiceExt};
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::model::{
+    AskResponse, AuthProbeCase, AuthProbeRequest, AuthProbeResponse, ProgressCategory,
+    ProgressEvent, ToolSummary, WorkbenchError, WorkbenchEvent,
+};
+
+const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const TOOLS_LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+const DEFAULT_UNTRUSTED_ORIGIN: &str = "http://evil.example";
+const DEFAULT_UNTRUSTED_HOST: &str = "evil.example";
+
+/// Captures `notifications/progress` events for an MCP turn and optionally broadcasts them.
+#[derive(Clone)]
+pub struct ProgressRelay {
+    request_id: String,
+    events: Arc<Mutex<Vec<ProgressEvent>>>,
+    broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
+    notify_tx: watch::Sender<usize>,
+}
+
+impl ProgressRelay {
+    /// Creates a new progress relay for `request_id`.
+    #[must_use]
+    pub fn new(
+        request_id: impl Into<String>,
+        broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
+    ) -> Self {
+        let (notify_tx, _) = watch::channel(0_usize);
+        Self {
+            request_id: request_id.into(),
+            events: Arc::new(Mutex::new(Vec::new())),
+            broadcaster,
+            notify_tx,
+        }
+    }
+
+    /// Returns all progress events captured so far.
+    pub async fn events(&self) -> Vec<ProgressEvent> {
+        self.events.lock().await.clone()
+    }
+
+    /// Waits until at least `min_count` progress events have been observed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkbenchError::Mcp`] if the watch channel closes before `min_count` is reached.
+    pub async fn wait_for_events(&self, min_count: usize) -> Result<(), WorkbenchError> {
+        let mut rx = self.notify_tx.subscribe();
+        rx.wait_for(|&count| count >= min_count)
+            .await
+            .map(|_| ())
+            .map_err(|err| WorkbenchError::Mcp(format!("progress watch closed: {err}")))
+    }
+
+    async fn record_progress(&self, params: ProgressNotificationParam) {
+        let category = ProgressCategory::from_label(params.message.as_deref().unwrap_or_default());
+        let event = ProgressEvent {
+            request_id: self.request_id.clone(),
+            progress_token: format_progress_token(&params.progress_token),
+            progress: params.progress,
+            total: params.total,
+            message: params.message,
+            category,
+            timestamp_ms: epoch_ms(),
+        };
+
+        self.events.lock().await.push(event.clone());
+        self.notify_tx.send_modify(|count| {
+            *count = count.saturating_add(1);
+        });
+        if let Some(tx) = &self.broadcaster {
+            let _ = tx.send(WorkbenchEvent::Progress(event));
+        }
+    }
+}
+
+impl ClientHandler for ProgressRelay {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.record_progress(params).await;
+    }
+}
+
+/// Connects to an `scomp-core` Streamable HTTP MCP endpoint.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::InvalidInput`] if `mcp_url` is empty, or [`WorkbenchError::Mcp`] if
+/// the MCP handshake fails.
+pub async fn connect_http(
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    relay: ProgressRelay,
+) -> Result<RunningService<RoleClient, ProgressRelay>, WorkbenchError> {
+    let url = mcp_url.trim();
+    if url.is_empty() {
+        return Err(WorkbenchError::InvalidInput(
+            "mcp_url must not be empty".to_owned(),
+        ));
+    }
+
+    let mut cfg = StreamableHttpClientTransportConfig::with_uri(url);
+    if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        cfg = cfg.auth_header(token);
+    }
+
+    let transport = StreamableHttpClientTransport::from_config(cfg);
+    relay
+        .serve(transport)
+        .await
+        .map_err(|err| WorkbenchError::Mcp(format!("failed to connect to {url}: {err}")))
+}
+
+/// Spawns `scomp-core stdio --config <config_path>` and connects via `rmcp` child-process transport.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::Io`] if spawning fails, or [`WorkbenchError::Mcp`] if the MCP
+/// handshake fails.
+pub async fn connect_stdio(
+    scomp_core_bin: &Path,
+    config_path: &Path,
+    relay: ProgressRelay,
+) -> Result<RunningService<RoleClient, ProgressRelay>, WorkbenchError> {
+    let mut command = tokio::process::Command::new(scomp_core_bin);
+    command.arg("stdio").arg("--config").arg(config_path);
+    for (name, _) in std::env::vars() {
+        if name.starts_with("SCOMP_") {
+            command.env_remove(name);
+        }
+    }
+
+    let child = TokioChildProcess::new(command)?;
+    relay
+        .serve(child)
+        .await
+        .map_err(|err| WorkbenchError::Mcp(format!("failed to connect over stdio: {err}")))
+}
+
+/// Lists all MCP tools advertised over Streamable HTTP.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError`] if connecting or calling `tools/list` fails.
+pub async fn list_tools_http(
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+) -> Result<Vec<ToolSummary>, WorkbenchError> {
+    let relay = ProgressRelay::new("tools-list-http", None);
+    let client = connect_http(mcp_url, bearer_token, relay).await?;
+    list_tools_with_client(client).await
+}
+
+/// Lists all MCP tools advertised over `scomp-core stdio`.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError`] if spawning, connecting, or calling `tools/list` fails.
+pub async fn list_tools_stdio(
+    scomp_core_bin: &Path,
+    config_path: &Path,
+) -> Result<Vec<ToolSummary>, WorkbenchError> {
+    let relay = ProgressRelay::new("tools-list-stdio", None);
+    let client = connect_stdio(scomp_core_bin, config_path, relay).await?;
+    list_tools_with_client(client).await
+}
+
+async fn list_tools_with_client(
+    client: RunningService<RoleClient, ProgressRelay>,
+) -> Result<Vec<ToolSummary>, WorkbenchError> {
+    let result = client
+        .list_all_tools()
+        .await
+        .map_err(|err| WorkbenchError::Mcp(format!("tools/list failed: {err}")));
+    let _ = client.cancel().await;
+    let tools = result?;
+    Ok(tools
+        .into_iter()
+        .map(|tool| ToolSummary {
+            name: tool.name.into_owned(),
+            description: tool.description.map(|desc| desc.into_owned()),
+        })
+        .collect())
+}
+
+/// Builds `CallToolRequestParams` for `ask_assistant`.
+#[must_use]
+pub fn ask_params(question: &str, conversation_id: Option<&str>) -> CallToolRequestParams {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert(
+        "question".to_owned(),
+        serde_json::Value::String(question.to_owned()),
+    );
+    if let Some(id) = conversation_id.map(str::trim).filter(|id| !id.is_empty()) {
+        arguments.insert(
+            "conversation_id".to_owned(),
+            serde_json::Value::String(id.to_owned()),
+        );
+    }
+    CallToolRequestParams::new("ask_assistant").with_arguments(arguments)
+}
+
+/// Starts a cancellable `ask_assistant` tool call and returns its progress token and handle.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::Mcp`] if sending the request fails.
+pub async fn start_cancellable_ask(
+    client: &RunningService<RoleClient, ProgressRelay>,
+    question: &str,
+    conversation_id: Option<&str>,
+) -> Result<(ProgressToken, RequestHandle<RoleClient>), WorkbenchError> {
+    let request =
+        ClientRequest::CallToolRequest(CallToolRequest::new(ask_params(question, conversation_id)));
+    let handle = client
+        .peer()
+        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .await
+        .map_err(|err| WorkbenchError::Mcp(format!("failed to send ask_assistant: {err}")))?;
+    Ok((handle.progress_token.clone(), handle))
+}
+
+/// Awaits a previously started `RequestHandle` and extracts its `CallToolResult`.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::Mcp`] if the request fails or returns an unexpected server result.
+pub async fn finish_cancellable_ask(
+    handle: RequestHandle<RoleClient>,
+) -> Result<CallToolResult, WorkbenchError> {
+    match handle.await_response().await {
+        Ok(ServerResult::CallToolResult(result)) => Ok(result),
+        Ok(other) => Err(WorkbenchError::Mcp(format!(
+            "unexpected server result for ask_assistant: {other:?}"
+        ))),
+        Err(err) => Err(WorkbenchError::Mcp(format!("ask_assistant failed: {err}"))),
+    }
+}
+
+/// Calls `ask_assistant` using an existing `rmcp` client, supporting timeout and cancellation.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::Cancelled`] when `cancel_token` fires, or [`WorkbenchError::Mcp`] on
+/// transport, timeout, or protocol failure.
+pub async fn ask_with_client(
+    client: &RunningService<RoleClient, ProgressRelay>,
+    relay: &ProgressRelay,
+    request_id: &str,
+    question: &str,
+    conversation_id: Option<&str>,
+    timeout: Option<Duration>,
+    cancel_token: Option<CancellationToken>,
+) -> Result<AskResponse, WorkbenchError> {
+    let started = Instant::now();
+    let (_, handle) = start_cancellable_ask(client, question, conversation_id).await?;
+    let peer = handle.peer.clone();
+    let mcp_request_id = handle.id.clone();
+
+    let response_fut = handle.await_response();
+    tokio::pin!(response_fut);
+
+    let result = tokio::select! {
+        res = &mut response_fut => {
+            match res {
+                Ok(ServerResult::CallToolResult(tool_result)) => Ok(tool_result),
+                Ok(other) => Err(WorkbenchError::Mcp(format!(
+                    "unexpected server result for ask_assistant: {other:?}"
+                ))),
+                Err(err) => Err(WorkbenchError::Mcp(format!("ask_assistant failed: {err}"))),
+            }
+        }
+        () = async {
+            if let Some(token) = &cancel_token {
+                token.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            send_cancelled_notification(&peer, mcp_request_id, "cancelled by workbench").await;
+            Err(WorkbenchError::Cancelled)
+        }
+        () = async {
+            if let Some(dur) = timeout {
+                tokio::time::sleep(dur).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            send_cancelled_notification(&peer, mcp_request_id, "workbench client timeout").await;
+            let secs = timeout.map_or(0, |d| d.as_secs());
+            Err(WorkbenchError::Mcp(format!(
+                "ask_assistant timed out after {secs}s"
+            )))
+        }
+    }?;
+
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let progress = relay.events().await;
+    Ok(parse_ask_result(
+        request_id.to_owned(),
+        &result,
+        duration_ms,
+        progress,
+    ))
+}
+
+/// Connects over Streamable HTTP, executes `ask_assistant`, and closes the client cleanly.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError`] if connection, execution, or cancellation fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_http(
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    request_id: &str,
+    question: &str,
+    conversation_id: Option<&str>,
+    timeout: Option<Duration>,
+    cancel_token: Option<CancellationToken>,
+    broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
+) -> Result<AskResponse, WorkbenchError> {
+    let relay = ProgressRelay::new(request_id, broadcaster);
+    let client = connect_http(mcp_url, bearer_token, relay.clone()).await?;
+    let outcome = ask_with_client(
+        &client,
+        &relay,
+        request_id,
+        question,
+        conversation_id,
+        timeout,
+        cancel_token,
+    )
+    .await;
+    let _ = client.cancel().await;
+    outcome
+}
+
+/// Spawns `scomp-core stdio`, executes `ask_assistant`, and closes the client cleanly.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError`] if spawning, execution, or cancellation fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_stdio(
+    scomp_core_bin: &Path,
+    config_path: &Path,
+    request_id: &str,
+    question: &str,
+    conversation_id: Option<&str>,
+    timeout: Option<Duration>,
+    cancel_token: Option<CancellationToken>,
+    broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
+) -> Result<AskResponse, WorkbenchError> {
+    let relay = ProgressRelay::new(request_id, broadcaster);
+    let client = connect_stdio(scomp_core_bin, config_path, relay.clone()).await?;
+    let outcome = ask_with_client(
+        &client,
+        &relay,
+        request_id,
+        question,
+        conversation_id,
+        timeout,
+        cancel_token,
+    )
+    .await;
+    let _ = client.cancel().await;
+    outcome
+}
+
+/// Converts a `CallToolResult` from `ask_assistant` into an [`AskResponse`].
+#[must_use]
+pub fn parse_ask_result(
+    request_id: String,
+    result: &CallToolResult,
+    duration_ms: u64,
+    progress: Vec<ProgressEvent>,
+) -> AskResponse {
+    if result.is_error == Some(true) {
+        let error_text = extract_text_content(result)
+            .unwrap_or_else(|| "ask_assistant returned an error".to_owned());
+        return AskResponse {
+            request_id,
+            ok: false,
+            answer: None,
+            conversation_id: None,
+            error: Some(error_text),
+            duration_ms,
+            progress,
+        };
+    }
+
+    let structured = result.structured_content.as_ref();
+    let answer = structured
+        .and_then(|value| value.get("answer"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_text_content(result));
+    let conversation_id = structured
+        .and_then(|value| value.get("conversation_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+
+    AskResponse {
+        request_id,
+        ok: true,
+        answer,
+        conversation_id,
+        error: None,
+        duration_ms,
+        progress,
+    }
+}
+
+/// Probes HTTP Bearer token, `Origin`, and `Host` enforcement against an `scomp-core` MCP endpoint.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::InvalidInput`] if `mcp_url` is empty, or [`WorkbenchError::Http`] if
+/// an HTTP request fails to connect.
+pub async fn probe_http_auth(req: &AuthProbeRequest) -> Result<AuthProbeResponse, WorkbenchError> {
+    let url = req.mcp_url.trim();
+    if url.is_empty() {
+        return Err(WorkbenchError::InvalidInput(
+            "mcp_url must not be empty".to_owned(),
+        ));
+    }
+
+    let http = reqwest::Client::new();
+    let mut cases = Vec::new();
+
+    cases.push(
+        run_auth_probe_case(
+            &http,
+            url,
+            "Missing Authorization header",
+            401,
+            None,
+            None,
+            None,
+        )
+        .await?,
+    );
+
+    cases.push(
+        run_auth_probe_case(
+            &http,
+            url,
+            "Invalid Bearer token",
+            401,
+            Some("invalid-dev-token"),
+            None,
+            None,
+        )
+        .await?,
+    );
+
+    if let Some(valid) = req
+        .valid_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        cases.push(
+            run_auth_probe_case(
+                &http,
+                url,
+                "Valid Bearer token",
+                200,
+                Some(valid),
+                None,
+                None,
+            )
+            .await?,
+        );
+
+        let origin = req
+            .custom_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_UNTRUSTED_ORIGIN);
+        cases.push(
+            run_auth_probe_case(
+                &http,
+                url,
+                &format!("Untrusted Origin ({origin})"),
+                403,
+                Some(valid),
+                None,
+                Some(origin),
+            )
+            .await?,
+        );
+
+        let host = req
+            .custom_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_UNTRUSTED_HOST);
+        cases.push(
+            run_auth_probe_case(
+                &http,
+                url,
+                &format!("Untrusted Host ({host})"),
+                403,
+                Some(valid),
+                Some(host),
+                None,
+            )
+            .await?,
+        );
+    }
+
+    if let Some(revoked) = req
+        .revoked_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        cases.push(
+            run_auth_probe_case(
+                &http,
+                url,
+                "Revoked Bearer token",
+                401,
+                Some(revoked),
+                None,
+                None,
+            )
+            .await?,
+        );
+    }
+
+    let all_passed = cases.iter().all(|case| case.passed);
+    Ok(AuthProbeResponse {
+        mcp_url: url.to_owned(),
+        cases,
+        all_passed,
+    })
+}
+
+async fn run_auth_probe_case(
+    http: &reqwest::Client,
+    url: &str,
+    label: &str,
+    expected_status: u16,
+    bearer_token: Option<&str>,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<AuthProbeCase, WorkbenchError> {
+    let mut request = http
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+        .body(TOOLS_LIST_BODY);
+
+    if let Some(token) = bearer_token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    if let Some(host_val) = host {
+        request = request.header("Host", host_val);
+    }
+    if let Some(origin_val) = origin {
+        request = request.header("Origin", origin_val);
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|err| WorkbenchError::Http(format!("probe \"{label}\" failed: {err}")))?;
+    let actual_status = response.status().as_u16();
+    let passed = actual_status == expected_status;
+    let detail = if passed {
+        format!("HTTP {actual_status} (matches expected {expected_status})")
+    } else {
+        format!("expected HTTP {expected_status}, got HTTP {actual_status}")
+    };
+
+    Ok(AuthProbeCase {
+        label: label.to_owned(),
+        expected_status,
+        actual_status,
+        passed,
+        detail,
+    })
+}
+
+async fn send_cancelled_notification(
+    peer: &rmcp::service::Peer<RoleClient>,
+    request_id: rmcp::model::RequestId,
+    reason: &str,
+) {
+    let notification = CancelledNotification::new(CancelledNotificationParam::new(
+        Some(request_id),
+        Some(reason.to_owned()),
+    ));
+    let _ = peer.send_notification(notification.into()).await;
+}
+
+fn extract_text_content(result: &CallToolResult) -> Option<String> {
+    let parts: Vec<&str> = result
+        .content
+        .iter()
+        .filter_map(|item| item.as_text().map(|text| text.text.as_str()))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn format_progress_token(token: &ProgressToken) -> String {
+    match &token.0 {
+        NumberOrString::Number(n) => n.to_string(),
+        NumberOrString::String(s) => s.to_string(),
+    }
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::ContentBlock;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn ask_params_builds_with_and_without_conversation_id() -> TestResult {
+        let params = ask_params("hello", None);
+        assert_eq!(params.name.as_ref(), "ask_assistant");
+        let args = params.arguments.as_ref().ok_or("missing arguments map")?;
+        assert_eq!(args.get("question").and_then(|v| v.as_str()), Some("hello"));
+        assert!(!args.contains_key("conversation_id"));
+
+        let params_with_conv = ask_params("follow up", Some("  abc123  "));
+        let args_with_conv = params_with_conv
+            .arguments
+            .as_ref()
+            .ok_or("missing arguments map")?;
+        assert_eq!(
+            args_with_conv
+                .get("conversation_id")
+                .and_then(|v| v.as_str()),
+            Some("abc123")
+        );
+
+        let params_empty_conv = ask_params("ignore blank", Some("   "));
+        let args_empty_conv = params_empty_conv
+            .arguments
+            .as_ref()
+            .ok_or("missing arguments map")?;
+        assert!(!args_empty_conv.contains_key("conversation_id"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn progress_relay_records_waits_and_broadcasts() -> TestResult {
+        let (tx, mut rx) = broadcast::channel(8);
+        let relay = ProgressRelay::new("req-42", Some(tx));
+
+        let param = ProgressNotificationParam::new(
+            ProgressToken(NumberOrString::String("tok-7".into())),
+            2.0,
+        )
+        .with_total(5.0)
+        .with_message("using tools");
+
+        relay.record_progress(param).await;
+        relay.wait_for_events(1).await?;
+
+        let events = relay.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].request_id, "req-42");
+        assert_eq!(events[0].progress_token, "tok-7");
+        assert_eq!(events[0].progress, 2.0);
+        assert_eq!(events[0].total, Some(5.0));
+        assert_eq!(events[0].message.as_deref(), Some("using tools"));
+        assert_eq!(events[0].category, ProgressCategory::ToolCall);
+
+        let broadcasted = rx.try_recv()?;
+        match broadcasted {
+            WorkbenchEvent::Progress(ev) => {
+                assert_eq!(ev.request_id, "req-42");
+                assert_eq!(ev.category, ProgressCategory::ToolCall);
+            }
+            _ => return Err("expected WorkbenchEvent::Progress".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_ask_result_handles_structured_success_and_error() -> TestResult {
+        let mut success = CallToolResult::structured(serde_json::json!({
+            "answer": "echo: hello",
+            "conversation_id": "0123456789abcdef0123456789abcdef"
+        }));
+        success.is_error = Some(false);
+
+        let parsed_ok = parse_ask_result("req-1".to_owned(), &success, 42, Vec::new());
+        assert!(parsed_ok.ok);
+        assert_eq!(parsed_ok.answer.as_deref(), Some("echo: hello"));
+        assert_eq!(
+            parsed_ok.conversation_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert!(parsed_ok.error.is_none());
+        assert_eq!(parsed_ok.duration_ms, 42);
+
+        let err_result = CallToolResult::error(vec![ContentBlock::text(
+            "a turn is already running in this conversation",
+        )]);
+        let parsed_err = parse_ask_result("req-2".to_owned(), &err_result, 15, Vec::new());
+        assert!(!parsed_err.ok);
+        assert!(parsed_err.answer.is_none());
+        assert!(parsed_err.conversation_id.is_none());
+        assert_eq!(
+            parsed_err.error.as_deref(),
+            Some("a turn is already running in this conversation")
+        );
+        Ok(())
+    }
+}

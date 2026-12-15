@@ -30,6 +30,7 @@ sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.1"
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = "0.7.20"
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse", "display", "preserve_order"] }
 tower = "0.5.3"
