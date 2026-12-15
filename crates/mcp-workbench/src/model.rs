@@ -29,6 +29,8 @@ pub enum WorkbenchError {
     Sandbox(String),
     #[error("operation cancelled")]
     Cancelled,
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
 }
@@ -111,10 +113,30 @@ pub struct ProgressEvent {
     pub timestamp_ms: u64,
 }
 
+/// Default answer to the harness `session/request_permission` prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPolicy {
+    #[default]
+    Reject,
+    Allow,
+}
+
+impl PermissionPolicy {
+    /// Lowercase configuration representation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Allow => "allow",
+        }
+    }
+}
+
 /// Configuration options for the managed `fake-acp-agent` sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxOptions {
-    pub permission_default: String,
+    pub permission_default: PermissionPolicy,
     pub turn_timeout_secs: u64,
     pub load_only: bool,
 }
@@ -122,7 +144,7 @@ pub struct SandboxOptions {
 impl Default for SandboxOptions {
     fn default() -> Self {
         Self {
-            permission_default: "reject".to_owned(),
+            permission_default: PermissionPolicy::Reject,
             turn_timeout_secs: 30,
             load_only: false,
         }
@@ -142,6 +164,14 @@ pub struct SandboxStatus {
     pub restart_count: u32,
 }
 
+/// Serializable descriptor of a verification scenario returned by `GET /api/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioDescriptor {
+    pub id: ScenarioId,
+    pub title: String,
+    pub requires_sandbox: bool,
+}
+
 /// Overall workbench status returned by `GET /api/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusResponse {
@@ -153,6 +183,7 @@ pub struct StatusResponse {
     pub fake_agent_available: bool,
     pub scomp_core_available: bool,
     pub sandbox: SandboxStatus,
+    pub scenarios: Vec<ScenarioDescriptor>,
 }
 
 /// Request payload for `POST /api/mcp/ask`.
@@ -315,6 +346,16 @@ impl ScenarioId {
             self,
             Self::RestartResume | Self::ConcurrentBusy | Self::TimeoutCancel | Self::Permissions
         )
+    }
+
+    /// Builds the serializable [`ScenarioDescriptor`] for this scenario.
+    #[must_use]
+    pub fn descriptor(&self) -> ScenarioDescriptor {
+        ScenarioDescriptor {
+            id: *self,
+            title: self.title().to_owned(),
+            requires_sandbox: self.requires_sandbox(),
+        }
     }
 }
 
@@ -485,6 +526,41 @@ mod tests {
             serde_json::to_string(&TargetMode::External)?,
             "\"external\""
         );
+        Ok(())
+    }
+
+    #[test]
+    fn permission_policy_roundtrips_lowercase_and_rejects_invalid() -> TestResult {
+        assert_eq!(PermissionPolicy::default(), PermissionPolicy::Reject);
+        assert_eq!(PermissionPolicy::Reject.as_str(), "reject");
+        assert_eq!(PermissionPolicy::Allow.as_str(), "allow");
+        assert_eq!(
+            serde_json::to_string(&PermissionPolicy::Reject)?,
+            "\"reject\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PermissionPolicy::Allow)?,
+            "\"allow\""
+        );
+        assert_eq!(
+            serde_json::from_str::<PermissionPolicy>("\"reject\"")?,
+            PermissionPolicy::Reject
+        );
+        assert_eq!(
+            serde_json::from_str::<PermissionPolicy>("\"allow\"")?,
+            PermissionPolicy::Allow
+        );
+        assert!(serde_json::from_str::<PermissionPolicy>("\"prompt\"").is_err());
+
+        let valid_opts: SandboxOptions = serde_json::from_str(
+            r#"{"permission_default":"allow","turn_timeout_secs":10,"load_only":true}"#,
+        )?;
+        assert_eq!(valid_opts.permission_default, PermissionPolicy::Allow);
+
+        let invalid_opts = serde_json::from_str::<SandboxOptions>(
+            r#"{"permission_default":"prompt","turn_timeout_secs":30,"load_only":false}"#,
+        );
+        assert!(invalid_opts.is_err());
         Ok(())
     }
 

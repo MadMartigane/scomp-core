@@ -1846,6 +1846,7 @@ dependencies = [
  "axum",
  "reqwest",
  "rmcp",
+ "scomp-admin-api",
  "scomp-core",
  "scomp-storage",
  "serde",

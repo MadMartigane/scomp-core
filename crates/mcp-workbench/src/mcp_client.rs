@@ -1,6 +1,6 @@
 //! Native `rmcp` Streamable HTTP and stdio client, progress relay, and HTTP auth probe.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,28 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const TOOLS_LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
 const DEFAULT_UNTRUSTED_ORIGIN: &str = "http://evil.example";
 const DEFAULT_UNTRUSTED_HOST: &str = "evil.example";
+pub(crate) const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Builds a `reqwest::Client` that never follows redirects and enforces `timeout`.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::Http`] if building the underlying HTTP client fails.
+pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, WorkbenchError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|err| WorkbenchError::Http(format!("failed to build HTTP client: {err}")))
+}
+
+pub(crate) fn map_http_err(context: &str, err: reqwest::Error) -> WorkbenchError {
+    if err.is_timeout() {
+        WorkbenchError::Http(format!("{context} timed out: {err}"))
+    } else {
+        WorkbenchError::Http(format!("{context} failed: {err}"))
+    }
+}
 
 /// Captures `notifications/progress` events for an MCP turn and optionally broadcasts them.
 #[derive(Clone)]
@@ -101,87 +123,124 @@ impl ClientHandler for ProgressRelay {
     }
 }
 
-/// Connects to an `scomp-core` Streamable HTTP MCP endpoint.
-///
-/// # Errors
-///
-/// Returns [`WorkbenchError::InvalidInput`] if `mcp_url` is empty, or [`WorkbenchError::Mcp`] if
-/// the MCP handshake fails.
-pub async fn connect_http(
-    mcp_url: &str,
-    bearer_token: Option<&str>,
-    relay: ProgressRelay,
-) -> Result<RunningService<RoleClient, ProgressRelay>, WorkbenchError> {
-    let url = mcp_url.trim();
-    if url.is_empty() {
-        return Err(WorkbenchError::InvalidInput(
-            "mcp_url must not be empty".to_owned(),
-        ));
-    }
-
-    let mut cfg = StreamableHttpClientTransportConfig::with_uri(url);
-    if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
-        cfg = cfg.auth_header(token);
-    }
-
-    let transport = StreamableHttpClientTransport::from_config(cfg);
-    relay
-        .serve(transport)
-        .await
-        .map_err(|err| WorkbenchError::Mcp(format!("failed to connect to {url}: {err}")))
+/// Target MCP endpoint transport configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpEndpoint {
+    /// Streamable HTTP MCP endpoint.
+    Http {
+        mcp_url: String,
+        bearer_token: Option<String>,
+    },
+    /// Child-process `scomp-core stdio` MCP endpoint.
+    Stdio {
+        scomp_core_bin: PathBuf,
+        config_path: PathBuf,
+    },
 }
 
-/// Spawns `scomp-core stdio --config <config_path>` and connects via `rmcp` child-process transport.
-///
-/// # Errors
-///
-/// Returns [`WorkbenchError::Io`] if spawning fails, or [`WorkbenchError::Mcp`] if the MCP
-/// handshake fails.
-pub async fn connect_stdio(
-    scomp_core_bin: &Path,
-    config_path: &Path,
-    relay: ProgressRelay,
-) -> Result<RunningService<RoleClient, ProgressRelay>, WorkbenchError> {
-    let mut command = tokio::process::Command::new(scomp_core_bin);
-    command.arg("stdio").arg("--config").arg(config_path);
-    for (name, _) in std::env::vars() {
-        if name.starts_with("SCOMP_") {
-            command.env_remove(name);
+impl McpEndpoint {
+    /// Builds a Streamable HTTP MCP endpoint.
+    #[must_use]
+    pub fn http(mcp_url: impl Into<String>, bearer_token: Option<&str>) -> Self {
+        Self::Http {
+            mcp_url: mcp_url.into(),
+            bearer_token: bearer_token.map(ToOwned::to_owned),
         }
     }
 
-    let child = TokioChildProcess::new(command)?;
-    relay
-        .serve(child)
-        .await
-        .map_err(|err| WorkbenchError::Mcp(format!("failed to connect over stdio: {err}")))
+    /// Builds a child-process `scomp-core stdio` MCP endpoint.
+    #[must_use]
+    pub fn stdio(scomp_core_bin: impl Into<PathBuf>, config_path: impl Into<PathBuf>) -> Self {
+        Self::Stdio {
+            scomp_core_bin: scomp_core_bin.into(),
+            config_path: config_path.into(),
+        }
+    }
+
+    const fn tools_relay_id(&self) -> &'static str {
+        match self {
+            Self::Http { .. } => "tools-list-http",
+            Self::Stdio { .. } => "tools-list-stdio",
+        }
+    }
 }
 
-/// Lists all MCP tools advertised over Streamable HTTP.
+/// Parameters for executing a single `ask_assistant` turn via [`ask`].
+pub struct AskParams<'a> {
+    pub request_id: &'a str,
+    pub question: &'a str,
+    pub conversation_id: Option<&'a str>,
+    pub timeout: Option<Duration>,
+    pub cancel_token: Option<CancellationToken>,
+    pub broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
+}
+
+/// Connects to an `scomp-core` MCP endpoint over Streamable HTTP or child-process stdio.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::InvalidInput`] if an HTTP `mcp_url` is empty, [`WorkbenchError::Io`]
+/// if spawning `scomp-core` fails, or [`WorkbenchError::Mcp`] if the MCP handshake fails.
+pub async fn connect(
+    endpoint: &McpEndpoint,
+    relay: ProgressRelay,
+) -> Result<RunningService<RoleClient, ProgressRelay>, WorkbenchError> {
+    match endpoint {
+        McpEndpoint::Http {
+            mcp_url,
+            bearer_token,
+        } => {
+            let url = mcp_url.trim();
+            if url.is_empty() {
+                return Err(WorkbenchError::InvalidInput(
+                    "mcp_url must not be empty".to_owned(),
+                ));
+            }
+
+            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url);
+            if let Some(token) = bearer_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                cfg = cfg.auth_header(token);
+            }
+
+            let transport = StreamableHttpClientTransport::from_config(cfg);
+            relay
+                .serve(transport)
+                .await
+                .map_err(|err| WorkbenchError::Mcp(format!("failed to connect to {url}: {err}")))
+        }
+        McpEndpoint::Stdio {
+            scomp_core_bin,
+            config_path,
+        } => {
+            let mut command = tokio::process::Command::new(scomp_core_bin);
+            command.arg("stdio").arg("--config").arg(config_path);
+            for (name, _) in std::env::vars() {
+                if name.starts_with("SCOMP_") {
+                    command.env_remove(name);
+                }
+            }
+
+            let child = TokioChildProcess::new(command)?;
+            relay
+                .serve(child)
+                .await
+                .map_err(|err| WorkbenchError::Mcp(format!("failed to connect over stdio: {err}")))
+        }
+    }
+}
+
+/// Lists all MCP tools advertised by an [`McpEndpoint`].
 ///
 /// # Errors
 ///
 /// Returns [`WorkbenchError`] if connecting or calling `tools/list` fails.
-pub async fn list_tools_http(
-    mcp_url: &str,
-    bearer_token: Option<&str>,
-) -> Result<Vec<ToolSummary>, WorkbenchError> {
-    let relay = ProgressRelay::new("tools-list-http", None);
-    let client = connect_http(mcp_url, bearer_token, relay).await?;
-    list_tools_with_client(client).await
-}
-
-/// Lists all MCP tools advertised over `scomp-core stdio`.
-///
-/// # Errors
-///
-/// Returns [`WorkbenchError`] if spawning, connecting, or calling `tools/list` fails.
-pub async fn list_tools_stdio(
-    scomp_core_bin: &Path,
-    config_path: &Path,
-) -> Result<Vec<ToolSummary>, WorkbenchError> {
-    let relay = ProgressRelay::new("tools-list-stdio", None);
-    let client = connect_stdio(scomp_core_bin, config_path, relay).await?;
+pub async fn list_tools(endpoint: &McpEndpoint) -> Result<Vec<ToolSummary>, WorkbenchError> {
+    let relay = ProgressRelay::new(endpoint.tools_relay_id(), None);
+    let client = connect(endpoint, relay).await?;
     list_tools_with_client(client).await
 }
 
@@ -240,6 +299,18 @@ pub async fn start_cancellable_ask(
     Ok((handle.progress_token.clone(), handle))
 }
 
+fn extract_call_tool_result(
+    res: Result<ServerResult, rmcp::service::ServiceError>,
+) -> Result<CallToolResult, WorkbenchError> {
+    match res {
+        Ok(ServerResult::CallToolResult(result)) => Ok(result),
+        Ok(other) => Err(WorkbenchError::Mcp(format!(
+            "unexpected server result for ask_assistant: {other:?}"
+        ))),
+        Err(err) => Err(WorkbenchError::Mcp(format!("ask_assistant failed: {err}"))),
+    }
+}
+
 /// Awaits a previously started `RequestHandle` and extracts its `CallToolResult`.
 ///
 /// # Errors
@@ -248,13 +319,7 @@ pub async fn start_cancellable_ask(
 pub async fn finish_cancellable_ask(
     handle: RequestHandle<RoleClient>,
 ) -> Result<CallToolResult, WorkbenchError> {
-    match handle.await_response().await {
-        Ok(ServerResult::CallToolResult(result)) => Ok(result),
-        Ok(other) => Err(WorkbenchError::Mcp(format!(
-            "unexpected server result for ask_assistant: {other:?}"
-        ))),
-        Err(err) => Err(WorkbenchError::Mcp(format!("ask_assistant failed: {err}"))),
-    }
+    extract_call_tool_result(handle.await_response().await)
 }
 
 /// Calls `ask_assistant` using an existing `rmcp` client, supporting timeout and cancellation.
@@ -281,15 +346,7 @@ pub async fn ask_with_client(
     tokio::pin!(response_fut);
 
     let result = tokio::select! {
-        res = &mut response_fut => {
-            match res {
-                Ok(ServerResult::CallToolResult(tool_result)) => Ok(tool_result),
-                Ok(other) => Err(WorkbenchError::Mcp(format!(
-                    "unexpected server result for ask_assistant: {other:?}"
-                ))),
-                Err(err) => Err(WorkbenchError::Mcp(format!("ask_assistant failed: {err}"))),
-            }
-        }
+        res = &mut response_fut => extract_call_tool_result(res),
         () = async {
             if let Some(token) = &cancel_token {
                 token.cancelled().await;
@@ -325,64 +382,25 @@ pub async fn ask_with_client(
     ))
 }
 
-/// Connects over Streamable HTTP, executes `ask_assistant`, and closes the client cleanly.
+/// Connects to an [`McpEndpoint`], executes `ask_assistant`, and closes the client cleanly.
 ///
 /// # Errors
 ///
 /// Returns [`WorkbenchError`] if connection, execution, or cancellation fails.
-#[allow(clippy::too_many_arguments)]
-pub async fn ask_http(
-    mcp_url: &str,
-    bearer_token: Option<&str>,
-    request_id: &str,
-    question: &str,
-    conversation_id: Option<&str>,
-    timeout: Option<Duration>,
-    cancel_token: Option<CancellationToken>,
-    broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
+pub async fn ask(
+    endpoint: &McpEndpoint,
+    params: AskParams<'_>,
 ) -> Result<AskResponse, WorkbenchError> {
-    let relay = ProgressRelay::new(request_id, broadcaster);
-    let client = connect_http(mcp_url, bearer_token, relay.clone()).await?;
+    let relay = ProgressRelay::new(params.request_id, params.broadcaster);
+    let client = connect(endpoint, relay.clone()).await?;
     let outcome = ask_with_client(
         &client,
         &relay,
-        request_id,
-        question,
-        conversation_id,
-        timeout,
-        cancel_token,
-    )
-    .await;
-    let _ = client.cancel().await;
-    outcome
-}
-
-/// Spawns `scomp-core stdio`, executes `ask_assistant`, and closes the client cleanly.
-///
-/// # Errors
-///
-/// Returns [`WorkbenchError`] if spawning, execution, or cancellation fails.
-#[allow(clippy::too_many_arguments)]
-pub async fn ask_stdio(
-    scomp_core_bin: &Path,
-    config_path: &Path,
-    request_id: &str,
-    question: &str,
-    conversation_id: Option<&str>,
-    timeout: Option<Duration>,
-    cancel_token: Option<CancellationToken>,
-    broadcaster: Option<broadcast::Sender<WorkbenchEvent>>,
-) -> Result<AskResponse, WorkbenchError> {
-    let relay = ProgressRelay::new(request_id, broadcaster);
-    let client = connect_stdio(scomp_core_bin, config_path, relay.clone()).await?;
-    let outcome = ask_with_client(
-        &client,
-        &relay,
-        request_id,
-        question,
-        conversation_id,
-        timeout,
-        cancel_token,
+        params.request_id,
+        params.question,
+        params.conversation_id,
+        params.timeout,
+        params.cancel_token,
     )
     .await;
     let _ = client.cancel().await;
@@ -440,6 +458,13 @@ pub fn parse_ask_result(
 /// Returns [`WorkbenchError::InvalidInput`] if `mcp_url` is empty, or [`WorkbenchError::Http`] if
 /// an HTTP request fails to connect.
 pub async fn probe_http_auth(req: &AuthProbeRequest) -> Result<AuthProbeResponse, WorkbenchError> {
+    probe_http_auth_with_timeout(req, HTTP_CLIENT_TIMEOUT).await
+}
+
+async fn probe_http_auth_with_timeout(
+    req: &AuthProbeRequest,
+    timeout: Duration,
+) -> Result<AuthProbeResponse, WorkbenchError> {
     let url = req.mcp_url.trim();
     if url.is_empty() {
         return Err(WorkbenchError::InvalidInput(
@@ -447,7 +472,7 @@ pub async fn probe_http_auth(req: &AuthProbeRequest) -> Result<AuthProbeResponse
         ));
     }
 
-    let http = reqwest::Client::new();
+    let http = build_http_client(timeout)?;
     let mut cases = Vec::new();
 
     cases.push(
@@ -591,7 +616,7 @@ async fn run_auth_probe_case(
     let response = request
         .send()
         .await
-        .map_err(|err| WorkbenchError::Http(format!("probe \"{label}\" failed: {err}")))?;
+        .map_err(|err| map_http_err(&format!("probe \"{label}\""), err))?;
     let actual_status = response.status().as_u16();
     let passed = actual_status == expected_status;
     let detail = if passed {
@@ -649,8 +674,15 @@ fn epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::{StatusCode, header::LOCATION};
+    use axum::routing::{any, post};
     use rmcp::model::ContentBlock;
+    use tokio::net::TcpListener;
+
+    use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -747,6 +779,126 @@ mod tests {
             parsed_err.error.as_deref(),
             Some("a turn is already running in this conversation")
         );
+        Ok(())
+    }
+
+    async fn assert_probe_observes_redirect_without_following(status: StatusCode) -> TestResult {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_handler = Arc::clone(&target_hits);
+        let target_router = Router::new().fallback(any(move || {
+            let hits = Arc::clone(&target_hits_handler);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target_listener.local_addr()?;
+        let target_handle =
+            tokio::spawn(async move { axum::serve(target_listener, target_router).await });
+
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let probe_hits_handler = Arc::clone(&probe_hits);
+        let location = format!("http://{target_addr}/redirected");
+        let probe_router = Router::new().route(
+            "/mcp",
+            post(move || {
+                let hits = Arc::clone(&probe_hits_handler);
+                let location = location.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (status, [(LOCATION, location)])
+                }
+            }),
+        );
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let probe_addr = probe_listener.local_addr()?;
+        let probe_handle =
+            tokio::spawn(async move { axum::serve(probe_listener, probe_router).await });
+
+        let resp = probe_http_auth(&AuthProbeRequest {
+            mcp_url: format!("http://{probe_addr}/mcp"),
+            valid_token: Some("valid-token".to_owned()),
+            revoked_token: Some("revoked-token".to_owned()),
+            custom_origin: None,
+            custom_host: None,
+        })
+        .await?;
+
+        probe_handle.abort();
+        target_handle.abort();
+
+        assert!(!resp.all_passed);
+        assert_eq!(resp.cases.len(), 6);
+        for case in &resp.cases {
+            assert_eq!(case.actual_status, status.as_u16());
+            assert!(!case.passed);
+        }
+        assert_eq!(probe_hits.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must not be contacted for {status}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_http_auth_observes_3xx_without_following_redirects() -> TestResult {
+        assert_probe_observes_redirect_without_following(StatusCode::FOUND).await?;
+        assert_probe_observes_redirect_without_following(StatusCode::TEMPORARY_REDIRECT).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_http_auth_times_out_on_stalled_endpoint() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let shutdown_clone = shutdown.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        if let Ok((stream, _)) = accepted {
+                            streams.push(stream);
+                        }
+                    }
+                    () = shutdown_clone.cancelled() => break,
+                }
+            }
+        });
+
+        let req = AuthProbeRequest {
+            mcp_url: format!("http://{addr}/mcp"),
+            valid_token: None,
+            revoked_token: None,
+            custom_origin: None,
+            custom_host: None,
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            probe_http_auth_with_timeout(&req, Duration::from_millis(50)),
+        )
+        .await?;
+
+        shutdown.cancel();
+        let _ = server_task.await;
+
+        match result {
+            Err(WorkbenchError::Http(msg)) => {
+                assert!(
+                    msg.contains("timed out"),
+                    "expected timeout message in WorkbenchError::Http, got: {msg}"
+                );
+            }
+            other => {
+                return Err(format!("expected WorkbenchError::Http timeout, got {other:?}").into());
+            }
+        }
         Ok(())
     }
 }
