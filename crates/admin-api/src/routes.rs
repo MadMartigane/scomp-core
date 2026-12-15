@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
 
@@ -67,6 +67,10 @@ fn token_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "token not found or revoked")
 }
 
+fn token_not_deletable() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "token not found or not revoked")
+}
+
 async fn list_tokens(State(state): State<AdminState>) -> Result<Json<Vec<ApiToken>>, ApiError> {
     Ok(Json(state.store.token_list()?))
 }
@@ -105,6 +109,17 @@ async fn revoke_token(
     }
 }
 
+async fn delete_token(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    if state.store.token_delete(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(token_not_deletable())
+    }
+}
+
 async fn list_memory(State(state): State<AdminState>) -> Result<Json<Vec<MemoryEntry>>, ApiError> {
     Ok(Json(state.store.memory_list(GLOBAL_SECTOR, None)?))
 }
@@ -129,6 +144,7 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/session", get(auth::session))
         .route("/api/tokens", get(list_tokens).post(create_token))
+        .route("/api/tokens/{id}", delete(delete_token))
         .route("/api/tokens/{id}/rotate", post(rotate_token))
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/memory", get(list_memory))
