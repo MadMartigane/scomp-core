@@ -17,9 +17,9 @@ pub use conversations::Conversation;
 pub use memory::MemoryEntry;
 pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,
-    HarnessCapabilities, HarnessHealthCheck, HarnessInput, HarnessRecord, HarnessReferences,
-    PermissionMode, RouterConfigInput, RouterConfigRecord, RouterRuleInput, RouterRuleRecord,
-    RouterStrategy,
+    HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput,
+    HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput, RouterConfigRecord,
+    RouterRuleInput, RouterRuleRecord, RouterStrategy,
 };
 pub use tokens::ApiToken;
 
@@ -51,6 +51,10 @@ pub enum StoreError {
     JournalMode(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("invalid stored data: {0}")]

@@ -1390,6 +1390,7 @@ All wire frames below trace the Section 4 reference scenario (*"Analyze authenti
       - `acp.turn` (`stop_reason`, `duration_ms`)
   - `audit.flush` (background task span for `SqliteBatchSink` transactions)
 - **Strict Secret Redaction**: `tracing` spans and `AuditEvent.details` MUST NEVER record `Authorization` headers, API tokens (`require_api_token`), the 32-byte internal `scomp-memory` Bearer token (`require_internal_token`), or `[harnesses.<name>.env]` secret values.
+- **Harness `env_json` At-Rest Storage & Write-Only Admin API**: `acp_harnesses.env_json` is stored unencrypted in SQLite so runtime child-process spawning can supply configured environment variables (relying on database file permissions and host disk encryption for at-rest protection). All `/api/router/harnesses*` HTTP responses redact `env` values as `{"set": true}` indicators, and `PUT /api/router/harnesses/{name}` supports preserving existing secrets (when `"env"` is omitted or entries pass `{"set": true}`), updating plaintext entries, and removing omitted keys.
 
 ### 7.3 Async `AuditDispatcher` Backpressure & Durability
 

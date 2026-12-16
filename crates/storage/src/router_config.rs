@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::{Store, StoreError};
 
@@ -161,6 +161,7 @@ impl AuditSinkKind {
 
 /// Capability metadata advertised by an ACP harness for capability-first routing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HarnessCapabilities {
     pub domains: Vec<String>,
     pub tags: Vec<String>,
@@ -171,6 +172,7 @@ pub struct HarnessCapabilities {
 
 /// Health-check parameters for an ACP harness.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HarnessHealthCheck {
     pub interval_secs: u64,
     pub failure_threshold: u32,
@@ -187,10 +189,27 @@ impl Default for HarnessHealthCheck {
     }
 }
 
+/// How a single environment variable entry is updated on a harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEnvEntry {
+    /// Set or replace the variable with a new plaintext value.
+    Set(String),
+    /// Preserve the currently stored plaintext value (fails if the key is not currently set).
+    Preserve,
+}
+
+/// Environment variable update policy for [`Store::harness_update_with_env`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEnvUpdate {
+    /// Keep all existing environment variables unchanged.
+    KeepAll,
+    /// Replace the environment map, preserving any [`HarnessEnvEntry::Preserve`] keys.
+    Replace(BTreeMap<String, HarnessEnvEntry>),
+}
+
 /// Input payload for creating or updating an ACP harness.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HarnessInput {
-    pub name: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -203,6 +222,10 @@ pub struct HarnessInput {
 }
 
 /// Stored ACP harness record.
+///
+/// Note: `env` is persisted unencrypted in `acp_harnesses.env_json` for runtime child-process
+/// spawning; external-facing HTTP APIs must redact `env` values rather than returning this field
+/// verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HarnessRecord {
     pub name: String,
@@ -221,6 +244,7 @@ pub struct HarnessRecord {
 
 /// Classifier settings within the global router configuration.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ClassifierSettings {
     pub kind: ClassifierKind,
     pub timeout_ms: u64,
@@ -239,6 +263,7 @@ impl Default for ClassifierSettings {
 
 /// Audit logging settings within the global router configuration.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditSettings {
     pub channel_capacity: u32,
     pub drop_policy: AuditDropPolicy,
@@ -285,7 +310,6 @@ pub struct RouterConfigRecord {
 /// Input payload for creating or updating an MCP -> ACP routing rule.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouterRuleInput {
-    pub id: String,
     pub position: i64,
     pub match_domains: Vec<String>,
     pub match_keywords: Vec<String>,
@@ -562,10 +586,13 @@ struct SerializedHarness {
     hc_cooldown_secs: i64,
 }
 
-fn serialize_harness(input: &HarnessInput) -> Result<SerializedHarness, StoreError> {
+fn serialize_harness(
+    input: &HarnessInput,
+    env: &BTreeMap<String, String>,
+) -> Result<SerializedHarness, StoreError> {
     Ok(SerializedHarness {
         args_json: serde_json::to_string(&input.args)?,
-        env_json: serde_json::to_string(&input.env)?,
+        env_json: serde_json::to_string(env)?,
         enabled: i64::from(input.enabled),
         turn_timeout_secs: input
             .turn_timeout_secs
@@ -584,6 +611,238 @@ fn serialize_harness(input: &HarnessInput) -> Result<SerializedHarness, StoreErr
         hc_failure_threshold: i64::from(input.health_check.failure_threshold),
         hc_cooldown_secs: to_sqlite_i64(input.health_check.cooldown_secs, "hc_cooldown_secs")?,
     })
+}
+
+fn update_harness_row(
+    conn: &Connection,
+    name: &str,
+    input: &HarnessInput,
+    serialized: &SerializedHarness,
+) -> Result<Option<HarnessRecord>, StoreError> {
+    let row = conn
+        .query_row(
+            &format!(
+                "UPDATE acp_harnesses SET
+                     command = ?2,
+                     args_json = ?3,
+                     env_json = ?4,
+                     enabled = ?5,
+                     workdir = ?6,
+                     turn_timeout_secs = ?7,
+                     permission_default = ?8,
+                     cap_domains_json = ?9,
+                     cap_tags_json = ?10,
+                     cap_languages_json = ?11,
+                     cap_priority = ?12,
+                     cap_max_concurrent_sessions = ?13,
+                     hc_interval_secs = ?14,
+                     hc_failure_threshold = ?15,
+                     hc_cooldown_secs = ?16,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE name = ?1
+                 RETURNING {HARNESS_COLUMNS}"
+            ),
+            params![
+                name,
+                input.command,
+                serialized.args_json,
+                serialized.env_json,
+                serialized.enabled,
+                input.workdir,
+                serialized.turn_timeout_secs,
+                serialized.permission_default,
+                serialized.cap_domains_json,
+                serialized.cap_tags_json,
+                serialized.cap_languages_json,
+                serialized.cap_priority,
+                serialized.cap_max_concurrent_sessions,
+                serialized.hc_interval_secs,
+                serialized.hc_failure_threshold,
+                serialized.hc_cooldown_secs,
+            ],
+            HarnessRecord::from_row,
+        )
+        .optional()?;
+    row.transpose()
+}
+
+fn resolve_env_update(
+    existing: BTreeMap<String, String>,
+    env_update: &HarnessEnvUpdate,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    match env_update {
+        HarnessEnvUpdate::KeepAll => Ok(existing),
+        HarnessEnvUpdate::Replace(entries) => {
+            let mut next = BTreeMap::new();
+            for (key, entry) in entries {
+                match entry {
+                    HarnessEnvEntry::Set(value) => {
+                        next.insert(key.clone(), value.clone());
+                    }
+                    HarnessEnvEntry::Preserve => {
+                        let existing_val = existing.get(key).ok_or_else(|| {
+                            StoreError::InvalidInput(format!(
+                                "cannot preserve unknown env key '{key}'"
+                            ))
+                        })?;
+                        next.insert(key.clone(), existing_val.clone());
+                    }
+                }
+            }
+            Ok(next)
+        }
+    }
+}
+
+struct SerializedRule {
+    match_domains_json: String,
+    match_keywords_json: String,
+    match_mime_types_json: String,
+    fallback_harnesses_json: String,
+    timeout_secs: Option<i64>,
+    permission_override: Option<&'static str>,
+}
+
+fn serialize_rule(input: &RouterRuleInput) -> Result<SerializedRule, StoreError> {
+    Ok(SerializedRule {
+        match_domains_json: serde_json::to_string(&input.match_domains)?,
+        match_keywords_json: serde_json::to_string(&input.match_keywords)?,
+        match_mime_types_json: serde_json::to_string(&input.match_mime_types)?,
+        fallback_harnesses_json: serde_json::to_string(&input.fallback_harnesses)?,
+        timeout_secs: input
+            .timeout_secs
+            .map(|v| to_sqlite_i64(v, "timeout_secs"))
+            .transpose()?,
+        permission_override: input
+            .permission_override
+            .as_ref()
+            .map(PermissionMode::as_str),
+    })
+}
+
+fn ensure_harness_exists_tx(conn: &Connection, name: &str) -> Result<(), StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM acp_harnesses WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound("harness not found".to_owned()));
+    }
+    Ok(())
+}
+
+fn ensure_rule_exists_tx(conn: &Connection, id: &str) -> Result<(), StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM router_rules WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound("routing rule not found".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_enabled_harness_tx(
+    conn: &Connection,
+    name: &str,
+    field: &str,
+) -> Result<(), StoreError> {
+    let enabled_raw: Option<i64> = conn
+        .query_row(
+            "SELECT enabled FROM acp_harnesses WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = enabled_raw else {
+        return Err(StoreError::InvalidInput(format!(
+            "{field} references unknown harness '{name}'"
+        )));
+    };
+    if !from_sqlite_bool(raw, "enabled")? {
+        return Err(StoreError::InvalidInput(format!(
+            "{field} references disabled harness '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rule_harnesses_tx(
+    conn: &Connection,
+    target_harness: &str,
+    fallback_harnesses: &[String],
+) -> Result<(), StoreError> {
+    validate_enabled_harness_tx(conn, target_harness, "target_harness")?;
+    for fallback in fallback_harnesses {
+        if fallback == target_harness {
+            return Err(StoreError::InvalidInput(format!(
+                "fallback_harnesses must not include target_harness '{target_harness}'"
+            )));
+        }
+        validate_enabled_harness_tx(conn, fallback, "fallback_harnesses")?;
+    }
+    Ok(())
+}
+
+fn harness_references_conn(conn: &Connection, name: &str) -> Result<HarnessReferences, StoreError> {
+    let default_harness: Option<String> = conn
+        .query_row(
+            "SELECT default_harness FROM router_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let is_default_harness = default_harness.as_deref() == Some(name);
+
+    let mut statement = conn.prepare(
+        "SELECT id, target_harness, fallback_harnesses_json \
+         FROM router_rules ORDER BY position ASC, id ASC",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut rule_ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let target_harness: String = row.get(1)?;
+        let fallback_json: String = row.get(2)?;
+        let fallback_harnesses: Vec<String> = serde_json::from_str(&fallback_json)?;
+        if target_harness == name || fallback_harnesses.iter().any(|h| h == name) {
+            rule_ids.push(id);
+        }
+    }
+
+    Ok(HarnessReferences {
+        is_default_harness,
+        rule_ids,
+    })
+}
+
+fn ensure_harness_unreferenced_tx(
+    conn: &Connection,
+    name: &str,
+    action: &str,
+) -> Result<(), StoreError> {
+    let refs = harness_references_conn(conn, name)?;
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if refs.is_default_harness {
+        reasons.push("router_config.default_harness".to_owned());
+    }
+    if !refs.rule_ids.is_empty() {
+        reasons.push(format!("router rules [{}]", refs.rule_ids.join(", ")));
+    }
+    Err(StoreError::Conflict(format!(
+        "cannot {action} harness '{name}' while referenced by {}",
+        reasons.join(" and ")
+    )))
 }
 
 impl Store {
@@ -613,8 +872,12 @@ impl Store {
     }
 
     /// Creates a new ACP harness, returning `StoreError::Conflict` if `name` already exists.
-    pub fn harness_create(&self, input: &HarnessInput) -> Result<HarnessRecord, StoreError> {
-        let s = serialize_harness(input)?;
+    pub fn harness_create(
+        &self,
+        name: &str,
+        input: &HarnessInput,
+    ) -> Result<HarnessRecord, StoreError> {
+        let s = serialize_harness(input, &input.env)?;
         self.with_conn(|conn| {
             conn.query_row(
                 &format!(
@@ -631,7 +894,7 @@ impl Store {
                      ) RETURNING {HARNESS_COLUMNS}"
                 ),
                 params![
-                    input.name,
+                    name,
                     input.command,
                     s.args_json,
                     s.env_json,
@@ -650,135 +913,114 @@ impl Store {
                 ],
                 HarnessRecord::from_row,
             )
-            .map_err(|err| {
-                map_insert_error(err, format!("harness '{}' already exists", input.name))
-            })?
+            .map_err(|err| map_insert_error(err, format!("harness '{name}' already exists")))?
         })
     }
 
     /// Updates an existing ACP harness by `name`, preserving `created_at`.
+    ///
+    /// Returns `StoreError::NotFound` if missing, or `StoreError::Conflict` if disabling a
+    /// referenced harness.
     pub fn harness_update(
         &self,
         name: &str,
         input: &HarnessInput,
-    ) -> Result<Option<HarnessRecord>, StoreError> {
-        let s = serialize_harness(input)?;
+    ) -> Result<HarnessRecord, StoreError> {
+        let serialized = serialize_harness(input, &input.env)?;
         self.with_conn(|conn| {
-            let row = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_harness_exists_tx(&tx, name)?;
+            if !input.enabled {
+                ensure_harness_unreferenced_tx(&tx, name, "disable")?;
+            }
+            let updated = update_harness_row(&tx, name, input, &serialized)?
+                .ok_or_else(|| StoreError::NotFound("harness not found".to_owned()))?;
+            tx.commit()?;
+            Ok(updated)
+        })
+    }
+
+    /// Atomically updates an existing ACP harness by `name` while preserving or replacing
+    /// environment secrets according to `env_update`.
+    pub fn harness_update_with_env(
+        &self,
+        name: &str,
+        input: &HarnessInput,
+        env_update: &HarnessEnvUpdate,
+    ) -> Result<HarnessRecord, StoreError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing_env_json: Option<String> = tx
                 .query_row(
-                    &format!(
-                        "UPDATE acp_harnesses SET
-                             command = ?2,
-                             args_json = ?3,
-                             env_json = ?4,
-                             enabled = ?5,
-                             workdir = ?6,
-                             turn_timeout_secs = ?7,
-                             permission_default = ?8,
-                             cap_domains_json = ?9,
-                             cap_tags_json = ?10,
-                             cap_languages_json = ?11,
-                             cap_priority = ?12,
-                             cap_max_concurrent_sessions = ?13,
-                             hc_interval_secs = ?14,
-                             hc_failure_threshold = ?15,
-                             hc_cooldown_secs = ?16,
-                             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                         WHERE name = ?1
-                         RETURNING {HARNESS_COLUMNS}"
-                    ),
-                    params![
-                        name,
-                        input.command,
-                        s.args_json,
-                        s.env_json,
-                        s.enabled,
-                        input.workdir,
-                        s.turn_timeout_secs,
-                        s.permission_default,
-                        s.cap_domains_json,
-                        s.cap_tags_json,
-                        s.cap_languages_json,
-                        s.cap_priority,
-                        s.cap_max_concurrent_sessions,
-                        s.hc_interval_secs,
-                        s.hc_failure_threshold,
-                        s.hc_cooldown_secs,
-                    ],
-                    HarnessRecord::from_row,
+                    "SELECT env_json FROM acp_harnesses WHERE name = ?1",
+                    params![name],
+                    |row| row.get(0),
                 )
                 .optional()?;
-            row.transpose()
+            let Some(existing_env_json) = existing_env_json else {
+                return Err(StoreError::NotFound("harness not found".to_owned()));
+            };
+            if !input.enabled {
+                ensure_harness_unreferenced_tx(&tx, name, "disable")?;
+            }
+            let existing_env: BTreeMap<String, String> = serde_json::from_str(&existing_env_json)?;
+            let resolved_env = resolve_env_update(existing_env, env_update)?;
+            let serialized = serialize_harness(input, &resolved_env)?;
+            let updated = update_harness_row(&tx, name, input, &serialized)?
+                .ok_or_else(|| StoreError::NotFound("harness not found".to_owned()))?;
+            tx.commit()?;
+            Ok(updated)
         })
     }
 
     /// Enables or disables an ACP harness by `name`.
+    ///
+    /// Returns `StoreError::NotFound` if missing, or `StoreError::Conflict` if disabling a
+    /// referenced harness.
     pub fn harness_set_enabled(
         &self,
         name: &str,
         enabled: bool,
-    ) -> Result<Option<HarnessRecord>, StoreError> {
+    ) -> Result<HarnessRecord, StoreError> {
         self.with_conn(|conn| {
-            let row = conn
-                .query_row(
-                    &format!(
-                        "UPDATE acp_harnesses SET
-                             enabled = ?2,
-                             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                         WHERE name = ?1
-                         RETURNING {HARNESS_COLUMNS}"
-                    ),
-                    params![name, i64::from(enabled)],
-                    HarnessRecord::from_row,
-                )
-                .optional()?;
-            row.transpose()
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_harness_exists_tx(&tx, name)?;
+            if !enabled {
+                ensure_harness_unreferenced_tx(&tx, name, "disable")?;
+            }
+            let updated = tx.query_row(
+                &format!(
+                    "UPDATE acp_harnesses SET
+                         enabled = ?2,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE name = ?1
+                     RETURNING {HARNESS_COLUMNS}"
+                ),
+                params![name, i64::from(enabled)],
+                HarnessRecord::from_row,
+            )??;
+            tx.commit()?;
+            Ok(updated)
         })
     }
 
-    /// Deletes an ACP harness by `name`; returns `true` when a row was removed.
-    pub fn harness_delete(&self, name: &str) -> Result<bool, StoreError> {
+    /// Deletes an ACP harness by `name`.
+    ///
+    /// Returns `StoreError::NotFound` if missing, or `StoreError::Conflict` if referenced.
+    pub fn harness_delete(&self, name: &str) -> Result<(), StoreError> {
         self.with_conn(|conn| {
-            let deleted =
-                conn.execute("DELETE FROM acp_harnesses WHERE name = ?1", params![name])?;
-            Ok(deleted == 1)
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_harness_exists_tx(&tx, name)?;
+            ensure_harness_unreferenced_tx(&tx, name, "delete")?;
+            tx.execute("DELETE FROM acp_harnesses WHERE name = ?1", params![name])?;
+            tx.commit()?;
+            Ok(())
         })
     }
 
     /// Returns references to `name` in `router_config.default_harness` and `router_rules`.
     pub fn harness_references(&self, name: &str) -> Result<HarnessReferences, StoreError> {
-        self.with_conn(|conn| {
-            let default_harness: Option<String> = conn
-                .query_row(
-                    "SELECT default_harness FROM router_config WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
-            let is_default_harness = default_harness.as_deref() == Some(name);
-
-            let mut statement = conn.prepare(
-                "SELECT id, target_harness, fallback_harnesses_json \
-                 FROM router_rules ORDER BY position ASC, id ASC",
-            )?;
-            let mut rows = statement.query([])?;
-            let mut rule_ids = Vec::new();
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let target_harness: String = row.get(1)?;
-                let fallback_json: String = row.get(2)?;
-                let fallback_harnesses: Vec<String> = serde_json::from_str(&fallback_json)?;
-                if target_harness == name || fallback_harnesses.iter().any(|h| h == name) {
-                    rule_ids.push(id);
-                }
-            }
-
-            Ok(HarnessReferences {
-                is_default_harness,
-                rule_ids,
-            })
-        })
+        self.with_conn(|conn| harness_references_conn(conn, name))
     }
 
     /// Reads the singleton router configuration row.
@@ -792,7 +1034,7 @@ impl Store {
         })
     }
 
-    /// Updates the singleton router configuration row.
+    /// Updates the singleton router configuration row, validating `default_harness` atomically.
     pub fn router_config_update(
         &self,
         input: &RouterConfigInput,
@@ -812,7 +1054,11 @@ impl Store {
             to_sqlite_i64(input.audit.flush_interval_ms, "audit_flush_interval_ms")?;
 
         self.with_conn(|conn| {
-            conn.query_row(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(ref name) = input.default_harness {
+                validate_enabled_harness_tx(&tx, name, "default_harness")?;
+            }
+            let updated = tx.query_row(
                 &format!(
                     "UPDATE router_config SET
                          strategy = ?1,
@@ -846,7 +1092,9 @@ impl Store {
                     audit_flush_interval_ms,
                 ],
                 RouterConfigRecord::from_row,
-            )?
+            )??;
+            tx.commit()?;
+            Ok(updated)
         })
     }
 
@@ -875,107 +1123,97 @@ impl Store {
         })
     }
 
-    /// Creates a new routing rule, returning `StoreError::Conflict` if `id` already exists.
+    /// Creates a new routing rule, validating referenced harnesses atomically.
+    ///
+    /// Returns `StoreError::InvalidInput` if any referenced harness is unknown or disabled, or
+    /// `StoreError::Conflict` if `id` already exists.
     pub fn router_rule_create(
-        &self,
-        input: &RouterRuleInput,
-    ) -> Result<RouterRuleRecord, StoreError> {
-        let match_domains_json = serde_json::to_string(&input.match_domains)?;
-        let match_keywords_json = serde_json::to_string(&input.match_keywords)?;
-        let match_mime_types_json = serde_json::to_string(&input.match_mime_types)?;
-        let fallback_harnesses_json = serde_json::to_string(&input.fallback_harnesses)?;
-        let timeout_secs = input
-            .timeout_secs
-            .map(|v| to_sqlite_i64(v, "timeout_secs"))
-            .transpose()?;
-        let permission_override = input
-            .permission_override
-            .as_ref()
-            .map(PermissionMode::as_str);
-
-        self.with_conn(|conn| {
-            conn.query_row(
-                &format!(
-                    "INSERT INTO router_rules (
-                         id, position, match_domains_json, match_keywords_json,
-                         match_mime_types_json, target_harness, fallback_harnesses_json,
-                         timeout_secs, permission_override, created_at, updated_at
-                     ) VALUES (
-                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                         strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                         strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                     ) RETURNING {ROUTER_RULE_COLUMNS}"
-                ),
-                params![
-                    input.id,
-                    input.position,
-                    match_domains_json,
-                    match_keywords_json,
-                    match_mime_types_json,
-                    input.target_harness,
-                    fallback_harnesses_json,
-                    timeout_secs,
-                    permission_override,
-                ],
-                RouterRuleRecord::from_row,
-            )
-            .map_err(|err| {
-                map_insert_error(err, format!("router rule '{}' already exists", input.id))
-            })?
-        })
-    }
-
-    /// Updates an existing routing rule by `id`, preserving `created_at`.
-    pub fn router_rule_update(
         &self,
         id: &str,
         input: &RouterRuleInput,
-    ) -> Result<Option<RouterRuleRecord>, StoreError> {
-        let match_domains_json = serde_json::to_string(&input.match_domains)?;
-        let match_keywords_json = serde_json::to_string(&input.match_keywords)?;
-        let match_mime_types_json = serde_json::to_string(&input.match_mime_types)?;
-        let fallback_harnesses_json = serde_json::to_string(&input.fallback_harnesses)?;
-        let timeout_secs = input
-            .timeout_secs
-            .map(|v| to_sqlite_i64(v, "timeout_secs"))
-            .transpose()?;
-        let permission_override = input
-            .permission_override
-            .as_ref()
-            .map(PermissionMode::as_str);
+    ) -> Result<RouterRuleRecord, StoreError> {
+        let s = serialize_rule(input)?;
 
         self.with_conn(|conn| {
-            let row = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            validate_rule_harnesses_tx(&tx, &input.target_harness, &input.fallback_harnesses)?;
+            let created = tx
                 .query_row(
                     &format!(
-                        "UPDATE router_rules SET
-                             position = ?2,
-                             match_domains_json = ?3,
-                             match_keywords_json = ?4,
-                             match_mime_types_json = ?5,
-                             target_harness = ?6,
-                             fallback_harnesses_json = ?7,
-                             timeout_secs = ?8,
-                             permission_override = ?9,
-                             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                         WHERE id = ?1
-                         RETURNING {ROUTER_RULE_COLUMNS}"
+                        "INSERT INTO router_rules (
+                             id, position, match_domains_json, match_keywords_json,
+                             match_mime_types_json, target_harness, fallback_harnesses_json,
+                             timeout_secs, permission_override, created_at, updated_at
+                         ) VALUES (
+                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                             strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                             strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                         ) RETURNING {ROUTER_RULE_COLUMNS}"
                     ),
                     params![
                         id,
                         input.position,
-                        match_domains_json,
-                        match_keywords_json,
-                        match_mime_types_json,
+                        s.match_domains_json,
+                        s.match_keywords_json,
+                        s.match_mime_types_json,
                         input.target_harness,
-                        fallback_harnesses_json,
-                        timeout_secs,
-                        permission_override,
+                        s.fallback_harnesses_json,
+                        s.timeout_secs,
+                        s.permission_override,
                     ],
                     RouterRuleRecord::from_row,
                 )
-                .optional()?;
-            row.transpose()
+                .map_err(|err| {
+                    map_insert_error(err, format!("router rule '{id}' already exists"))
+                })??;
+            tx.commit()?;
+            Ok(created)
+        })
+    }
+
+    /// Updates an existing routing rule by `id`, preserving `created_at` and validating referenced
+    /// harnesses atomically.
+    pub fn router_rule_update(
+        &self,
+        id: &str,
+        input: &RouterRuleInput,
+    ) -> Result<RouterRuleRecord, StoreError> {
+        let s = serialize_rule(input)?;
+
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_rule_exists_tx(&tx, id)?;
+            validate_rule_harnesses_tx(&tx, &input.target_harness, &input.fallback_harnesses)?;
+            let updated = tx.query_row(
+                &format!(
+                    "UPDATE router_rules SET
+                         position = ?2,
+                         match_domains_json = ?3,
+                         match_keywords_json = ?4,
+                         match_mime_types_json = ?5,
+                         target_harness = ?6,
+                         fallback_harnesses_json = ?7,
+                         timeout_secs = ?8,
+                         permission_override = ?9,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id = ?1
+                     RETURNING {ROUTER_RULE_COLUMNS}"
+                ),
+                params![
+                    id,
+                    input.position,
+                    s.match_domains_json,
+                    s.match_keywords_json,
+                    s.match_mime_types_json,
+                    input.target_harness,
+                    s.fallback_harnesses_json,
+                    s.timeout_secs,
+                    s.permission_override,
+                ],
+                RouterRuleRecord::from_row,
+            )??;
+            tx.commit()?;
+            Ok(updated)
         })
     }
 
@@ -994,9 +1232,8 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn sample_harness(name: &str) -> HarnessInput {
+    fn sample_harness() -> HarnessInput {
         HarnessInput {
-            name: name.to_string(),
             command: "codex-acp".to_string(),
             args: vec!["--stdio".to_string()],
             env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
@@ -1019,9 +1256,8 @@ mod tests {
         }
     }
 
-    fn sample_rule(id: &str, position: i64, target: &str) -> RouterRuleInput {
+    fn sample_rule(position: i64, target: &str) -> RouterRuleInput {
         RouterRuleInput {
-            id: id.to_string(),
             position,
             match_domains: vec!["code".to_string()],
             match_keywords: vec!["refactor".to_string()],
@@ -1049,6 +1285,7 @@ mod tests {
     #[test]
     fn router_config_update_round_trip() -> TestResult {
         let store = Store::open_in_memory()?;
+        store.harness_create("codex", &sample_harness())?;
         let input = RouterConfigInput {
             strategy: RouterStrategy::RulesOnly,
             default_harness: Some("codex".to_string()),
@@ -1086,8 +1323,8 @@ mod tests {
     #[test]
     fn harness_crud_and_conflict() -> TestResult {
         let store = Store::open_in_memory()?;
-        let input = sample_harness("codex");
-        let created = store.harness_create(&input)?;
+        let input = sample_harness();
+        let created = store.harness_create("codex", &input)?;
         assert_eq!(created.name, "codex");
         assert_eq!(created.command, "codex-acp");
         assert_eq!(created.args, vec!["--stdio"]);
@@ -1103,13 +1340,13 @@ mod tests {
         assert_eq!(created.health_check, input.health_check);
 
         // Duplicate name -> Conflict
-        let dup = store.harness_create(&input);
+        let dup = store.harness_create("codex", &input);
         assert!(matches!(dup, Err(StoreError::Conflict(_))));
 
         // Get and list
         assert_eq!(store.harness_get("codex")?, Some(created.clone()));
         assert_eq!(store.harness_get("missing")?, None);
-        store.harness_create(&sample_harness("alpha"))?;
+        store.harness_create("alpha", &sample_harness())?;
         let listed = store.harness_list()?;
         assert_eq!(
             listed.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
@@ -1117,40 +1354,111 @@ mod tests {
         );
 
         // Update preserves created_at
-        let mut updated_input = sample_harness("codex");
+        let mut updated_input = sample_harness();
         updated_input.command = "codex-v2".to_string();
         updated_input.enabled = false;
         updated_input.capabilities.priority = 25;
-        let updated = store
-            .harness_update("codex", &updated_input)?
-            .ok_or("expected harness to exist")?;
+        let updated = store.harness_update("codex", &updated_input)?;
         assert_eq!(updated.created_at, created.created_at);
         assert_eq!(updated.command, "codex-v2");
         assert!(!updated.enabled);
         assert_eq!(updated.capabilities.priority, 25);
-        assert_eq!(store.harness_update("missing", &updated_input)?, None);
+        assert!(matches!(
+            store.harness_update("missing", &updated_input),
+            Err(StoreError::NotFound(_))
+        ));
 
         // Enable / disable
-        let reenabled = store
-            .harness_set_enabled("codex", true)?
-            .ok_or("expected harness to exist")?;
+        let reenabled = store.harness_set_enabled("codex", true)?;
         assert!(reenabled.enabled);
-        assert_eq!(store.harness_set_enabled("missing", false)?, None);
+        assert!(matches!(
+            store.harness_set_enabled("missing", false),
+            Err(StoreError::NotFound(_))
+        ));
 
         // Delete
-        assert!(store.harness_delete("codex")?);
-        assert!(!store.harness_delete("codex")?);
+        store.harness_delete("codex")?;
+        assert!(matches!(
+            store.harness_delete("codex"),
+            Err(StoreError::NotFound(_))
+        ));
         assert_eq!(store.harness_get("codex")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn harness_update_with_env_preserves_replaces_and_removes_keys() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let mut initial = sample_harness();
+        initial.env = BTreeMap::from([
+            ("API_KEY".to_string(), "secret-1".to_string()),
+            ("LOG_LEVEL".to_string(), "info".to_string()),
+            ("OLD_VAR".to_string(), "drop-me".to_string()),
+        ]);
+        store.harness_create("codex", &initial)?;
+
+        // KeepAll leaves existing env intact even if input.env differs.
+        let mut keep_input = sample_harness();
+        keep_input.command = "codex-v2".to_string();
+        keep_input.env.clear();
+        let kept =
+            store.harness_update_with_env("codex", &keep_input, &HarnessEnvUpdate::KeepAll)?;
+        assert_eq!(kept.command, "codex-v2");
+        assert_eq!(kept.env, initial.env);
+
+        // Replace preserves API_KEY, updates LOG_LEVEL, adds NEW_VAR, and removes OLD_VAR.
+        let patch = HarnessEnvUpdate::Replace(BTreeMap::from([
+            ("API_KEY".to_string(), HarnessEnvEntry::Preserve),
+            (
+                "LOG_LEVEL".to_string(),
+                HarnessEnvEntry::Set("debug".to_string()),
+            ),
+            (
+                "NEW_VAR".to_string(),
+                HarnessEnvEntry::Set("added".to_string()),
+            ),
+        ]));
+        let patched = store.harness_update_with_env("codex", &keep_input, &patch)?;
+        assert_eq!(
+            patched.env,
+            BTreeMap::from([
+                ("API_KEY".to_string(), "secret-1".to_string()),
+                ("LOG_LEVEL".to_string(), "debug".to_string()),
+                ("NEW_VAR".to_string(), "added".to_string()),
+            ])
+        );
+
+        // Preserving a non-existent key fails with InvalidInput without mutating stored env.
+        let bad_patch = HarnessEnvUpdate::Replace(BTreeMap::from([(
+            "MISSING_KEY".to_string(),
+            HarnessEnvEntry::Preserve,
+        )]));
+        let err = store.harness_update_with_env("codex", &keep_input, &bad_patch);
+        assert!(matches!(err, Err(StoreError::InvalidInput(_))));
+        assert_eq!(
+            store.harness_get("codex")?.ok_or("expected harness")?.env,
+            patched.env
+        );
+
+        // Unknown harness returns NotFound.
+        assert!(matches!(
+            store.harness_update_with_env("missing", &keep_input, &HarnessEnvUpdate::KeepAll),
+            Err(StoreError::NotFound(_))
+        ));
+
         Ok(())
     }
 
     #[test]
     fn router_rule_crud_ordering_and_conflict() -> TestResult {
         let store = Store::open_in_memory()?;
+        store.harness_create("codex", &sample_harness())?;
+        store.harness_create("claude", &sample_harness())?;
+        store.harness_create("fallback-1", &sample_harness())?;
 
-        let r_b = store.router_rule_create(&sample_rule("rule-b", 10, "codex"))?;
-        let r_a = store.router_rule_create(&sample_rule("rule-a", 10, "claude"))?;
-        let r_top = store.router_rule_create(&sample_rule("rule-top", 1, "codex"))?;
+        let r_b = store.router_rule_create("rule-b", &sample_rule(10, "codex"))?;
+        let r_a = store.router_rule_create("rule-a", &sample_rule(10, "claude"))?;
+        let r_top = store.router_rule_create("rule-top", &sample_rule(1, "codex"))?;
 
         assert_eq!(r_b.id, "rule-b");
         assert_eq!(r_b.match_domains, vec!["code"]);
@@ -1161,7 +1469,7 @@ mod tests {
         assert_eq!(r_b.permission_override, Some(PermissionMode::Allow));
 
         // Duplicate id -> Conflict
-        let dup = store.router_rule_create(&sample_rule("rule-a", 5, "codex"));
+        let dup = store.router_rule_create("rule-a", &sample_rule(5, "codex"));
         assert!(matches!(dup, Err(StoreError::Conflict(_))));
 
         // Ordered by position ASC, id ASC
@@ -1175,16 +1483,17 @@ mod tests {
         assert_eq!(store.router_rule_get("missing")?, None);
 
         // Update preserves created_at
-        let mut update_input = sample_rule("rule-top", 20, "claude");
+        let mut update_input = sample_rule(20, "claude");
         update_input.permission_override = None;
-        let updated = store
-            .router_rule_update("rule-top", &update_input)?
-            .ok_or("expected rule to exist")?;
+        let updated = store.router_rule_update("rule-top", &update_input)?;
         assert_eq!(updated.created_at, r_top.created_at);
         assert_eq!(updated.position, 20);
         assert_eq!(updated.target_harness, "claude");
         assert_eq!(updated.permission_override, None);
-        assert_eq!(store.router_rule_update("missing", &update_input)?, None);
+        assert!(matches!(
+            store.router_rule_update("missing", &update_input),
+            Err(StoreError::NotFound(_))
+        ));
 
         // Delete
         assert!(store.router_rule_delete("rule-b")?);
@@ -1196,6 +1505,9 @@ mod tests {
     #[test]
     fn harness_references_checks_default_target_and_fallbacks() -> TestResult {
         let store = Store::open_in_memory()?;
+        store.harness_create("primary", &sample_harness())?;
+        store.harness_create("backup", &sample_harness())?;
+        store.harness_create("other", &sample_harness())?;
 
         let mut cfg = store.router_config_get()?;
         cfg.default_harness = Some("primary".to_string());
@@ -1207,13 +1519,13 @@ mod tests {
             audit: cfg.audit,
         })?;
 
-        let mut r1 = sample_rule("r1", 1, "primary");
+        let mut r1 = sample_rule(1, "primary");
         r1.fallback_harnesses = vec!["backup".to_string()];
-        store.router_rule_create(&r1)?;
+        store.router_rule_create("r1", &r1)?;
 
-        let mut r2 = sample_rule("r2", 2, "other");
+        let mut r2 = sample_rule(2, "other");
         r2.fallback_harnesses = vec!["primary".to_string(), "backup".to_string()];
-        store.router_rule_create(&r2)?;
+        store.router_rule_create("r2", &r2)?;
 
         let primary_refs = store.harness_references("primary")?;
         assert!(primary_refs.is_default_harness);
@@ -1229,6 +1541,118 @@ mod tests {
         assert!(!unused_refs.is_default_harness);
         assert!(unused_refs.rule_ids.is_empty());
         assert!(unused_refs.is_empty());
+
+        // Transactional referential protection against disable and delete.
+        assert!(matches!(
+            store.harness_set_enabled("primary", false),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.harness_set_enabled("backup", false),
+            Err(StoreError::Conflict(_))
+        ));
+        let mut disable_primary = sample_harness();
+        disable_primary.enabled = false;
+        assert!(matches!(
+            store.harness_update("primary", &disable_primary),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.harness_update_with_env("primary", &disable_primary, &HarnessEnvUpdate::KeepAll),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.harness_delete("primary"),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.harness_delete("backup"),
+            Err(StoreError::Conflict(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn transactional_validation_and_foreign_keys_enforce_referential_integrity() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.harness_create("enabled-h", &sample_harness())?;
+        let mut disabled_input = sample_harness();
+        disabled_input.enabled = false;
+        store.harness_create("disabled-h", &disabled_input)?;
+
+        // router_config_update rejects unknown or disabled default_harness.
+        let cfg = store.router_config_get()?;
+        for bad_default in ["missing-h", "disabled-h"] {
+            let err = store.router_config_update(&RouterConfigInput {
+                strategy: cfg.strategy,
+                default_harness: Some(bad_default.to_string()),
+                allow_conversation_reroute: cfg.allow_conversation_reroute,
+                classifier: cfg.classifier.clone(),
+                audit: cfg.audit.clone(),
+            });
+            assert!(matches!(err, Err(StoreError::InvalidInput(_))));
+        }
+
+        // router_rule_create rejects unknown/disabled target or fallback harnesses.
+        let mut bad_target = sample_rule(1, "missing-h");
+        bad_target.fallback_harnesses = vec![];
+        assert!(matches!(
+            store.router_rule_create("r-bad-target", &bad_target),
+            Err(StoreError::InvalidInput(_))
+        ));
+        bad_target.target_harness = "disabled-h".to_string();
+        assert!(matches!(
+            store.router_rule_create("r-disabled-target", &bad_target),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        let mut bad_fallback = sample_rule(1, "enabled-h");
+        bad_fallback.fallback_harnesses = vec!["disabled-h".to_string()];
+        assert!(matches!(
+            store.router_rule_create("r-disabled-fb", &bad_fallback),
+            Err(StoreError::InvalidInput(_))
+        ));
+        bad_fallback.fallback_harnesses = vec!["enabled-h".to_string()];
+        assert!(matches!(
+            store.router_rule_create("r-self-fb", &bad_fallback),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Create a valid rule, then verify update checks target/fallback harnesses atomically.
+        let mut valid_rule = sample_rule(1, "enabled-h");
+        valid_rule.fallback_harnesses = vec![];
+        store.router_rule_create("r-valid", &valid_rule)?;
+
+        let mut update_disabled = valid_rule.clone();
+        update_disabled.target_harness = "disabled-h".to_string();
+        assert!(matches!(
+            store.router_rule_update("r-valid", &update_disabled),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Direct SQLite writes violating FK constraints are also rejected by the schema.
+        store.with_conn(|conn| {
+            let cfg_fk = conn.execute(
+                "UPDATE router_config SET default_harness = 'no-such-harness' WHERE id = 1",
+                [],
+            );
+            assert!(cfg_fk.is_err());
+
+            let rule_fk = conn.execute(
+                "INSERT INTO router_rules (id, position, target_harness, created_at, updated_at)
+                 VALUES ('sql-fk', 1, 'no-such-harness', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            );
+            assert!(rule_fk.is_err());
+
+            let del_fk = conn.execute(
+                "DELETE FROM acp_harnesses WHERE name = 'enabled-h'",
+                [],
+            );
+            assert!(del_fk.is_err());
+            Ok(())
+        })?;
 
         Ok(())
     }

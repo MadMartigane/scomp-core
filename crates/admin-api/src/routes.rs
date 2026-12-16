@@ -33,6 +33,10 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
+    pub(crate) fn not_found(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
     pub(crate) fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
     }
@@ -45,6 +49,8 @@ impl ApiError {
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
+            StoreError::NotFound(message) => Self::not_found(message),
+            StoreError::InvalidInput(message) => Self::bad_request(message),
             StoreError::Conflict(message) => Self::conflict(message),
             other => {
                 tracing::error!(%other, "store operation failed");
