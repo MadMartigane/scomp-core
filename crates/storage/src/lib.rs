@@ -3,6 +3,7 @@
 
 mod conversations;
 mod memory;
+mod router_config;
 mod tokens;
 
 use std::path::{Path, PathBuf};
@@ -14,6 +15,12 @@ use sha2::{Digest, Sha256};
 
 pub use conversations::Conversation;
 pub use memory::MemoryEntry;
+pub use router_config::{
+    AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,
+    HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput,
+    HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput, RouterConfigRecord,
+    RouterRuleInput, RouterRuleRecord, RouterStrategy,
+};
 pub use tokens::ApiToken;
 
 /// Sector holding the memory shared by the whole assistant in V1.
@@ -21,7 +28,10 @@ pub const GLOBAL_SECTOR: &str = "global";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WAL_MODE: &str = "wal";
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_router_config.sql"),
+];
 
 /// Errors raised by the storage layer.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +49,16 @@ pub enum StoreError {
     Random(String),
     #[error("unexpected journal mode {0}, expected wal")]
     JournalMode(String),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("invalid stored data: {0}")]
+    InvalidData(String),
 }
 
 /// Handle on one SQLite connection, cheap to clone and safe to share between tasks.
@@ -140,7 +160,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 1);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 2);
         Ok(())
     }
 
@@ -149,7 +169,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 1);
+        assert_eq!(Store::open(&path)?.schema_version()?, 2);
         Ok(())
     }
 

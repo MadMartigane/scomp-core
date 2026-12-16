@@ -41,6 +41,10 @@ lint:
     cargo fmt --all --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
 
+# Verify Admin UI guardrails (CSS tokens, WCAG AA contrast, accessibility, CSP)
+check-ui:
+    cargo xtask check-ui
+
 # Format the entire workspace with rustfmt
 fmt:
     cargo fmt --all
@@ -49,8 +53,46 @@ fmt:
 dist:
     cargo xtask dist
 
-# Run lint and tests quickly
-check: lint test
+# Run lint, UI guardrails, and tests quickly
+check: lint check-ui test
 
-# Run all CI checks locally (lint + test + dist)
-ci: lint test dist
+# Run all CI checks locally (lint + check-ui + test + dist)
+ci: lint check-ui test dist
+
+# Build the scomp-core and fake-acp-agent binaries required by the MCP Client Simulator
+[private]
+ensure-dev-bins:
+    cargo build --locked -p scomp-core --bin scomp-core -p scomp-e2e --bin fake-acp-agent
+
+# Start the dev MCP Client Simulator web UI
+workbench *ARGS: ensure-dev-bins
+    cargo run --locked -p scomp-mcp-workbench -- serve {{ARGS}}
+
+# Start Real Server (scomp-core) and the MCP Client Simulator web UI together
+dev-all *ARGS: require-init ensure-ui ensure-dev-bins
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target_dir="${CARGO_TARGET_DIR:-target}"
+    cargo build --locked -p scomp-mcp-workbench --bin scomp-mcp-workbench
+    SCOMP_LOG="${SCOMP_LOG:-debug}" "${target_dir}/debug/scomp-core" --config scomp.toml serve &
+    server_pid=$!
+    cleanup() {
+        if kill -0 "$server_pid" 2>/dev/null; then
+            kill "$server_pid" 2>/dev/null || true
+            wait "$server_pid" 2>/dev/null || true
+        fi
+    }
+    trap cleanup EXIT INT TERM
+    "${target_dir}/debug/scomp-mcp-workbench" serve --config scomp.toml {{ARGS}}
+
+# Start the MCP Client Simulator web UI with Fake Agent (fake-acp-agent)
+box *ARGS: ensure-dev-bins
+    cargo run --locked -p scomp-mcp-workbench -- serve --sandbox-fake {{ARGS}}
+
+# Run automated MCP verification scenarios from the CLI
+verify-mcp *ARGS: ensure-dev-bins
+    cargo run --locked -p scomp-mcp-workbench -- verify {{ARGS}}
+
+# Send a single ask_assistant request via the MCP Client Simulator CLI
+mcp-ask *ARGS: ensure-dev-bins
+    cargo run --locked -p scomp-mcp-workbench -- ask {{ARGS}}

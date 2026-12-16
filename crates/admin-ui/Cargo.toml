@@ -22,6 +22,8 @@ web-sys = { workspace = true, features = [
     "Element",
     "HtmlElement",
     "HtmlInputElement",
+    "HtmlSelectElement",
+    "HtmlTextAreaElement",
     "Node",
     "Event",
     "EventTarget",
@@ -29,6 +31,8 @@ web-sys = { workspace = true, features = [
     "RequestInit",
     "Response",
     "Headers",
+    "Clipboard",
+    "Navigator",
     "console",
 ] }
 

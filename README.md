@@ -106,6 +106,16 @@ cargo xtask dist
 
 The tests use the in-repo fake ACP agent: no network and no real harness. `cargo xtask dist` writes `target/dist/scomp-core`; `wasm-opt` from binaryen is needed only for the optional size step.
 
+### Dev MCP Client Simulator
+
+`crates/mcp-workbench` provides a strictly development-only **MCP Client Simulator** and automated verification suite (`127.0.0.1:8790` by default). It is never linked into `scomp-core` or included in `cargo xtask dist`.
+
+- `just box`: start the MCP Client Simulator with the Fake Agent (`fake-acp-agent`).
+- `just dev-all`: start the Real Server (`scomp-core` from `scomp.toml`) and the MCP Client Simulator together.
+- `just workbench`: start the MCP Client Simulator web UI standalone.
+- `just verify-mcp all --target sandbox`: run all 10 automated MCP verification scenarios from the CLI.
+- `just mcp-ask "<question>"`: send a single `ask_assistant` request with live progress output.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

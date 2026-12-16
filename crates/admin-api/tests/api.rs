@@ -256,3 +256,1281 @@ async fn api_sets_no_store_and_unknown_api_returns_404() -> Result<(), Box<dyn s
     assert_eq!(unknown_reply.status, StatusCode::NOT_FOUND);
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_token_requires_session_and_revocation() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+
+    let anonymous = call(&app, "DELETE", "/api/tokens/1", None, None).await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.body["error"], "not authenticated");
+
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let created = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        cookie,
+        Some(json!({ "name": "temp" })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let id = created.body["token"]["id"].as_i64().ok_or("missing id")?;
+
+    let active_delete = call(&app, "DELETE", &format!("/api/tokens/{id}"), cookie, None).await?;
+    assert_eq!(active_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        active_delete.body["error"],
+        "token not found or not revoked"
+    );
+
+    let listed = call(&app, "GET", "/api/tokens", cookie, None).await?;
+    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+
+    let missing_delete = call(&app, "DELETE", "/api/tokens/999999", cookie, None).await?;
+    assert_eq!(missing_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_delete.body["error"],
+        "token not found or not revoked"
+    );
+
+    let revoked = call(
+        &app,
+        "POST",
+        &format!("/api/tokens/{id}/revoke"),
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT);
+
+    let deleted = call(&app, "DELETE", &format!("/api/tokens/{id}"), cookie, None).await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+
+    let listed_after = call(&app, "GET", "/api/tokens", cookie, None).await?;
+    assert_eq!(listed_after.body.as_array().map(Vec::len), Some(0));
+
+    let second_delete = call(&app, "DELETE", &format!("/api/tokens/{id}"), cookie, None).await?;
+    assert_eq!(second_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        second_delete.body["error"],
+        "token not found or not revoked"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_routes_require_session_and_set_no_store() -> Result<(), Box<dyn std::error::Error>>
+{
+    let app = app(&Store::open_in_memory()?)?;
+
+    for (method, uri) in [
+        ("GET", "/api/router/harnesses"),
+        ("GET", "/api/router/config"),
+        ("GET", "/api/router/rules"),
+    ] {
+        let reply = call(&app, method, uri, None, None).await?;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+        assert_eq!(reply.body["error"], "not authenticated");
+    }
+
+    Ok(())
+}
+
+fn full_harness_put(command: &str, enabled: bool, env: Value) -> Value {
+    json!({
+        "command": command,
+        "args": [],
+        "env": env,
+        "enabled": enabled,
+        "workdir": null,
+        "turn_timeout_secs": null,
+        "permission_default": null,
+        "capabilities": {
+            "domains": [],
+            "tags": [],
+            "languages": [],
+            "priority": 0,
+            "max_concurrent_sessions": null
+        },
+        "health_check": {
+            "interval_secs": 30,
+            "failure_threshold": 3,
+            "cooldown_secs": 60
+        }
+    })
+}
+
+fn full_config_put(strategy: &str, default_harness: Option<&str>) -> Value {
+    json!({
+        "strategy": strategy,
+        "default_harness": default_harness,
+        "allow_conversation_reroute": false,
+        "classifier": {
+            "kind": "rules",
+            "timeout_ms": 500,
+            "endpoint": null
+        },
+        "audit": {
+            "channel_capacity": 1024,
+            "drop_policy": "drop_newest",
+            "block_timeout_ms": 50,
+            "sinks": ["tracing_json"],
+            "batch_size": 64,
+            "flush_interval_ms": 500
+        }
+    })
+}
+
+fn full_rule_put(position: i64, target_harness: &str, fallback_harnesses: Value) -> Value {
+    json!({
+        "position": position,
+        "match_domains": [],
+        "match_keywords": [],
+        "match_mime_types": [],
+        "target_harness": target_harness,
+        "fallback_harnesses": fallback_harnesses,
+        "timeout_secs": null,
+        "permission_override": null
+    })
+}
+
+#[tokio::test]
+async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let empty = call(&app, "GET", "/api/router/harnesses", cookie, None).await?;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(empty.body, json!([]));
+
+    let invalid_name = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({ "name": "bad name!", "command": "claude" })),
+    )
+    .await?;
+    assert_eq!(invalid_name.status, StatusCode::BAD_REQUEST);
+
+    let invalid_timeout = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({ "name": "claude", "command": "claude", "turn_timeout_secs": 0 })),
+    )
+    .await?;
+    assert_eq!(invalid_timeout.status, StatusCode::BAD_REQUEST);
+
+    let unknown_field = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({ "name": "claude", "command": "claude", "extra": true })),
+    )
+    .await?;
+    assert_eq!(unknown_field.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let created = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "claude-code",
+            "command": "claude",
+            "args": ["--acp"],
+            "env": { "ANTHROPIC_MODEL": "sonnet" },
+            "turn_timeout_secs": 120,
+            "permission_default": "reject",
+            "capabilities": {
+                "domains": ["code", "review"],
+                "priority": 10,
+                "max_concurrent_sessions": 4
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created.body["name"], "claude-code");
+    assert_eq!(created.body["enabled"], true);
+    assert_eq!(
+        created.body["env"],
+        json!({ "ANTHROPIC_MODEL": { "set": true } })
+    );
+    assert_eq!(created.body["health_check"]["interval_secs"], 30);
+
+    let duplicate = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({ "name": "claude-code", "command": "claude" })),
+    )
+    .await?;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+
+    let fetched = call(
+        &app,
+        "GET",
+        "/api/router/harnesses/claude-code",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(fetched.body["command"], "claude");
+    assert_eq!(
+        fetched.body["env"],
+        json!({ "ANTHROPIC_MODEL": { "set": true } })
+    );
+
+    let updated = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/claude-code",
+        cookie,
+        Some(json!({
+            "command": "claude-cli",
+            "args": ["--acp", "--verbose"],
+            "env": { "ANTHROPIC_MODEL": { "set": true } },
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": 120,
+            "permission_default": "allow",
+            "capabilities": {
+                "domains": ["code", "review"],
+                "priority": 10,
+                "max_concurrent_sessions": 4
+            },
+            "health_check": {
+                "interval_secs": 30,
+                "failure_threshold": 3,
+                "cooldown_secs": 60
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(updated.body["command"], "claude-cli");
+    assert_eq!(updated.body["permission_default"], "allow");
+    assert_eq!(
+        updated.body["env"],
+        json!({ "ANTHROPIC_MODEL": { "set": true } })
+    );
+
+    let disabled = call(
+        &app,
+        "POST",
+        "/api/router/harnesses/claude-code/disable",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(disabled.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(disabled.body["enabled"], false);
+    assert_eq!(
+        disabled.body["env"],
+        json!({ "ANTHROPIC_MODEL": { "set": true } })
+    );
+
+    // Partial PUT omitting `enabled` or `args` is rejected and never re-enables a disabled harness.
+    for partial_body in [
+        json!({ "command": "claude-cli" }),
+        json!({
+            "command": "claude-cli",
+            "args": [],
+            "env": {},
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": { "domains": [], "tags": [], "languages": [], "priority": 0, "max_concurrent_sessions": null },
+            "health_check": { "interval_secs": 30, "failure_threshold": 3, "cooldown_secs": 60 }
+        }),
+        json!({
+            "command": "claude-cli",
+            "env": {},
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": { "domains": [], "tags": [], "languages": [], "priority": 0, "max_concurrent_sessions": null },
+            "health_check": { "interval_secs": 30, "failure_threshold": 3, "cooldown_secs": 60 }
+        }),
+    ] {
+        let partial = call(
+            &app,
+            "PUT",
+            "/api/router/harnesses/claude-code",
+            cookie,
+            Some(partial_body),
+        )
+        .await?;
+        assert_eq!(partial.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let still_disabled = call(
+        &app,
+        "GET",
+        "/api/router/harnesses/claude-code",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(still_disabled.body["enabled"], false);
+
+    let enabled = call(
+        &app,
+        "POST",
+        "/api/router/harnesses/claude-code/enable",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.body["enabled"], true);
+    assert_eq!(
+        enabled.body["env"],
+        json!({ "ANTHROPIC_MODEL": { "set": true } })
+    );
+
+    let deleted = call(
+        &app,
+        "DELETE",
+        "/api/router/harnesses/claude-code",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+
+    let missing = call(
+        &app,
+        "GET",
+        "/api/router/harnesses/claude-code",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // 404 on PUT / enable / disable / DELETE for unknown or deleted harness
+    let missing_put = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/claude-code",
+        cookie,
+        Some(full_harness_put("claude", true, json!({}))),
+    )
+    .await?;
+    assert_eq!(missing_put.status, StatusCode::NOT_FOUND);
+
+    for (method, uri) in [
+        ("POST", "/api/router/harnesses/claude-code/enable"),
+        ("POST", "/api/router/harnesses/claude-code/disable"),
+        ("DELETE", "/api/router/harnesses/claude-code"),
+    ] {
+        let res = call(&app, method, uri, cookie, None).await?;
+        assert_eq!(res.status, StatusCode::NOT_FOUND);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_config_and_rules_validation_and_referential_protection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let defaults = call(&app, "GET", "/api/router/config", cookie, None).await?;
+    assert_eq!(defaults.status, StatusCode::OK);
+    assert_eq!(defaults.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(defaults.body["strategy"], "capability_first");
+    assert_eq!(defaults.body["classifier"]["kind"], "rules");
+    assert_eq!(defaults.body["audit"]["sinks"], json!(["tracing_json"]));
+
+    // Create two harnesses: one enabled, one disabled.
+    for (name, enabled) in [("primary", true), ("backup", true), ("offline", false)] {
+        let res = call(
+            &app,
+            "POST",
+            "/api/router/harnesses",
+            cookie,
+            Some(json!({ "name": name, "command": name, "enabled": enabled })),
+        )
+        .await?;
+        assert_eq!(res.status, StatusCode::CREATED);
+    }
+
+    // default_harness referencing missing or disabled harness -> 400
+    let missing_default = call(
+        &app,
+        "PUT",
+        "/api/router/config",
+        cookie,
+        Some(json!({
+            "strategy": "default_only",
+            "default_harness": "nope",
+            "allow_conversation_reroute": false,
+            "classifier": { "kind": "rules", "timeout_ms": 500, "endpoint": null },
+            "audit": {
+                "channel_capacity": 1024,
+                "drop_policy": "drop_newest",
+                "block_timeout_ms": 50,
+                "sinks": ["tracing_json"],
+                "batch_size": 64,
+                "flush_interval_ms": 500
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(missing_default.status, StatusCode::BAD_REQUEST);
+
+    let disabled_default = call(
+        &app,
+        "PUT",
+        "/api/router/config",
+        cookie,
+        Some(json!({
+            "strategy": "default_only",
+            "default_harness": "offline",
+            "allow_conversation_reroute": false,
+            "classifier": { "kind": "rules", "timeout_ms": 500, "endpoint": null },
+            "audit": {
+                "channel_capacity": 1024,
+                "drop_policy": "drop_newest",
+                "block_timeout_ms": 50,
+                "sinks": ["tracing_json"],
+                "batch_size": 64,
+                "flush_interval_ms": 500
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(disabled_default.status, StatusCode::BAD_REQUEST);
+
+    // external_http without endpoint -> 400
+    let missing_endpoint = call(
+        &app,
+        "PUT",
+        "/api/router/config",
+        cookie,
+        Some(json!({
+            "strategy": "capability_first",
+            "default_harness": null,
+            "allow_conversation_reroute": false,
+            "classifier": { "kind": "external_http", "timeout_ms": 250, "endpoint": null },
+            "audit": {
+                "channel_capacity": 1024,
+                "drop_policy": "drop_newest",
+                "block_timeout_ms": 50,
+                "sinks": ["tracing_json"],
+                "batch_size": 64,
+                "flush_interval_ms": 500
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(missing_endpoint.status, StatusCode::BAD_REQUEST);
+
+    // Valid router config update pointing default_harness to primary
+    let config_updated = call(
+        &app,
+        "PUT",
+        "/api/router/config",
+        cookie,
+        Some(json!({
+            "strategy": "rules_only",
+            "default_harness": "primary",
+            "allow_conversation_reroute": true,
+            "classifier": {
+                "kind": "composite",
+                "timeout_ms": 300,
+                "endpoint": "https://classifier.internal/classify"
+            },
+            "audit": {
+                "channel_capacity": 2048,
+                "drop_policy": "block_with_timeout",
+                "block_timeout_ms": 100,
+                "sinks": ["tracing_json", "sqlite_batch"],
+                "batch_size": 32,
+                "flush_interval_ms": 250
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(config_updated.status, StatusCode::OK);
+    assert_eq!(config_updated.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(config_updated.body["default_harness"], "primary");
+
+    // Rule validation failures -> 400
+    for bad_rule in [
+        json!({ "id": "r1", "target_harness": "missing" }),
+        json!({ "id": "r1", "target_harness": "offline" }),
+        json!({ "id": "r1", "target_harness": "primary", "fallback_harnesses": ["primary"] }),
+        json!({ "id": "r1", "target_harness": "primary", "fallback_harnesses": ["offline"] }),
+        json!({ "id": "r1", "target_harness": "primary", "timeout_secs": 0 }),
+    ] {
+        let res = call(&app, "POST", "/api/router/rules", cookie, Some(bad_rule)).await?;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Create rule targeting primary with fallback backup
+    let created_rule = call(
+        &app,
+        "POST",
+        "/api/router/rules",
+        cookie,
+        Some(json!({
+            "id": "code-rule",
+            "position": 1,
+            "match_domains": ["code"],
+            "match_keywords": ["refactor"],
+            "match_mime_types": ["text/rust"],
+            "target_harness": "primary",
+            "fallback_harnesses": ["backup"],
+            "timeout_secs": 90,
+            "permission_override": "allow"
+        })),
+    )
+    .await?;
+    assert_eq!(created_rule.status, StatusCode::CREATED);
+    assert_eq!(created_rule.cache_control.as_deref(), Some("no-store"));
+
+    let dup_rule = call(
+        &app,
+        "POST",
+        "/api/router/rules",
+        cookie,
+        Some(json!({ "id": "code-rule", "target_harness": "primary" })),
+    )
+    .await?;
+    assert_eq!(dup_rule.status, StatusCode::CONFLICT);
+
+    let got_rule = call(&app, "GET", "/api/router/rules/code-rule", cookie, None).await?;
+    assert_eq!(got_rule.status, StatusCode::OK);
+    assert_eq!(got_rule.body["position"], 1);
+
+    // Referential protection: primary (default_harness + target_harness) and backup (fallback)
+    for uri in [
+        "/api/router/harnesses/primary/disable",
+        "/api/router/harnesses/backup/disable",
+    ] {
+        let res = call(&app, "POST", uri, cookie, None).await?;
+        assert_eq!(res.status, StatusCode::CONFLICT);
+    }
+    let put_disable = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/primary",
+        cookie,
+        Some(full_harness_put("primary", false, json!({}))),
+    )
+    .await?;
+    assert_eq!(put_disable.status, StatusCode::CONFLICT);
+
+    for uri in [
+        "/api/router/harnesses/primary",
+        "/api/router/harnesses/backup",
+    ] {
+        let res = call(&app, "DELETE", uri, cookie, None).await?;
+        assert_eq!(res.status, StatusCode::CONFLICT);
+    }
+
+    // Update rule to remove backup fallback; now backup can be disabled and deleted.
+    let updated_rule = call(
+        &app,
+        "PUT",
+        "/api/router/rules/code-rule",
+        cookie,
+        Some(json!({
+            "position": 2,
+            "match_domains": ["code"],
+            "match_keywords": ["refactor"],
+            "match_mime_types": ["text/rust"],
+            "target_harness": "primary",
+            "fallback_harnesses": [],
+            "timeout_secs": 90,
+            "permission_override": "allow"
+        })),
+    )
+    .await?;
+    assert_eq!(updated_rule.status, StatusCode::OK);
+    assert_eq!(updated_rule.body["position"], 2);
+
+    let del_backup = call(&app, "DELETE", "/api/router/harnesses/backup", cookie, None).await?;
+    assert_eq!(del_backup.status, StatusCode::NO_CONTENT);
+
+    // Delete rule, clear default_harness, then primary can be deleted.
+    let del_rule = call(&app, "DELETE", "/api/router/rules/code-rule", cookie, None).await?;
+    assert_eq!(del_rule.status, StatusCode::NO_CONTENT);
+
+    // Still referenced by default_harness -> 409
+    let del_primary_blocked = call(
+        &app,
+        "DELETE",
+        "/api/router/harnesses/primary",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(del_primary_blocked.status, StatusCode::CONFLICT);
+
+    let clear_default = call(
+        &app,
+        "PUT",
+        "/api/router/config",
+        cookie,
+        Some(json!({
+            "strategy": "capability_first",
+            "default_harness": null,
+            "allow_conversation_reroute": false,
+            "classifier": { "kind": "rules", "timeout_ms": 500, "endpoint": null },
+            "audit": {
+                "channel_capacity": 1024,
+                "drop_policy": "drop_newest",
+                "block_timeout_ms": 50,
+                "sinks": ["tracing_json"],
+                "batch_size": 64,
+                "flush_interval_ms": 500
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(clear_default.status, StatusCode::OK);
+
+    let del_primary = call(
+        &app,
+        "DELETE",
+        "/api/router/harnesses/primary",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(del_primary.status, StatusCode::NO_CONTENT);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_rejects_u64_values_exceeding_i64_max() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    // Required u64 field exceeding i64::MAX -> 400 Bad Request
+    let bad_interval = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "overflow-test",
+            "command": "echo",
+            "health_check": {
+                "interval_secs": u64::MAX,
+                "failure_threshold": 1,
+                "cooldown_secs": 10
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(bad_interval.status, StatusCode::BAD_REQUEST);
+
+    // Optional u64 field exceeding i64::MAX -> 400 Bad Request
+    let bad_timeout = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "overflow-test",
+            "command": "echo",
+            "turn_timeout_secs": u64::MAX
+        })),
+    )
+    .await?;
+    assert_eq!(bad_timeout.status, StatusCode::BAD_REQUEST);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_env_redaction_and_write_only_preservation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    let app = app(&store)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let created = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "sec-harness",
+            "command": "sec-acp",
+            "env": {
+                "API_KEY": "sk-live-secret",
+                "LOG_LEVEL": "info",
+                "REMOVE_ME": "stale-secret"
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let expected_initial_redacted = json!({
+        "API_KEY": { "set": true },
+        "LOG_LEVEL": { "set": true },
+        "REMOVE_ME": { "set": true }
+    });
+    assert_eq!(created.body["env"], expected_initial_redacted);
+    assert!(!created.body.to_string().contains("sk-live-secret"));
+
+    // Both GET single and GET list redact env values.
+    let fetched = call(
+        &app,
+        "GET",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.body["env"], expected_initial_redacted);
+    assert!(!fetched.body.to_string().contains("sk-live-secret"));
+
+    let listed = call(&app, "GET", "/api/router/harnesses", cookie, None).await?;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.body[0]["env"], expected_initial_redacted);
+    assert!(!listed.body.to_string().contains("sk-live-secret"));
+
+    // Omitting "env" on a full PUT preserves all existing secrets without wiping them.
+    let omitted_env_put = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        Some(json!({
+            "command": "sec-acp-v2",
+            "args": [],
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": {},
+            "health_check": {}
+        })),
+    )
+    .await?;
+    assert_eq!(omitted_env_put.status, StatusCode::OK);
+    assert_eq!(omitted_env_put.body["env"], expected_initial_redacted);
+    let stored_after_omit = store
+        .harness_get("sec-harness")?
+        .ok_or("expected harness to exist")?;
+    assert_eq!(
+        stored_after_omit.env.get("API_KEY").map(String::as_str),
+        Some("sk-live-secret")
+    );
+    assert_eq!(
+        stored_after_omit.env.get("REMOVE_ME").map(String::as_str),
+        Some("stale-secret")
+    );
+
+    // Explicit PUT preserving all secrets via {"set": true} also keeps existing values intact.
+    let preserve_all_put = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        Some(full_harness_put(
+            "sec-acp-v2",
+            true,
+            json!({
+                "API_KEY": { "set": true },
+                "LOG_LEVEL": { "set": true },
+                "REMOVE_ME": { "set": true }
+            }),
+        )),
+    )
+    .await?;
+    assert_eq!(preserve_all_put.status, StatusCode::OK);
+    assert_eq!(preserve_all_put.body["env"], expected_initial_redacted);
+    let stored_after_preserve = store
+        .harness_get("sec-harness")?
+        .ok_or("expected harness to exist")?;
+    assert_eq!(
+        stored_after_preserve.env.get("API_KEY").map(String::as_str),
+        Some("sk-live-secret")
+    );
+    assert_eq!(
+        stored_after_preserve
+            .env
+            .get("REMOVE_ME")
+            .map(String::as_str),
+        Some("stale-secret")
+    );
+
+    // PUT with {"set": true} preserves API_KEY, updates LOG_LEVEL, adds ADDED, removes REMOVE_ME.
+    let selective_put = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        Some(json!({
+            "command": "sec-acp-v2",
+            "args": [],
+            "env": {
+                "API_KEY": { "set": true },
+                "LOG_LEVEL": "debug",
+                "ADDED": "new-secret"
+            },
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": {},
+            "health_check": {}
+        })),
+    )
+    .await?;
+    assert_eq!(selective_put.status, StatusCode::OK);
+    assert_eq!(
+        selective_put.body["env"],
+        json!({
+            "API_KEY": { "set": true },
+            "LOG_LEVEL": { "set": true },
+            "ADDED": { "set": true }
+        })
+    );
+    assert!(!selective_put.body.to_string().contains("sk-live-secret"));
+    assert!(!selective_put.body.to_string().contains("new-secret"));
+
+    let stored_after_selective = store
+        .harness_get("sec-harness")?
+        .ok_or("expected harness to exist")?;
+    assert_eq!(
+        stored_after_selective
+            .env
+            .get("API_KEY")
+            .map(String::as_str),
+        Some("sk-live-secret")
+    );
+    assert_eq!(
+        stored_after_selective
+            .env
+            .get("LOG_LEVEL")
+            .map(String::as_str),
+        Some("debug")
+    );
+    assert_eq!(
+        stored_after_selective.env.get("ADDED").map(String::as_str),
+        Some("new-secret")
+    );
+    assert!(!stored_after_selective.env.contains_key("REMOVE_ME"));
+
+    // Preserving an unknown key or passing set=false is rejected with 400 Bad Request.
+    let unknown_preserve = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        Some(json!({
+            "command": "sec-acp-v2",
+            "args": [],
+            "env": { "MISSING": { "set": true } },
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": {},
+            "health_check": {}
+        })),
+    )
+    .await?;
+    assert_eq!(unknown_preserve.status, StatusCode::BAD_REQUEST);
+
+    let false_marker = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        Some(json!({
+            "command": "sec-acp-v2",
+            "args": [],
+            "env": { "API_KEY": { "set": false } },
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": {},
+            "health_check": {}
+        })),
+    )
+    .await?;
+    assert_eq!(false_marker.status, StatusCode::BAD_REQUEST);
+
+    // Explicit empty env object clears stored env entries.
+    let cleared = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/sec-harness",
+        cookie,
+        Some(json!({
+            "command": "sec-acp-v2",
+            "args": [],
+            "env": {},
+            "enabled": true,
+            "workdir": null,
+            "turn_timeout_secs": null,
+            "permission_default": null,
+            "capabilities": {},
+            "health_check": {}
+        })),
+    )
+    .await?;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(cleared.body["env"], json!({}));
+    assert!(
+        store
+            .harness_get("sec-harness")?
+            .ok_or("expected harness to exist")?
+            .env
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_input_validation_and_spawn_hardening() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let too_long_cmd = "a".repeat(257);
+    let too_long_entry = "x".repeat(129);
+    let too_long_arg = "x".repeat(1025);
+    let too_long_workdir = "/tmp/".to_owned() + &"a".repeat(4096);
+    let too_long_env_val = "v".repeat(4097);
+    let too_many_items: Vec<String> = (0..65).map(|i| format!("item-{i}")).collect();
+    let too_many_env: serde_json::Map<String, Value> = (0..65)
+        .map(|i| (format!("VAR_{i}"), Value::String("1".to_owned())))
+        .collect();
+
+    let bad_payloads = vec![
+        // Blank and >256-char commands
+        json!({ "name": "h1", "command": "" }),
+        json!({ "name": "h1", "command": "   " }),
+        json!({ "name": "h1", "command": too_long_cmd }),
+        json!({ "name": "h1", "command": "cmd\0bad" }),
+        // Blank, invalid, whitespace-colliding duplicate, NUL, and disallowed env keys/values
+        json!({ "name": "h1", "command": "cmd", "env": { "": "1" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "   ": "1" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "FOO": "1", " FOO ": "2" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "BAD=KEY": "1" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "BAD KEY": "1" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "123BAD": "1" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "FOO\0BAR": "1" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "FOO": "val\0bad" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "FOO": too_long_env_val } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "LD_PRELOAD": "/tmp/evil.so" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "LD_LIBRARY_PATH": "/tmp" } }),
+        json!({ "name": "h1", "command": "cmd", "env": { "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib" } }),
+        json!({ "name": "h1", "command": "cmd", "env": Value::Object(too_many_env) }),
+        // NUL and bounds on workdir & args
+        json!({ "name": "h1", "command": "cmd", "workdir": "/tmp\0bad" }),
+        json!({ "name": "h1", "command": "cmd", "workdir": too_long_workdir }),
+        json!({ "name": "h1", "command": "cmd", "args": [""] }),
+        json!({ "name": "h1", "command": "cmd", "args": ["   "] }),
+        json!({ "name": "h1", "command": "cmd", "args": ["arg\0bad"] }),
+        json!({ "name": "h1", "command": "cmd", "args": [too_long_arg] }),
+        json!({ "name": "h1", "command": "cmd", "args": too_many_items }),
+        // Zero values on positive capability/health-check fields
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "max_concurrent_sessions": 0 } }),
+        json!({ "name": "h1", "command": "cmd", "health_check": { "interval_secs": 0 } }),
+        json!({ "name": "h1", "command": "cmd", "health_check": { "failure_threshold": 0 } }),
+        json!({ "name": "h1", "command": "cmd", "health_check": { "cooldown_secs": 0 } }),
+        // Capability list normalization failures
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "domains": [""] } }),
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "domains": ["code", " code "] } }),
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "tags": ["fast", "FAST"] } }),
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "languages": ["   "] } }),
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "languages": [too_long_entry] } }),
+        json!({ "name": "h1", "command": "cmd", "capabilities": { "domains": too_many_items } }),
+    ];
+
+    for payload in bad_payloads {
+        let res = call(&app, "POST", "/api/router/harnesses", cookie, Some(payload)).await?;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Valid trimmed capabilities and repeated CLI args (-v, -v) are accepted and normalized.
+    let normalized = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "norm-harness",
+            "command": "  my-acp  ",
+            "args": [" -v ", " -v "],
+            "capabilities": {
+                "domains": [" code "],
+                "tags": [" fast "],
+                "languages": [" rust "]
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(normalized.status, StatusCode::CREATED);
+    assert_eq!(normalized.body["command"], "my-acp");
+    assert_eq!(normalized.body["args"], json!(["-v", "-v"]));
+    assert_eq!(normalized.body["capabilities"]["domains"], json!(["code"]));
+    assert_eq!(normalized.body["capabilities"]["tags"], json!(["fast"]));
+    assert_eq!(
+        normalized.body["capabilities"]["languages"],
+        json!(["rust"])
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_config_audit_and_classifier_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    // Partial PUT missing required fields -> 422
+    let partial_cfg = call(
+        &app,
+        "PUT",
+        "/api/router/config",
+        cookie,
+        Some(json!({ "strategy": "capability_first" })),
+    )
+    .await?;
+    assert_eq!(partial_cfg.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Zero values on audit.* and classifier.timeout_ms, empty/duplicate audit.sinks -> 400
+    let mut bad_configs = Vec::new();
+    for field in [
+        "channel_capacity",
+        "block_timeout_ms",
+        "batch_size",
+        "flush_interval_ms",
+    ] {
+        let mut cfg = full_config_put("capability_first", None);
+        cfg["audit"][field] = json!(0);
+        bad_configs.push(cfg);
+    }
+
+    let mut empty_sinks = full_config_put("capability_first", None);
+    empty_sinks["audit"]["sinks"] = json!([]);
+    bad_configs.push(empty_sinks);
+
+    let mut dup_sinks = full_config_put("capability_first", None);
+    dup_sinks["audit"]["sinks"] = json!(["tracing_json", "tracing_json"]);
+    bad_configs.push(dup_sinks);
+
+    let mut zero_cls_timeout = full_config_put("capability_first", None);
+    zero_cls_timeout["classifier"]["timeout_ms"] = json!(0);
+    bad_configs.push(zero_cls_timeout);
+
+    let mut composite_missing_ep = full_config_put("capability_first", None);
+    composite_missing_ep["classifier"] = json!({
+        "kind": "composite",
+        "timeout_ms": 200,
+        "endpoint": null
+    });
+    bad_configs.push(composite_missing_ep);
+
+    let mut composite_blank_ep = full_config_put("capability_first", None);
+    composite_blank_ep["classifier"] = json!({
+        "kind": "composite",
+        "timeout_ms": 200,
+        "endpoint": "   "
+    });
+    bad_configs.push(composite_blank_ep);
+
+    let too_long_url = "https://classifier.internal/".to_owned() + &"a".repeat(2048);
+    for bad_ep in [
+        "ftp://classifier.internal/classify",
+        "http://",
+        "http://:8080/classify",
+        "http://user:secret@classifier.internal/classify",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/classify",
+        "http://[::ffff:169.254.169.254]/latest",
+        "http://0.0.0.0:8080/classify",
+        "http://[::]:8080/classify",
+        "https://classifier.internal/has space",
+        too_long_url.as_str(),
+    ] {
+        let mut cfg = full_config_put("capability_first", None);
+        cfg["classifier"] = json!({
+            "kind": "external_http",
+            "timeout_ms": 200,
+            "endpoint": bad_ep
+        });
+        bad_configs.push(cfg);
+    }
+
+    for cfg in bad_configs {
+        let res = call(&app, "PUT", "/api/router/config", cookie, Some(cfg)).await?;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_rules_list_ordering_404_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    for (name, enabled) in [("h-main", true), ("h-fb", true), ("h-off", false)] {
+        let res = call(
+            &app,
+            "POST",
+            "/api/router/harnesses",
+            cookie,
+            Some(json!({ "name": name, "command": name, "enabled": enabled })),
+        )
+        .await?;
+        assert_eq!(res.status, StatusCode::CREATED);
+    }
+
+    // Create rules out of order to verify authenticated GET /api/router/rules ordering.
+    for (id, pos) in [("rule-b", 10), ("rule-a", 10), ("rule-top", 1)] {
+        let res = call(
+            &app,
+            "POST",
+            "/api/router/rules",
+            cookie,
+            Some(json!({
+                "id": id,
+                "position": pos,
+                "match_domains": [" code "],
+                "match_keywords": [" refactor "],
+                "match_mime_types": [" text/rust "],
+                "target_harness": "h-main",
+                "fallback_harnesses": ["h-fb"]
+            })),
+        )
+        .await?;
+        assert_eq!(res.status, StatusCode::CREATED);
+        assert_eq!(res.body["match_domains"], json!(["code"]));
+        assert_eq!(res.body["match_keywords"], json!(["refactor"]));
+        assert_eq!(res.body["match_mime_types"], json!(["text/rust"]));
+    }
+
+    let listed = call(&app, "GET", "/api/router/rules", cookie, None).await?;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
+    let ids: Vec<&str> = listed
+        .body
+        .as_array()
+        .ok_or("expected array")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["rule-top", "rule-a", "rule-b"]);
+
+    // 404 on GET / PUT / DELETE for missing rule ID
+    let missing_get = call(&app, "GET", "/api/router/rules/missing-rule", cookie, None).await?;
+    assert_eq!(missing_get.status, StatusCode::NOT_FOUND);
+
+    let missing_put = call(
+        &app,
+        "PUT",
+        "/api/router/rules/missing-rule",
+        cookie,
+        Some(full_rule_put(1, "h-main", json!([]))),
+    )
+    .await?;
+    assert_eq!(missing_put.status, StatusCode::NOT_FOUND);
+
+    let missing_del = call(
+        &app,
+        "DELETE",
+        "/api/router/rules/missing-rule",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(missing_del.status, StatusCode::NOT_FOUND);
+
+    // POST validation errors -> 400
+    let too_long_entry = "k".repeat(129);
+    let too_many_entries: Vec<String> = (0..65).map(|i| format!("kw-{i}")).collect();
+    for bad_post in [
+        json!({ "id": "bad rule!", "target_harness": "h-main" }),
+        json!({ "id": "r-bad", "target_harness": "" }),
+        json!({ "id": "r-bad", "target_harness": "   " }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "fallback_harnesses": [""] }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "fallback_harnesses": ["   "] }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "fallback_harnesses": ["h-fb", "h-fb"] }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "match_keywords": [""] }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "match_domains": ["code", "CODE"] }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "match_mime_types": [too_long_entry] }),
+        json!({ "id": "r-bad", "target_harness": "h-main", "match_keywords": too_many_entries }),
+    ] {
+        let res = call(&app, "POST", "/api/router/rules", cookie, Some(bad_post)).await?;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Partial PUT on rule -> 422
+    let partial_rule_put = call(
+        &app,
+        "PUT",
+        "/api/router/rules/rule-top",
+        cookie,
+        Some(json!({ "target_harness": "h-main" })),
+    )
+    .await?;
+    assert_eq!(partial_rule_put.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Invalid PUT payloads on existing rule -> 400
+    let mut zero_timeout_put = full_rule_put(1, "h-main", json!([]));
+    zero_timeout_put["timeout_secs"] = json!(0);
+    for bad_put in [
+        full_rule_put(1, "", json!([])),
+        full_rule_put(1, "unknown", json!([])),
+        full_rule_put(1, "h-off", json!([])),
+        full_rule_put(1, "h-main", json!(["h-main"])),
+        full_rule_put(1, "h-main", json!(["h-off"])),
+        full_rule_put(1, "h-main", json!(["h-fb", "h-fb"])),
+        zero_timeout_put,
+    ] {
+        let res = call(
+            &app,
+            "PUT",
+            "/api/router/rules/rule-top",
+            cookie,
+            Some(bad_put),
+        )
+        .await?;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    Ok(())
+}

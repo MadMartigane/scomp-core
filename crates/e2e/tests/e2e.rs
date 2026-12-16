@@ -898,6 +898,20 @@ async fn admin_api_end_to_end_with_mcp() {
             200
         );
 
+        let delete_active = admin_call(
+            &http,
+            Method::DELETE,
+            &format!("{admin_base}/api/tokens/{token_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(delete_active.status, 404);
+        assert_eq!(
+            delete_active.body["error"],
+            "token not found or not revoked"
+        );
+
         let revoked = admin_call(
             &http,
             Method::POST,
@@ -907,6 +921,42 @@ async fn admin_api_end_to_end_with_mcp() {
         )
         .await;
         assert_eq!(revoked.status, 204);
+        assert_eq!(
+            post_mcp_status(&http, &mcp_url, Some(&secret2), None, None).await,
+            401
+        );
+
+        let deleted = admin_call(
+            &http,
+            Method::DELETE,
+            &format!("{admin_base}/api/tokens/{token_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status, 204);
+
+        let listed = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/api/tokens"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(listed.status, 200);
+        assert!(listed.body.as_array().unwrap().is_empty());
+
+        let delete_again = admin_call(
+            &http,
+            Method::DELETE,
+            &format!("{admin_base}/api/tokens/{token_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(delete_again.status, 404);
+        assert_eq!(delete_again.body["error"], "token not found or not revoked");
         assert_eq!(
             post_mcp_status(&http, &mcp_url, Some(&secret2), None, None).await,
             401

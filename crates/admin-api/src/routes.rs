@@ -1,11 +1,13 @@
 //! JSON API: tokens, memory and conversations.
 
+use std::borrow::Cow;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
 
@@ -16,23 +18,45 @@ const TOKEN_NAME_MAX_CHARS: usize = 64;
 /// Error answered as `{"error": "<message>"}`.
 pub(crate) struct ApiError {
     status: StatusCode,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl ApiError {
-    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
-        Self { status, message }
+    pub(crate) fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 
-    pub(crate) fn internal(message: &'static str) -> Self {
+    pub(crate) fn bad_request(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub(crate) fn not_found(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    pub(crate) fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub(crate) fn internal(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
 
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
-        tracing::error!(%error, "store operation failed");
-        Self::internal("internal error")
+        match error {
+            StoreError::NotFound(message) => Self::not_found(message),
+            StoreError::InvalidInput(message) => Self::bad_request(message),
+            StoreError::Conflict(message) => Self::conflict(message),
+            other => {
+                tracing::error!(%other, "store operation failed");
+                Self::internal("internal error")
+            }
+        }
     }
 }
 
@@ -65,6 +89,10 @@ impl From<(ApiToken, String)> for IssuedToken {
 
 fn token_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "token not found or revoked")
+}
+
+fn token_not_deletable() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "token not found or not revoked")
 }
 
 async fn list_tokens(State(state): State<AdminState>) -> Result<Json<Vec<ApiToken>>, ApiError> {
@@ -105,6 +133,17 @@ async fn revoke_token(
     }
 }
 
+async fn delete_token(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    if state.store.token_delete(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(token_not_deletable())
+    }
+}
+
 async fn list_memory(State(state): State<AdminState>) -> Result<Json<Vec<MemoryEntry>>, ApiError> {
     Ok(Json(state.store.memory_list(GLOBAL_SECTOR, None)?))
 }
@@ -129,10 +168,12 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/session", get(auth::session))
         .route("/api/tokens", get(list_tokens).post(create_token))
+        .route("/api/tokens/{id}", delete(delete_token))
         .route("/api/tokens/{id}/rotate", post(rotate_token))
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/memory", get(list_memory))
         .route("/api/conversations", get(list_conversations))
+        .merge(crate::router_routes::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,
