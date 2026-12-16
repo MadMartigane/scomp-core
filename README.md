@@ -4,7 +4,7 @@ A standalone MCP (Model Context Protocol) server written in Rust. It bridges MCP
 
 ## What it does
 
-Scomp Core exposes one MCP tool, `ask_assistant`, over stdio or Streamable HTTP. Every question is forwarded unchanged to an agent harness that Scomp Core drives as an ACP client: `omp` first, Antigravity (`agy`) second. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
+Scomp Core exposes one MCP tool, `ask_assistant`, over stdio or Streamable HTTP. Every question is forwarded unchanged to an agent harness that Scomp Core drives as an ACP client: Antigravity (`agy`) by default, or `omp`. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
 
 ## Design notes
 
@@ -65,7 +65,7 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | Key                           | Default                              | Variable                      |
 | ----------------------------- | ------------------------------------ | ----------------------------- |
 | `database`                    | `"data/scomp.db"`                    | `SCOMP_DATABASE`              |
-| `default_harness`             | `"omp"`                              | `SCOMP_DEFAULT_HARNESS`       |
+| `default_harness`             | `"agy"`                              | `SCOMP_DEFAULT_HARNESS`       |
 | `assistant.workdir`           | `"assistant"`                        | `SCOMP_WORKDIR`               |
 | `assistant.turn_timeout_secs` | `600` (at least 1)                   | `SCOMP_TURN_TIMEOUT_SECS`     |
 | `assistant.permission_default`| `"reject"` (or `"allow"`)            | `SCOMP_PERMISSION_DEFAULT`    |
@@ -77,6 +77,7 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | `harnesses.<name>.command`    | required                             |                               |
 | `harnesses.<name>.args`       | `[]`                                 |                               |
 | `harnesses.<name>.env`        | `{}`                                 |                               |
+| `harnesses.<name>.model`      | absent (harness default)             |                               |
 
 Without a `harnesses` table the built-in set is `omp` (`omp acp`) and `agy` (`agy acp`); a `harnesses` table in the file replaces it entirely.
 
@@ -86,10 +87,10 @@ Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent;
 
 ## Harnesses
 
+- Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in `[harnesses.agy]` (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option`.
 - omp: `omp acp`.
-- Antigravity: `agy acp`; log in once with `agy acp --login`.
 
-The session workdir `assistant/` holds `AGENTS.md` and `.agents/skills -> ../../skills`. If a harness ignores these paths, pass its own options through `args` in `[harnesses.<name>]`.
+The session workdir `assistant/` is self-contained and holds `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`). If a harness ignores these paths, pass its own options through `args` in `[harnesses.<name>]`.
 
 ## Shared memory
 

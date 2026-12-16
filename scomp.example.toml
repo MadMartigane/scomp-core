@@ -3,10 +3,10 @@
 # SQLite database file (relative to this file).
 database = "data/scomp.db"
 # Harness used for every question; must exist in [harnesses].
-default_harness = "omp"
+default_harness = "agy"
 
 [assistant]
-# Session workdir holding AGENTS.md and .agents/skills.
+# Session workdir holding AGENTS.md and .agents/ (agents and skills).
 workdir = "assistant"
 # Turn timeout in seconds (at least 1); the turn is cancelled after it.
 turn_timeout_secs = 600
@@ -38,3 +38,21 @@ args = ["acp"]
 command = "agy"
 # Arguments passed to the command.
 args = ["acp"]
+# Optional ACP model ID (from `agy models`), applied via session/set_config_option.
+# model = "gemini-4-neon-medium"
+
+# Optional per-agent Antigravity harnesses (with dedicated --agent and model):
+# [harnesses.agy-coder]
+# command = "agy"
+# args = ["acp", "--agent", "coder"]
+# model = "gemini-4-hydrogen-medium"
+#
+# [harnesses.agy-planner]
+# command = "agy"
+# args = ["acp", "--agent", "planner"]
+# model = "gemini-4-neon-medium"
+#
+# [harnesses.agy-reviewer]
+# command = "agy"
+# args = ["acp", "--agent", "reviewer"]
+# model = "claude-sonnet-5-5-medium"
