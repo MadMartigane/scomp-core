@@ -28,7 +28,7 @@
   - [3.4 Complete Annotated `scomp.toml` Example](#34-complete-annotated-scomptoml-example)
   - [3.5 Safe Rust Hot-Reload Lifecycle](#35-safe-rust-hot-reload-lifecycle)
 - [4. End-to-End Execution Flows & Reference Scenario](#4-end-to-end-execution-flows--reference-scenario)
-  - [4.1 Stage 1: Submission (Client / Ingress Adapter)](#41-stage-1-submission-client--ingress-adapter)
+  - [4.1 Stage 1: Submission (Client / Transport Ingress)](#41-stage-1-submission-client--transport-ingress)
   - [4.2 Stage 2: Interception & Qualification (ACP Router)](#42-stage-2-interception--qualification-acp-router)
   - [4.3 Stage 3: ACP Dispatch (ACP Router -> `scomp-acp-bridge`)](#43-stage-3-acp-dispatch-acp-router---scomp-acp-bridge)
   - [4.4 Stage 4: Processing (Specialized Agent)](#44-stage-4-processing-specialized-agent)
@@ -50,7 +50,7 @@
 - [7. Wire Protocol Frames (ACP v1 / JSON-RPC 2.0 & MCP) and Traceability](#7-wire-protocol-frames-acp-v1--json-rpc-20--mcp-and-traceability)
   - [7.1 Reference Scenario Wire Frames](#71-reference-scenario-wire-frames)
   - [7.2 Distributed Traceability & Secret Redaction](#72-distributed-traceability--secret-redaction)
-  - [7.3 Async `AuditSink` Backpressure & Durability](#73-async-auditsink-backpressure--durability)
+  - [7.3 Async `AuditDispatcher` Backpressure & Durability](#73-async-auditdispatcher-backpressure--durability)
 - [8. Standardized Error Taxonomy](#8-standardized-error-taxonomy)
   - [8.1 `RouterError` Enum Definition](#81-routererror-enum-definition)
   - [8.2 Error Code, JSON-RPC 2.0, HTTP & Retryability Mapping](#82-error-code-json-rpc-20-http--retryability-mapping)
@@ -78,7 +78,7 @@ The **ACP Router** (`crates/acp-router`, crate `scomp-acp-router`) solves these 
 
 ### 1.2 Design Principles
 
-1. **Open/Closed Extensibility via Safe Rust Traits**: New ingress transports (`IngressAdapter`), intent classifiers (`IntentClassifier`), routing policies (`RoutingPolicy`), agent backends (`AgentBackend`), and audit sinks (`AuditSink`) are added by implementing object-safe Rust traits rather than modifying core dispatch logic. Dynamic `.so`/FFI plugin loading is prohibited by `#![forbid(unsafe_code)]`.
+1. **Open/Closed Extensibility via Safe Rust Traits**: Intent classifiers (`IntentClassifier`), routing policies (`RoutingPolicy`), downstream harnesses (`scomp_acp_bridge::Harness`), and background audit sinks (`AuditSink`) are extended by implementing object-safe Rust traits rather than modifying core dispatch logic. Transport edges in `crates/server-core` convert protocol frames directly into `RoutedRequest` and invoke `AcpRouter::route()`. Dynamic `.so`/FFI plugin loading is prohibited by `#![forbid(unsafe_code)]`.
 2. **Protocol Fidelity (ACP v1 & MCP)**: All downstream agent communication adheres strictly to **Agent Client Protocol (ACP) v1 over JSON-RPC 2.0** (`agent-client-protocol = "5.8.0"`, originated by Zed / `agentclientprotocol`)—explicitly distinct from IBM's former REST-based *Agent Communication Protocol* (subsequently merged into the Linux Foundation's A2A standard)—and all public/internal tool surfaces adhere to MCP (`rmcp = "3.13.0"`).
 3. **LLM-Agnostic Routing**: The router never embeds vendor-specific LLM SDKs or prompts. Routing decisions rely on conversation affinity, negotiated ACP `AgentCapabilities`, declarative TOML capability tags, deterministic rules, and an optional pluggable `IntentClassifier`.
 4. **Deterministic Fallback & Strict Affinity**: New conversations fall back deterministically across ranked candidates (`RoutingDecision.fallbacks`) up to `default_harness`. Existing conversations remain pinned to their persisted harness by default (`allow_conversation_reroute = false`) to preserve session integrity.
@@ -90,7 +90,7 @@ The **ACP Router** (`crates/acp-router`, crate `scomp-acp-router`) solves these 
 | Category | In Scope | Out of Scope |
 | :--- | :--- | :--- |
 | **Documentation & Architecture** | Complete technical specification for `crates/acp-router` (`scomp-acp-router`), integration contracts, TOML schema, flows, wire frames, error taxonomy, and compliance matrix | Modifying any Rust source file, `Cargo.toml`, `Cargo.lock`, SQL migration, or `crates/admin-ui` asset in this phase |
-| **Ingress & Compatibility** | Preserving `ask_assistant` (`AskAssistantInput` / `AskAssistantOutput`) over MCP Streamable HTTP (`/mcp`) and `stdio`, plus adapter contracts for future HTTP/SSE, WebSocket, and inbound ACP | Implementing new HTTP/SSE or WebSocket servers in `crates/server-core` |
+| **Ingress & Compatibility** | Preserving `ask_assistant` (`AskAssistantInput` / `AskAssistantOutput`) over MCP Streamable HTTP (`/mcp`) and `stdio`, plus normalized `RoutedRequest` / `RoutedResponse` contracts for future HTTP/SSE, WebSocket, and inbound ACP transport edges in `crates/server-core` | Implementing new HTTP/SSE or WebSocket servers in `crates/server-core` |
 | **Multi-Agent Orchestration** | `HarnessRegistry` managing isolated `AcpHarness` instances, `CapabilityRegistry`, `IntentClassifier`, `RoutingPolicy`, `SessionCoordinator`, and hot-reloadable `RouterConfigSnapshot` | Vendor-specific LLM SDK integration or dynamic `.so`/WASM plugin loading |
 | **Storage & Admin API** | Specifying future `0002_router_audit.sql` migration and read-only `/api/router/*` endpoints behind `auth::require_session` and `no_store` | Modifying `crates/storage/migrations/0001_init.sql` or adding Admin UI views (`crates/admin-ui`) |
 
@@ -112,7 +112,7 @@ flowchart TD
 
     subgraph Router["ACP Router (crates/acp-router / scomp-acp-router)"]
         NORM["RequestNormalizer & CorrelationContext"]
-        CLASS["IntentClassifier (Rules / External HTTP / Composite)"]
+        CLASS["Optional IntentClassifier (None / External HTTP)"]
         POLICY["RoutingPolicy"]
         CAP_REG["CapabilityRegistry"]
         H_REG["HarnessRegistry"]
@@ -200,26 +200,25 @@ The proposed `crates/acp-router` crate (`package.name = "scomp-acp-router"`) is 
 
 | Module | Responsibility |
 | :--- | :--- |
-| `lib.rs` | Crate root (`#![forbid(unsafe_code)]`), public re-exports (`AcpRouter`, `RouterConfig`, `RoutedRequest`, `RoutedResponse`, `RouterError`, core traits). |
-| `router.rs` | `AcpRouter` orchestrator coordinating normalization, affinity lookup, classification, policy selection, backend dispatch, progress forwarding, and audit emission. |
-| `config.rs` | `RouterConfig`, `RouterRulesConfig`, `ClassifierConfig`, `AuditConfig`, `HarnessCapabilitiesConfig`, `RouterConfigSnapshot`, validation, and `tokio::sync::watch` hot-reload swapper. |
-| `registry.rs` | `HarnessRegistry` managing isolated `Arc<dyn AgentBackend>` instances per `[harnesses.<name>]`, lazy startup, health state, and graceful draining on config reload. |
-| `capabilities.rs` | `CapabilityRegistry` merging static TOML capability profiles with live negotiated ACP `AgentCapabilities` (`loadSession`, `sessionCapabilities.resume`, `mcpCapabilities.http`). |
-| `classifier.rs` | `IntentClassifier` trait plus `RuleBasedClassifier`, optional `ExternalHttpClassifier` (via `reqwest`), and `CompositeClassifier`. |
-| `policy.rs` | `RoutingPolicy` trait and `DefaultRoutingPolicy` implementing deterministic precedence: affinity -> capabilities -> declarative rules -> classifier -> `default_harness`. |
-| `ingress.rs` | `IngressAdapter` trait and `McpIngressAdapter` translating `AskAssistantInput` / `RequestContext` into `RoutedRequest` and `RoutedResponse` into `AskAssistantOutput`. |
-| `backend.rs` | `AgentBackend` trait and `AcpBridgeBackend` wrapping `scomp_acp_bridge::AcpHarness` with health tracking, capability reporting, and `_meta` propagation. |
+| `lib.rs` | Crate root (`#![forbid(unsafe_code)]`), public re-exports (`AcpRouter`, `RouterConfigSnapshot`, `RoutedRequest`, `RoutedResponse`, `RouterError`, `AuditDispatcher`, core traits). |
+| `router.rs` | `AcpRouter` orchestrator coordinating normalization, affinity lookup, optional classification, policy selection, direct `Arc<dyn scomp_acp_bridge::Harness>` dispatch, progress forwarding, and audit emission. |
+| `config.rs` | Pure in-memory router configuration structs (`RouterConfigSnapshot`, `RoutingStrategy`, `RouterRuleConfig`, `ClassifierConfig`, `AuditConfig`, `AuditDropPolicy`, `HarnessConfigEntry`, `CapabilityProfile`, `BackendHealth`, `BackendStatus`), referential validation, and `tokio::sync::watch` hot-reload snapshot swapper (`AcpRouter::reload_config(snapshot)`). |
+| `registry.rs` | `HarnessRegistry` managing isolated `Arc<dyn scomp_acp_bridge::Harness>` instances per `[harnesses.<name>]`, lazy startup, `BackendHealth`/circuit-breaker state, active session counts, and graceful draining on config reload. |
+| `capabilities.rs` | `CapabilityRegistry` building runtime `&BTreeMap<String, BackendStatus>` views by pairing `RouterConfigSnapshot` static capability profiles (`CapabilityProfile`) with live `BackendHealth`, active session counts, and post-spawn `Option<AgentCapabilities>` (`loadSession`, `sessionCapabilities.resume`, `mcpCapabilities.http`). |
+| `classifier.rs` | `IntentClassifier` trait plus optional `ExternalHttpClassifier` (via `reqwest`); when `router.classifier.kind = "none"` (default), classification is omitted and `RoutingPolicy` evaluates `[[router.rules]]` directly. |
+| `policy.rs` | `RoutingPolicy` trait and `DefaultRoutingPolicy` implementing deterministic precedence across `&RouterConfigSnapshot` and `&BTreeMap<String, BackendStatus>`: affinity -> `[[router.rules]]` -> capability matching -> optional `TaskIntent` -> `default_harness`. |
 | `session.rs` | `SessionCoordinator` resolving `conversation_id` affinity against `scomp-storage::Store`, enforcing `allow_conversation_reroute`, and inserting/touching conversation rows. |
-| `audit.rs` | `AuditSink` trait, `AuditDispatcher` holding a bounded `tokio::sync::mpsc::Sender<AuditEvent>`, drop-policy enforcement, `TracingJsonSink`, and `SqliteBatchSink`. |
+| `audit.rs` | Concrete `AuditDispatcher` (holding a bounded `tokio::sync::mpsc::Sender<AuditEvent>`, drop-policy enforcement, `audit_events_dropped` counter, background task handle, and `Vec<Arc<dyn AuditSink>>`) plus the async batch-consumer `AuditSink` trait, `TracingJsonSink`, and `SqliteBatchSink`. |
 | `trace.rs` | `TraceContext` (`traceparent`, `tracestate`, `correlation_id`), W3C header parsing/generation via `getrandom`, `tracing::info_span!` helpers, and secret redaction. |
-| `error.rs` | `RouterError` enum (`thiserror::Error`), stable machine-readable `code` strings, JSON-RPC 2.0 / HTTP status mappings, and `HarnessError` / `StoreError` conversions. |
+| `error.rs` | `RouterError` enum (`thiserror::Error`), stable machine-readable `code` strings, JSON-RPC 2.0 / HTTP status mappings, and `scomp_acp_bridge::HarnessError` / `scomp_storage::StoreError` conversions. |
 
 ### 2.4 Integration Impact per Existing Crate
 
 #### `crates/server-core` (`scomp-core`)
 
+- **`crates/server-core/src/config.rs` (`RawConfig`, `HarnessConfig`, `parse_raw`)**: Remains the sole owner of reading `scomp.toml`, deserializing TOML with `#[serde(deny_unknown_fields)]`, applying `SCOMP_*` and `SCOMP_ROUTER_*` environment variable overrides, resolving relative paths against `base_dir`/`cwd`, and canonicalizing `assistant.workdir` and per-harness `workdir` overrides. On startup and reload, `server-core` constructs a `RouterConfigSnapshot` and passes it to `AcpRouter::new(...)` / `AcpRouter::reload_config(snapshot)`.
 - **`Core` struct (`crates/server-core/src/lib.rs:102-108`)**: Replaces `harness: Arc<dyn Harness>` with `router: Arc<AcpRouter>`. `setup()` (`lib.rs:110-153`) continues to open `Store`, canonicalize `assistant.workdir`, and start `memory::start(store.clone(), cancel.clone())`, then constructs `AcpRouter` with all enabled `[harnesses.<name>]` entries and the shared loopback `HttpMcpServer` (`scomp-memory`).
-- **`AssistantServer` (`crates/server-core/src/mcp/assistant.rs:16-66`)**: Delegates `ask_assistant` through `McpIngressAdapter` to `AcpRouter::route()`. Public tool schema (`AskAssistantInput { question, conversation_id? }` and `AskAssistantOutput { answer, conversation_id }`) remains 100% unchanged for existing MCP clients.
+- **`AssistantServer` (`crates/server-core/src/mcp/assistant.rs:16-66`)**: Directly validates `AskAssistantInput` (`#[serde(deny_unknown_fields)]`, non-empty `question`), extracts W3C trace headers and `_meta.progressToken` from `RequestContext<RoleServer>`, constructs a `RoutedRequest`, calls `AcpRouter::route(req, progress_sender)`, forwards `Progress` notifications via `ctx.peer.notify_progress`, and formats `Result<RoutedResponse, RouterError>` into `AskAssistantOutput { answer, conversation_id }` or MCP tool error strings. Public tool schema (`AskAssistantInput { question, conversation_id? }` and `AskAssistantOutput { answer, conversation_id }`) remains 100% unchanged for existing MCP clients. Future HTTP/SSE, WebSocket, and inbound ACP transport edges in `crates/server-core` follow the same direct `RoutedRequest` -> `AcpRouter::route(...)` integration.
 - **`resolve_session` (`assistant.rs:53-66`)**: Removed from `AssistantServer`; replaced by `SessionCoordinator` in `scomp-acp-router`, which looks up `conversation_id` in `Store` and routes to the pinned harness rather than rejecting any harness other than `default_harness`.
 - **Transports & Shutdown (`lib.rs:164-227`)**: `start_serve()` and `run_stdio()` share `Arc<AcpRouter>`. On shutdown, `AcpRouter::shutdown()` gracefully shuts down all active harnesses in `HarnessRegistry` and flushes the `AuditDispatcher` channel before awaiting `core.internal_task`.
 
@@ -228,9 +227,12 @@ The proposed `crates/acp-router` crate (`package.name = "scomp-acp-router"`) is 
 - **Object-Safe `Harness` Trait (`crates/acp-bridge/src/lib.rs:118-126`)**: Preserved as `Arc<dyn Harness>` using `BoxFuture<'a, T>`.
 - **Backward-Compatible Extensions**:
   - Derive `serde::Serialize` on `PermissionDefault` (`crates/acp-bridge/src/lib.rs:59`, which currently only derives `Deserialize`) so `ExecutionConstraints` and `RoutingDecision` can serialize `Option<PermissionDefault>`.
-  - Expose negotiated `AgentCapabilities` (`crates/acp-bridge/src/acp.rs:54`) via a non-breaking method or `AcpHarness::capabilities(&self) -> Option<AgentCapabilities>` so `CapabilityRegistry` can inspect `load_session`, `session_capabilities.resume`, and `mcp_capabilities.http` after `initialize`.
+  - Expose negotiated `AgentCapabilities` (`crates/acp-bridge/src/acp.rs:54`) via a non-breaking default method on `Harness` (`fn capabilities(&self) -> Option<AgentCapabilities> { None }`) and `AcpHarness::capabilities(&self)` backed by an `Arc<std::sync::Mutex<Option<AgentCapabilities>>>` updated on `AcpHarness::start()` after `initialize`, so `CapabilityRegistry` can inspect `load_session`, `session_capabilities.resume`, and `mcp_capabilities.http` via `Arc<dyn Harness>` without locking `live`.
   - Extend `Turn` (`crates/acp-bridge/src/lib.rs:22-27`) with optional `turn_timeout: Option<Duration>` (overriding `AcpHarnessConfig.turn_timeout` per rule), optional `permission_override: Option<PermissionDefault>`, and optional `meta: Option<serde_json::Map<String, serde_json::Value>>` for W3C `traceparent` and `correlation_id` propagation into `PromptRequest._meta`.
-  - Support structured `Vec<ContentBlock>` prompt inputs alongside plain `String` questions while keeping `Turn { session_id, question }` ergonomic.
+  - **Per-Session `PermissionDefault` Tracking in `Sinks`/`TurnGuard` (`crates/acp-bridge/src/acp.rs:29,106-117,363-384`)**: Expand `Sinks` from `HashMap<SessionId, UnboundedSender<SessionUpdate>>` to `HashMap<SessionId, SessionTurnState>` storing both `updates: UnboundedSender<SessionUpdate>` and `permission_default: PermissionDefault`. `TurnGuard::register()` records `turn.permission_override.unwrap_or(self.config.permission_default)` under `session_id`, and `AcpHarness::start()`'s `on_receive_request` closure looks up `&request.session_id` in `sinks` (falling back to `self.config.permission_default`) rather than capturing one connection-wide `permission_default`.
+  - **Extend `TurnOutcome` (`crates/acp-bridge/src/lib.rs:31-34`) with `stop_reason: CompletionStopReason`**: Define `CompletionStopReason` (`EndTurn`, `MaxTokens`, `MaxTurnRequests`) in `scomp-acp-bridge` (re-exported by `scomp-acp-router`), and update `AcpHarness::ask_inner()` (`crates/acp-bridge/src/acp.rs:312-319`) to populate `stop_reason` from `StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests` instead of discarding it (while `StopReason::Refusal` and `StopReason::Cancelled` return `HarnessError::Refused` and `HarnessError::Cancelled`, and any unrecognized future `#[non_exhaustive]` `StopReason` returns `HarnessError::Protocol`).
+  - **Add `HarnessError::Disconnected(String)` (`crates/acp-bridge/src/lib.rs:99-114`)**: Returned by `AcpHarness::ask_inner()` when `open_session()` or `session/prompt` fails and `connection.termination().is_some()` is `true`, rather than collapsing mid-turn transport drops into `HarnessError::Protocol(String)`.
+  - Support structured `Vec<ContentBlock>` prompt inputs alongside plain `String` questions while keeping `Turn { session_id, question, .. }` ergonomic.
 
 #### `crates/storage` (`scomp-storage`)
 
@@ -267,9 +269,9 @@ The proposed `crates/acp-router` crate (`package.name = "scomp-acp-router"`) is 
 
 ### 3.1 Configuration Invariants
 
-1. **Strict Unknown-Field Rejection**: Every raw deserialization struct in `crates/server-core/src/config.rs` (`RawConfig`, `HarnessConfig`, `RawAssistant`, `RawHttp`, `RawAdmin`) and every new router config struct (`RawRouterConfig`, `RawRouterRule`, `RawClassifierConfig`, `RawAuditConfig`, `RawHarnessCapabilities`, `RawHealthCheck`) MUST carry `#[serde(deny_unknown_fields)]`.
-2. **Environment Variable Overrides**: Existing `SCOMP_*` environment variable overrides (`SCOMP_DATABASE`, `SCOMP_DEFAULT_HARNESS`, etc.) remain intact; `SCOMP_ROUTER_*` overrides follow the same precedence (`scomp.toml` overridden by `SCOMP_*`).
-3. **Referential Integrity**: Config validation rejects any `default_harness`, `target_harness`, or `fallback_harnesses` entry that does not reference an enabled key in `[harnesses]`.
+1. **Strict Unknown-Field Rejection (`crates/server-core/src/config.rs`)**: `crates/server-core/src/config.rs` remains the sole owner of reading `scomp.toml`, deserializing TOML with `#[serde(deny_unknown_fields)]` across existing raw structs (`RawConfig`, `HarnessConfig`, `RawAssistant`, `RawHttp`, `RawAdmin`) and new router deserialization structs (`RawRouterConfig`, `RawRouterRule`, `RawClassifierConfig`, `RawAuditConfig`, `RawHarnessCapabilities`, `RawHealthCheck`), applying `SCOMP_*` / `SCOMP_ROUTER_*` overrides, resolving paths, and canonicalizing `workdir` overrides.
+2. **Environment Variable Overrides**: Existing `SCOMP_*` environment variable overrides (`SCOMP_DATABASE`, `SCOMP_DEFAULT_HARNESS`, etc.) remain intact; `SCOMP_ROUTER_*` overrides follow the same precedence (`scomp.toml` overridden by `SCOMP_*`) inside `server-core` before constructing `RouterConfigSnapshot`.
+3. **Referential Integrity (`crates/acp-router/src/config.rs`)**: `scomp-acp-router` accepts pure in-memory `RouterConfigSnapshot` values and validates off-lock that `default_harness`, `target_harness`, and all `fallback_harnesses` entries reference enabled keys in `[harnesses]`.
 
 ### 3.2 Extended `[harnesses.<name>]` Schema
 
@@ -300,9 +302,9 @@ Existing fields (`command`, `args`, `env` in `crates/server-core/src/config.rs:3
 | `router.strategy` | `String` | `"capability_first"` | Routing strategy: `"capability_first"`, `"rules_only"`, or `"default_only"`. |
 | `router.default_harness` | `Option<String>` | Top-level `default_harness` | Explicit router fallback harness; defaults to top-level `default_harness`. |
 | `router.allow_conversation_reroute` | `bool` | `false` | When `false`, existing `conversation_id` turns fail fast if their pinned harness is disabled or unavailable. |
-| `router.classifier.kind` | `String` | `"rules"` | Classifier backend: `"rules"`, `"external_http"`, or `"composite"`. |
-| `router.classifier.timeout_ms` | `u64` | `500` | Timeout for `external_http` classification before falling back to rules. |
-| `router.classifier.endpoint` | `Option<String>` | `None` | HTTP endpoint URL when `kind` is `"external_http"` or `"composite"`. |
+| `router.classifier.kind` | `String` | `"none"` | Optional classifier backend: `"none"` (default; `RoutingPolicy::select` evaluates `[[router.rules]]` directly) or `"external_http"`. |
+| `router.classifier.timeout_ms` | `u64` | `500` | Timeout for `external_http` classification before falling back to deterministic `[[router.rules]]` evaluation (`intent = None`). |
+| `router.classifier.endpoint` | `Option<String>` | `None` | HTTP endpoint URL when `kind` is `"external_http"`. |
 | `router.audit.channel_capacity` | `usize` | `1024` | Bounded `tokio::sync::mpsc` capacity for `AuditDispatcher`. |
 | `router.audit.drop_policy` | `String` | `"drop_newest"` | Backpressure policy: `"drop_newest"` (non-blocking `try_send`) or `"block_with_timeout"`. |
 | `router.audit.block_timeout_ms` | `u64` | `50` | Maximum wait when `drop_policy = "block_with_timeout"`. |
@@ -316,7 +318,7 @@ Existing fields (`command`, `args`, `env` in `crates/server-core/src/config.rs:3
 | `[[router.rules]].target_harness` | `String` | Required | Primary harness selected when the rule matches. |
 | `[[router.rules]].fallback_harnesses` | `Vec<String>` | `[]` | Ordered fallback harnesses if `target_harness` is unavailable. |
 | `[[router.rules]].timeout_secs` | `Option<u64>` | `None` | Per-rule turn timeout override. |
-| `[[router.rules]].permission_override` | `Option<PermissionDefault>` | `None` | Per-rule `session/request_permission` override (`"reject"` or `"allow"`). |
+| `[[router.rules]].permission_override` | `Option<PermissionDefault>` | `None` | Operator-configured per-rule `session/request_permission` policy (`"reject"` or `"allow"`), propagated to `Turn.permission_override` and never weakened by client `ExecutionConstraints`. |
 
 ### 3.4 Complete Annotated `scomp.toml` Example
 
@@ -344,7 +346,8 @@ strategy = "capability_first"
 allow_conversation_reroute = false
 
 [router.classifier]
-kind = "rules"
+# "none" evaluates [[router.rules]] directly in RoutingPolicy; set to "external_http" with endpoint to enable external classification.
+kind = "none"
 timeout_ms = 500
 
 [router.audit]
@@ -416,9 +419,9 @@ cooldown_secs = 60
 
 Because `#![forbid(unsafe_code)]` forbids dynamic shared-library (`dlopen`/`libloading`) plugins, runtime extensibility is achieved through **atomic configuration snapshot swaps** combined with trait-based composition:
 
-1. **Trigger**: Reload is initiated by `SIGHUP`, an explicit internal reload call, or an optional config-file watcher.
-2. **Parse & Validate Off-Lock**: The reloader reads `scomp.toml`, applies `SCOMP_*` overrides, parses with `#[serde(deny_unknown_fields)]`, canonicalizes any `workdir` paths, and validates all referential invariants (`default_harness`, `target_harness`, `fallback_harnesses`) into a new immutable `RouterConfigSnapshot`.
-3. **Rollback Guarantee on Error**: If parsing or validation fails, the reloader logs a structured error, emits `AuditEvent::ConfigReloadFailed`, and leaves the active `RouterConfigSnapshot` untouched.
+1. **Trigger**: Reload is initiated in `crates/server-core` by `SIGHUP`, an explicit internal reload call, or an optional config-file watcher.
+2. **Parse & Validate Off-Lock**: `crates/server-core/src/config.rs` reads `scomp.toml`, parses TOML into `RawConfig` (`#[serde(deny_unknown_fields)]`), applies `SCOMP_*` / `SCOMP_ROUTER_*` overrides, resolves paths and canonicalizes any `workdir` overrides, builds a candidate `RouterConfigSnapshot`, and calls `AcpRouter::reload_config(snapshot)`. Inside `scomp-acp-router`, `reload_config` validates all referential invariants (`default_harness`, `target_harness`, `fallback_harnesses`) off-lock before swapping.
+3. **Rollback Guarantee on Error**: If `server-core` TOML parsing/path resolution or `AcpRouter::reload_config` validation fails, the reloader logs a structured error, emits `AuditEvent::ConfigReloadFailed`, and leaves the active `RouterConfigSnapshot` untouched.
 4. **Atomic Snapshot Swap**: Validated snapshots are published via `tokio::sync::watch::Sender<Arc<RouterConfigSnapshot>>` (zero external dependencies beyond `tokio`). In-flight requests hold an `Arc<RouterConfigSnapshot>` cloned at request entry, guaranteeing consistent policy evaluation for the entire turn.
 5. **Graceful Harness Draining**: `HarnessRegistry` diffs the previous and new `[harnesses]` maps:
    - Unchanged harnesses remain running with all active ACP sessions preserved.
@@ -427,8 +430,8 @@ Because `#![forbid(unsafe_code)]` forbids dynamic shared-library (`dlopen`/`libl
 
 ```mermaid
 flowchart LR
-    TRIG["Reload Trigger (SIGHUP / API / Watcher)"] --> PARSE["Parse TOML + SCOMP_* Env (deny_unknown_fields)"]
-    PARSE --> VALID{"Validate Refs & Paths"}
+    TRIG["Reload Trigger (SIGHUP / API / Watcher)"] --> PARSE["server-core: Parse scomp.toml + SCOMP_* Env + Canonicalize Paths"]
+    PARSE --> VALID{"AcpRouter::reload_config: Validate Refs"}
     VALID -- "Invalid" --> KEEP["Keep Existing Snapshot + Emit ConfigReloadFailed"]
     VALID -- "Valid" --> SWAP["Publish Arc(RouterConfigSnapshot) via watch::Sender"]
     SWAP --> DIFF["Diff HarnessRegistry"]
@@ -443,40 +446,36 @@ To make the routing, session, permission, and observability mechanics concrete, 
 
 > **Reference Scenario**: A client submits the request *"Analyze authentication module vulnerabilities and propose a patch"* without a `conversation_id` (new conversation) over MCP Streamable HTTP (`/mcp`) with an optional W3C `traceparent` header and `_meta.progressToken`.
 
-### 4.1 Stage 1: Submission (Client / Ingress Adapter)
+### 4.1 Stage 1: Submission (Client / Transport Ingress)
 
-1. **Transport Authentication**: The HTTP ingress layer (`crates/server-core/src/lib.rs`) enforces `require_api_token`, verifying the Bearer token via SHA-256 hash lookup in SQLite (`Store::token_verify`) before any request payload reaches `AssistantServer` or `IngressAdapter`.
-2. **Schema Validation**: `McpIngressAdapter` deserializes `AskAssistantInput { question, conversation_id? }` (or a generic `RoutedRequest` on future HTTP/SSE, WebSocket, or inbound ACP transports) with `#[serde(deny_unknown_fields)]`.
-3. **Pre-Flight Sanity Checks**: Empty or whitespace-only `question` values (`input.question.trim().is_empty()`) and oversized payloads are rejected immediately at the ingress boundary before acquiring any router or harness lock.
-4. **Trace & Progress Extraction**: `IngressAdapter` extracts inbound W3C `traceparent` / `tracestate` headers (if present), `X-Correlation-Id`, and MCP `_meta.progressToken`, packaging them into `RoutedRequest` alongside a `CancellationToken` tied to the transport request lifetime.
+1. **Transport Authentication**: The HTTP ingress layer (`crates/server-core/src/lib.rs`) enforces `require_api_token`, verifying the Bearer token via SHA-256 hash lookup in SQLite (`Store::token_verify`) before any request payload reaches `AssistantServer` or another `crates/server-core` transport handler.
+2. **Schema Validation**: The transport edge (`AssistantServer::ask_assistant` in `crates/server-core/src/mcp/assistant.rs` for MCP, or future HTTP/SSE, WebSocket, and inbound ACP handlers in `crates/server-core`) deserializes `AskAssistantInput { question, conversation_id? }` (or `RoutedRequest` on native router transports) with `#[serde(deny_unknown_fields)]`.
+3. **Pre-Flight Sanity & Trust-Boundary Checks**: Empty or whitespace-only `question` values (`input.question.trim().is_empty()`), oversized payloads, and forbidden client permission escalations (`constraints.permission_override == Some(PermissionDefault::Allow)`) are rejected immediately with `ROUTER_INVALID_PAYLOAD` before acquiring any store, classifier, or harness lock.
+4. **Trace, Progress & Direct Router Invocation**: The transport edge extracts inbound W3C `traceparent` / `tracestate` headers (if present), `X-Correlation-Id`, and MCP `_meta.progressToken` (using `scomp_acp_router::trace` helpers), constructs `RoutedRequest`, creates a `tokio::sync::mpsc::unbounded_channel::<Progress>()` for progress forwarding, and calls `AcpRouter::route(req, progress_tx)` directly (tying cancellation to the transport future drop).
 
 ### 4.2 Stage 2: Interception & Qualification (ACP Router)
 
-1. **Snapshot & Context Binding**: `AcpRouter::route()` clones the current immutable `Arc<RouterConfigSnapshot>` from `tokio::sync::watch::Receiver::borrow()` and binds a 128-bit hex `correlation_id` and W3C `trace_id` (reusing the inbound `trace_id` if valid, or generating a fresh one via `getrandom`).
-2. **Initial Audit Emission**: `AuditDispatcher` emits `AuditEvent::RequestReceived` via `try_send` (non-blocking) to the bounded `tokio::sync::mpsc::Sender<AuditEvent>`.
+1. **Snapshot & Context Binding**: `AcpRouter::route()` validates `RoutedRequest` invariants (including rejecting `constraints.permission_override == Some(PermissionDefault::Allow)`), clones the current immutable `Arc<RouterConfigSnapshot>` from `tokio::sync::watch::Receiver::borrow()`, and binds a 128-bit hex `correlation_id` and W3C `trace_id` (reusing the inbound `trace_id` if valid, or generating a fresh one via `getrandom`).
+2. **Initial Audit Emission**: `AuditDispatcher` emits `AuditEvent::RequestReceived` via `try_emit` / `emit` (non-blocking `try_send` under `"drop_newest"`) to the bounded `tokio::sync::mpsc::Sender<AuditEvent>`.
 3. **Conversation Affinity Lookup**: `SessionCoordinator` checks `conversation_id`:
-   - For the reference scenario (`conversation_id = None`), affinity is skipped and the request proceeds to classification.
+   - For the reference scenario (`conversation_id = None`), affinity is skipped and the request proceeds to qualification.
    - If `conversation_id` is `Some(id)`, `Store::conversation_get(id)` is queried. If found, the router pins `target_harness = conversation.harness` and `session_id = Some(conversation.session_id)`.
-4. **Intent Classification**: `IntentClassifier::classify()` inspects the normalized prompt (`"Analyze authentication module vulnerabilities and propose a patch"`). Using `RuleBasedClassifier` (or `CompositeClassifier`), it produces:
-   ```text
-   TaskIntent {
-       domain: "security_audit",
-       capabilities: ["code_analysis", "patch_proposal"],
-       confidence: 0.95,
-       classifier_kind: "rules"
-   }
-   ```
-5. **Policy Evaluation & Candidate Ranking**: `RoutingPolicy::select()` evaluates `[[router.rules]]` and `CapabilityRegistry` (which merges static `[harnesses.<name>.capabilities]` with live negotiated ACP `AgentCapabilities`):
-   - Rule `"security-audit-rule"` matches `domain = "security_audit"` and keywords `["vulnerability", "authentication", "patch"]`.
-   - `RoutingDecision` selects `primary = "sec-auditor"`, `fallbacks = ["omp"]`, `timeout_override = Some(300s)`, and `permission_override = Some(PermissionDefault::Reject)`.
+4. **Optional Intent Classification**: If `snapshot.classifier.kind == "external_http"`, `ExternalHttpClassifier::classify()` calls the configured HTTP endpoint (within `timeout_ms`) to produce `Some(TaskIntent)`; if it times out or fails, the router logs a warning and falls back to `intent = None`. Under the default `kind = "none"`, classification is skipped (`intent = None`) with zero external round-trips and `[[router.rules]]` evaluation runs directly in `RoutingPolicy::select()`.
+5. **Policy Evaluation, Permission Precedence & Candidate Ranking**: `RoutingPolicy::select(req, intent.as_ref(), &snapshot, &statuses)` evaluates `&RouterConfigSnapshot` (`[[router.rules]]`, `router.strategy`, static `CapabilityProfile` entries) together with runtime `&BTreeMap<String, BackendStatus>` (`BackendHealth`, active session counts, and post-spawn `Option<AgentCapabilities>`):
+   - Rule `"security-audit-rule"` matches normalized prompt keywords `["vulnerability", "authentication", "patch"]` (and `domain = "security_audit"` if an external classifier supplied it).
+   - **Exact Permission Precedence & Monotonic Trust Boundary**:
+     1. Compute the operator-configured policy for the selected harness: `operator_policy = matched_rule.and_then(|r| r.permission_override).or(harness.permission_default).unwrap_or(snapshot.assistant_permission_default)`.
+     2. Enforce monotonic composition with client `req.constraints.permission_override`: `Some(PermissionDefault::Allow)` is rejected (`RouterError::InvalidPayload`), `Some(PermissionDefault::Reject)` tightens any `Allow` operator policy to `PermissionDefault::Reject`, and `None` preserves `operator_policy`. Thus `PermissionDefault::Reject` at any server, harness, or matched-rule tier always dominates client constraints and can never be weakened to `Allow`.
+   - `RoutingDecision` selects `primary = "sec-auditor"`, `fallbacks = ["omp"]`, `timeout_secs = Some(300)`, and `permission_override = Some(PermissionDefault::Reject)`.
 
 ### 4.3 Stage 3: ACP Dispatch (ACP Router -> `scomp-acp-bridge`)
 
-1. **Backend Lookup & Health Check**: `HarnessRegistry` resolves `"sec-auditor"` to its isolated `AcpBridgeBackend` (`AcpHarness`) and verifies its circuit breaker is `Closed` (or `HalfOpen` after `cooldown_secs`).
-2. **Lazy Process Spawn & Initialization (`connection_for`)**: `AcpHarness::connection_for()` (`crates/acp-bridge/src/acp.rs:166-185`) locks `live: AsyncMutex<Option<Live>>`. If no process is running or `live.connection.termination().is_some()`, `AcpHarness::start()` spawns `sec-auditor acp --strict` and sends ACP v1 `initialize` (`InitializeRequest::new(ProtocolVersion::V1)`) within `INITIALIZE_TIMEOUT = 30s` (`acp.rs:25`), caching the returned `AgentCapabilities` (including `load_session`, `session_capabilities.resume`, and `mcp_capabilities.http`).
+1. **Harness Lookup & Health Check**: `HarnessRegistry` resolves `"sec-auditor"` to its isolated `Arc<dyn scomp_acp_bridge::Harness>` (`AcpHarness`) and verifies its `BackendStatus.health` circuit breaker is `Healthy` (`Closed`) or `HalfOpen` after `cooldown_secs`.
+2. **Lazy Process Spawn & Initialization (`connection_for`)**: `AcpHarness::connection_for()` (`crates/acp-bridge/src/acp.rs:166-185`) locks `live: AsyncMutex<Option<Live>>`. If no process is running or `live.connection.termination().is_some()`, `AcpHarness::start()` spawns `sec-auditor acp --strict` and sends ACP v1 `initialize` (`InitializeRequest::new(ProtocolVersion::V1)`) within `INITIALIZE_TIMEOUT = 30s` (`acp.rs:25`), caching the returned `AgentCapabilities` (including `load_session`, `session_capabilities.resume`, and `mcp_capabilities.http`) so `Harness::capabilities()` returns `Some(...)` (`BackendStatus.capabilities`) on subsequent evaluations.
 3. **Session Open (`open_session`)**: `AcpHarness::open_session()` (`acp.rs:218-261`) inspects `capabilities.mcp_capabilities.http`. When `true`, it injects the loopback `scomp-memory` `HttpMcpServer` (`http://127.0.0.1:<port>/mcp` + 32-byte Bearer header). Because this is a new conversation (`requested = None`), it sends ACP v1 `session/new` (`NewSessionRequest::new(workdir).mcp_servers(mcp_servers)`) and records the returned `SessionId` in `live.sessions`.
 4. **Turn Registration & Prompt Dispatch**:
-   - `TurnGuard::register()` (`acp.rs:363-384`) acquires the `Sinks` mutex briefly to insert `(session_id, updates_tx)` and ensure no concurrent turn is active on that `SessionId`.
+   - `AcpRouter` constructs `scomp_acp_bridge::Turn` directly (`session_id`, `question`, `turn_timeout: decision.timeout_secs.map(Duration::from_secs)`, `permission_override: decision.permission_override`, `meta`) and calls `Harness::ask(turn, progress_tx)`.
+   - `TurnGuard::register()` (`acp.rs:363-384`) acquires the `Sinks` mutex briefly to insert `(updates_tx, effective_permission)` under `session_id` and ensure no concurrent turn is active on that `SessionId`.
    - `AcpHarness::ask_inner()` sends `session/prompt` (`PromptRequest`) carrying `ContentBlock::Text` and `_meta` (`correlation_id`, `traceparent`, `router_decision_id`), then enters `tokio::select!` (`acp.rs:294-309`) racing `prompt`, `updates.recv()`, and `deadline` (`300s` per rule override).
 
 ### 4.4 Stage 4: Processing (Specialized Agent)
@@ -484,14 +483,14 @@ To make the routing, session, permission, and observability mechanics concrete, 
 1. **Streaming Updates**: While analyzing the authentication module, `sec-auditor` emits ACP `session/update` notifications (`AgentThoughtChunk`, `ToolCall`, `ToolCallUpdate`, `AgentMessageChunk`). `route_update()` (`acp.rs:415-421`) forwards each `SessionUpdate` non-blockingly to `updates_tx`.
 2. **Progress Forwarding**: `ask_inner()` maps updates via `record_update()` (`acp.rs:424-441`) into `Progress::{Thought, ToolCall, Message, Other}` and sends them to `AssistantServer`'s `forward` task (`crates/server-core/src/mcp/assistant.rs:94-106`), which invokes `ctx.peer.notify_progress(ProgressNotificationParam)` when the client supplied a `progressToken`.
 3. **Shared Memory MCP Access**: `sec-auditor` calls `memory_get` / `memory_list` / `memory_set` (`crates/server-core/src/mcp/memory.rs:101-158`) against the loopback `scomp-memory` server (`127.0.0.1:0`) authenticated with the internal 32-byte Bearer token, persisting threat-model notes in `scomp-storage` under `GLOBAL_SECTOR`.
-4. **Permission Governance**: If `sec-auditor` requests a privileged action (e.g., applying a file edit or running a command) via `session/request_permission` (`RequestPermissionRequest`), the `AcpHarness` callback evaluates `choose_permission()` (`acp.rs:453-475`) against the effective `PermissionDefault::Reject` (from `security-audit-rule`), selecting `RejectOnce` (or `RejectAlways`, or `Cancelled` if no reject option exists) and responding with `RequestPermissionResponse`.
-5. **Turn Completion**: `sec-auditor` finishes its analysis and patch proposal and responds to `session/prompt` with `StopReason::EndTurn`.
+4. **Permission Governance**: If `sec-auditor` requests a privileged action (e.g., applying a file edit or running a command) via `session/request_permission` (`RequestPermissionRequest`), the `AcpHarness::start()` `on_receive_request` callback looks up `&request.session_id` in `Sinks` (falling back to `self.config.permission_default`) and evaluates `choose_permission()` (`acp.rs:453-475`) against that session's effective `PermissionDefault::Reject` (from `security-audit-rule`), selecting `RejectOnce` (or `RejectAlways`, or `Cancelled` if no reject option exists) and responding with `RequestPermissionResponse`.
+5. **Turn Completion**: `sec-auditor` finishes its analysis and patch proposal and responds to `session/prompt` with `StopReason::EndTurn`, which `ask_inner()` maps into `TurnOutcome.stop_reason = CompletionStopReason::EndTurn`.
 
 ### 4.5 Stage 5: Resolution (ACP Router -> Client)
 
-1. **Drain & Integrity Check**: `TurnGuard::completed()` clears `needs_cancel`, `drain_updates()` (`acp.rs:443-451`) drains any buffered `SessionUpdate` chunks into `answer` and `progress`, and `TurnGuard::drop()` removes `session_id` from `Sinks`. The router verifies `StopReason` is not `Refusal` or `Cancelled` and ensures a non-empty, schema-valid response.
+1. **Drain & Integrity Check**: `TurnGuard::completed()` clears `needs_cancel`, `drain_updates()` (`acp.rs:443-451`) drains any buffered `SessionUpdate` chunks into `answer` and `progress`, and `TurnGuard::drop()` removes `session_id` from `Sinks`. `ask_inner()` maps `StopReason::Refusal` / `Cancelled` to `HarnessError`, and `AcpRouter` verifies a schema-valid `TurnOutcome` (`session_id`, `answer`, `stop_reason`).
 2. **Conversation Persistence**: Because `conversation_id` was `None`, `SessionCoordinator` generates a 16-byte random hex `conversation_id` (`CONVERSATION_ID_BYTES = 16`, `assistant.rs:13`) and persists `(conversation_id, "sec-auditor", session_id)` via `Store::conversation_insert()`. (For existing conversations, `Store::conversation_touch()` updates `updated_at`.)
-3. **Response Normalization & Audit**: `AcpRouter` constructs `RoutedResponse { correlation_id, trace_id, harness: "sec-auditor", conversation_id, answer, stop_reason, duration_ms }`, emits `AuditEvent::RequestCompleted` to `AuditDispatcher`, and `McpIngressAdapter` maps it to `AskAssistantOutput { answer, conversation_id }` for the client.
+3. **Response Normalization & Audit**: `AcpRouter` constructs `RoutedResponse { correlation_id, trace_id, harness: "sec-auditor", conversation_id, answer, stop_reason: outcome.stop_reason, duration_ms }`, emits `AuditEvent::RequestCompleted` to `AuditDispatcher`, and returns `Ok(RoutedResponse)` to `AssistantServer::ask_assistant`, which maps it directly into `AskAssistantOutput { answer, conversation_id }` (or formats `RouterError` into an MCP tool error) for the client.
 
 ### 4.6 Nominal End-to-End Sequence Diagram
 
@@ -499,34 +498,35 @@ To make the routing, session, permission, and observability mechanics concrete, 
 sequenceDiagram
     autonumber
     participant Client
-    participant Ingress as "IngressAdapter (MCP /mcp)"
+    participant Ingress as "AssistantServer (MCP /mcp)"
     participant Router as "AcpRouter"
     participant CapReg as "CapabilityRegistry"
     participant Store as "Store (SQLite WAL)"
     participant Harness as "AcpHarness (sec-auditor)"
     participant Agent as "SpecializedAgent (sec-auditor)"
     participant Memory as "MemoryMcp (scomp-memory)"
-    participant Audit as "AuditSink (Bounded mpsc)"
+    participant Audit as "AuditDispatcher (Bounded mpsc)"
 
     Note over Client,Ingress: Stage 1: Submission
     Client->>Ingress: tools/call ask_assistant (traceparent, progressToken)
     Ingress->>Ingress: require_api_token + deny_unknown_fields validation
-    Ingress->>Router: route(RoutedRequest)
+    Ingress->>Router: route(RoutedRequest, progress_tx)
 
     Note over Router,Store: Stage 2: Interception & Qualification
     Router->>Router: Assign correlation_id + clone RouterConfigSnapshot
     Router-)Audit: try_send(AuditEvent::RequestReceived)
-    Router->>CapReg: Query live capabilities + [[router.rules]]
-    CapReg-->>Router: RoutingDecision(primary="sec-auditor", fallback=["omp"], timeout=300s)
+    Router->>CapReg: Snapshot &BTreeMap<String, BackendStatus>
+    CapReg-->>Router: Health + active_sessions + Option<AgentCapabilities>
+    Router->>Router: RoutingPolicy::select(&config, &statuses) -> RoutingDecision
 
     Note over Router,Agent: Stage 3: ACP Dispatch
-    Router->>Harness: execute(DispatchTurn, progress_tx)
+    Router->>Harness: ask(Turn, progress_tx)
     Harness->>Harness: connection_for(None) -> spawn if needed (INITIALIZE_TIMEOUT=30s)
     Harness->>Agent: ACP initialize (ProtocolVersion::V1)
     Agent-->>Harness: InitializeResponse(AgentCapabilities)
     Harness->>Agent: ACP session/new (workdir, mcpServers=[scomp-memory])
     Agent-->>Harness: NewSessionResponse(session_id)
-    Harness->>Harness: TurnGuard::register(session_id)
+    Harness->>Harness: TurnGuard::register(session_id, permission_default)
     Harness->>Agent: ACP session/prompt (question, _meta)
 
     Note over Agent,Memory: Stage 4: Processing
@@ -538,13 +538,13 @@ sequenceDiagram
     Store-->>Memory: MemoryEntry
     Memory-->>Agent: Tool result
     Agent->>Harness: ACP session/request_permission
-    Harness-->>Agent: RequestPermissionResponse (RejectOnce per rule override)
+    Harness-->>Agent: RequestPermissionResponse (RejectOnce via Sinks lookup)
     Agent-->>Harness: ACP session/update (AgentMessageChunk)
     Agent-->>Harness: PromptResponse(StopReason::EndTurn)
 
     Note over Router,Audit: Stage 5: Resolution
     Harness->>Harness: TurnGuard::completed() + drain_updates()
-    Harness-->>Router: TurnOutcome(session_id, answer)
+    Harness-->>Router: TurnOutcome(session_id, answer, stop_reason)
     Router->>Store: conversation_insert(conversation_id, "sec-auditor", session_id)
     Router-)Audit: try_send(AuditEvent::RequestCompleted)
     Router-->>Ingress: RoutedResponse
@@ -597,10 +597,10 @@ stateDiagram-v2
 
 - **Trigger**: The child agent process crashes (`SIGSEGV`/`SIGKILL`) or closes stdout/stdin mid-turn while `session/prompt` is in flight.
 - **Router & Bridge Behavior**:
-  1. `connection.send_request(PromptRequest).block_task()` resolves with a transport/protocol error, and `live.connection.termination().is_some()` becomes `true`.
+  1. `connection.send_request(PromptRequest).block_task()` (or `open_session()`) fails while `connection.termination().is_some()` is `true`; `ask_inner()` detects the terminated connection and returns `HarnessError::Disconnected(reason)`.
   2. `TurnGuard::drop()` runs automatically on unwind/return, removes `session_id` from `Sinks`, and attempts `session/cancel` (ignoring send errors on a dead pipe).
   3. `HarnessRegistry` records a health failure on the harness and drops the dead `Live` handle (`dead.task.abort()` on next `connection_for()`).
-  4. **No Silent Retry**: Because the agent may have executed non-idempotent tool calls or `memory_set` writes prior to crashing, `AcpRouter` **never** silently retries a mid-turn process drop. It emits `AuditEvent::RequestFailed` (`ROUTER_UPSTREAM_DISCONNECTED`) and returns HTTP `502` / JSON-RPC `-32008` (`Retryability::SafeWithBackoff` for the caller).
+  4. **No Silent Retry**: Because the agent may have executed non-idempotent tool calls or `memory_set` writes prior to crashing, `AcpRouter` **never** silently retries a mid-turn process drop. It maps `HarnessError::Disconnected` to `RouterError::UpstreamDisconnected`, emits `AuditEvent::RequestFailed` (`ROUTER_UPSTREAM_DISCONNECTED`), and returns HTTP `502` / JSON-RPC `-32008` (`Retryability::SafeWithBackoff` for the caller).
 
 ### 5.3 Execution Timeout
 
@@ -627,7 +627,7 @@ sequenceDiagram
     participant Router as "AcpRouter"
     participant Harness as "AcpHarness"
     participant Agent as "SpecializedAgent"
-    participant Audit as "AuditSink"
+    participant Audit as "AuditDispatcher"
 
     Note over Client,Audit: Scenario 5.3: Execution Timeout
     Router->>Harness: ask_inner(turn_timeout=300s)
@@ -653,9 +653,9 @@ sequenceDiagram
 
 ### 5.5 Invalid or Non-Compliant Payload
 
-- **Trigger**: Malformed JSON, unknown fields rejected by `#[serde(deny_unknown_fields)]`, empty/whitespace-only `question`, oversized prompt exceeding configured ingress limits, or an explicit capability constraint that cannot be parsed.
-- **Router & Ingress Behavior**:
-  1. Rejected synchronously at `IngressAdapter` / `RequestNormalizer` **before** any `Store` lookup, `IntentClassifier` invocation, `AsyncMutex<Option<Live>>` acquisition, or child process spawn.
+- **Trigger**: Malformed JSON, unknown fields rejected by `#[serde(deny_unknown_fields)]`, empty/whitespace-only `question`, oversized prompt exceeding configured ingress limits, an explicit capability constraint that cannot be parsed, or a client payload requesting `constraints.permission_override = "allow"` (forbidden privilege escalation).
+- **Router & Transport Ingress Behavior**:
+  1. Rejected synchronously at the `crates/server-core` transport edge or `AcpRouter` pre-flight check **before** any `Store` lookup, `IntentClassifier` invocation, `AsyncMutex<Option<Live>>` acquisition, or child process spawn.
   2. No `AuditEvent::RequestCompleted` is emitted for an unauthenticated request; authenticated invalid requests emit `AuditEvent::RequestRejected` with `ROUTER_INVALID_PAYLOAD`.
   3. Returns `ROUTER_INVALID_PAYLOAD` (HTTP `400` / JSON-RPC `-32602` Invalid Params).
 
@@ -678,15 +678,15 @@ sequenceDiagram
     participant Store as "Store"
     participant Primary as "AcpHarness (sec-auditor)"
     participant Fallback as "AcpHarness (omp)"
-    participant Audit as "AuditSink"
+    participant Audit as "AuditDispatcher"
 
     Note over ClientA,Audit: Scenario 5.1: Primary Agent Unavailable -> Deterministic Fallback
     ClientA->>Router: ask_assistant (new conversation)
-    Router->>Primary: execute(DispatchTurn)
+    Router->>Primary: ask(Turn)
     Primary-->>Router: Err(HarnessError::Spawn) / Circuit Open
     Router-)Audit: try_send(AuditEvent::FallbackTriggered)
-    Router->>Fallback: execute(DispatchTurn)
-    Fallback-->>Router: TurnOutcome(session_id="s-omp-1", answer)
+    Router->>Fallback: ask(Turn)
+    Fallback-->>Router: TurnOutcome(session_id="s-omp-1", answer, stop_reason)
     Router->>Store: conversation_insert(conv_id, "omp", "s-omp-1")
     Router-->>ClientA: AskAssistantOutput(conv_id)
 
@@ -706,7 +706,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Config Snapshot** (`RouterConfigSnapshot`) | `tokio::sync::watch::Receiver<Arc<RouterConfigSnapshot>>` | Global, immutable per version | Lock-free `borrow().clone()` at request entry; zero contention with hot-reload. |
 | **Harness Process & Connection** (`Live`) | `tokio::sync::Mutex<Option<Live>>` | Per-harness (`[harnesses.<name>]`) | Isolated per agent; `sec-auditor` spawn/restart never blocks `omp` or `agy`. |
-| **Active Session Update Sinks** (`Sinks`) | `std::sync::Mutex<HashMap<SessionId, UnboundedSender<SessionUpdate>>>` | Per-harness, keyed by `SessionId` | Held only for `HashMap` insert/lookup/remove (nanoseconds, never across `.await`). |
+| **Active Session Turn State** (`Sinks`) | `std::sync::Mutex<HashMap<SessionId, SessionTurnState>>` | Per-harness, keyed by `SessionId` | Stores `(UnboundedSender<SessionUpdate>, PermissionDefault)` per active session; held only for `HashMap` insert/lookup/remove (nanoseconds, never across `.await`), giving concurrent sessions isolated permission defaults. |
 | **Circuit Breaker & Health State** | Per-harness `std::sync::Mutex<HealthState>` or atomics | Per-harness | Updated outside `Live` mutex; never blocks healthy harnesses. |
 | **SQLite Database** (`Store`) | `Arc<Mutex<rusqlite::Connection>>` (`WAL` mode) | Global workspace DB | Used only for brief `conversation_get`/`insert`/`touch` and `scomp-memory` tools; never held across `.await`. |
 | **Audit Event Pipeline** (`AuditDispatcher`) | Bounded `tokio::sync::mpsc::Sender<AuditEvent>` | Global background consumer | Hot path uses non-blocking `try_send` (or bounded `send_timeout`); `SqliteBatchSink` batches off-thread. |
@@ -722,33 +722,15 @@ All public contracts in `crates/acp-router` (`scomp-acp-router`) target Rust `ed
 ```rust
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use tokio::sync::mpsc::UnboundedSender;
-use scomp_acp_bridge::{PermissionDefault, Progress, TurnOutcome};
 
 /// A boxed, sendable future keeping router traits object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Normalizes transport-specific requests into `RoutedRequest` and maps
-/// `RoutedResponse` or `RouterError` back to transport frames.
-pub trait IngressAdapter: Send + Sync {
-    type RawInput: Send + 'static;
-    type RawOutput: Send + 'static;
-
-    fn into_routed_request<'a>(
-        &'a self,
-        input: Self::RawInput,
-        trace: TraceContext,
-    ) -> BoxFuture<'a, Result<RoutedRequest, RouterError>>;
-
-    fn from_routed_response(&self, response: RoutedResponse) -> Result<Self::RawOutput, RouterError>;
-
-    fn from_router_error(&self, error: &RouterError) -> Self::RawOutput;
-}
-
-/// LLM-agnostic intent classification seam.
-/// Implementations: `RuleBasedClassifier`, `ExternalHttpClassifier`, `CompositeClassifier`.
+/// Optional external intent classification seam.
+/// Implementation: `ExternalHttpClassifier` (used only when `router.classifier.kind = "external_http"`).
 pub trait IntentClassifier: Send + Sync {
     fn kind(&self) -> &'static str;
 
@@ -758,37 +740,24 @@ pub trait IntentClassifier: Send + Sync {
     ) -> BoxFuture<'a, Result<TaskIntent, RouterError>>;
 }
 
-/// Deterministic policy engine selecting a primary harness and ordered fallbacks.
+/// Deterministic policy engine selecting a primary harness and ordered fallbacks
+/// directly from the request's immutable `RouterConfigSnapshot` and runtime `BackendStatus` map.
 pub trait RoutingPolicy: Send + Sync {
     fn select(
         &self,
         req: &RoutedRequest,
-        intent: &TaskIntent,
-        snapshot: &CapabilitySnapshot,
+        intent: Option<&TaskIntent>,
+        config: &RouterConfigSnapshot,
+        statuses: &BTreeMap<String, BackendStatus>,
     ) -> Result<RoutingDecision, RouterError>;
 }
 
-/// Isolated execution backend wrapping an underlying `scomp_acp_bridge::Harness`.
-pub trait AgentBackend: Send + Sync {
-    fn name(&self) -> &str;
-
-    fn capabilities(&self) -> CapabilityProfile;
-
-    fn health(&self) -> BackendHealth;
-
-    fn execute<'a>(
-        &'a self,
-        turn: DispatchTurn,
-        progress: UnboundedSender<Progress>,
-    ) -> BoxFuture<'a, Result<TurnOutcome, RouterError>>;
-
-    fn shutdown(&self) -> BoxFuture<'_, ()>;
-}
-
-/// Non-blocking audit emitter backed by a bounded `tokio::sync::mpsc::Sender<AuditEvent>`.
-/// Background consumers implement `TracingJsonSink` and `SqliteBatchSink`.
+/// Async background batch-consumer trait implemented by `TracingJsonSink` and `SqliteBatchSink`.
 pub trait AuditSink: Send + Sync {
-    fn emit(&self, event: AuditEvent) -> Result<(), AuditDropError>;
+    fn write_batch<'a>(
+        &'a self,
+        events: &'a [AuditEvent],
+    ) -> BoxFuture<'a, Result<(), RouterError>>;
 
     fn flush(&self) -> BoxFuture<'_, Result<(), RouterError>>;
 }
@@ -800,8 +769,14 @@ Inbound and configuration models use `#[serde(deny_unknown_fields)]` to reject m
 
 ```rust
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+use agent_client_protocol::v1::schema::AgentCapabilities;
 use serde::{Deserialize, Serialize};
-use scomp_acp_bridge::PermissionDefault;
+use scomp_acp_bridge::{CompletionStopReason, PermissionDefault};
+use tokio::sync::mpsc::Sender;
+use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -839,6 +814,8 @@ pub struct ExecutionConstraints {
     pub mime_types: Vec<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Client-supplied constraint restricted to tightening only (`None` or `Some(PermissionDefault::Reject)`).
+    /// `Some(PermissionDefault::Allow)` is rejected at validation with `RouterError::InvalidPayload`.
     #[serde(default)]
     pub permission_override: Option<PermissionDefault>,
     #[serde(default)]
@@ -865,6 +842,7 @@ pub struct TaskIntent {
     pub classifier_kind: String,
 }
 
+/// Static TOML capability profile for a configured `[harnesses.<name>]` entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityProfile {
     pub harness: String,
@@ -874,16 +852,81 @@ pub struct CapabilityProfile {
     pub languages: Vec<String>,
     pub priority: i32,
     pub max_concurrent_sessions: Option<u32>,
-    pub supports_load_session: bool,
-    pub supports_resume_session: bool,
-    pub supports_http_mcp: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct CapabilitySnapshot {
+/// Runtime per-harness status tracked by `HarnessRegistry` / `CapabilityRegistry`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendStatus {
+    pub health: BackendHealth,
+    pub active_sessions: u32,
+    /// Negotiated ACP capabilities populated lazily after `initialize`; `None` before first spawn.
+    pub capabilities: Option<AgentCapabilities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    CapabilityFirst,
+    RulesOnly,
+    DefaultOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterRuleConfig {
+    pub id: String,
+    pub match_domains: Vec<String>,
+    pub match_keywords: Vec<String>,
+    pub match_mime_types: Vec<String>,
+    pub target_harness: String,
+    pub fallback_harnesses: Vec<String>,
+    pub timeout_secs: Option<u64>,
+    pub permission_override: Option<PermissionDefault>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassifierConfig {
+    pub kind: String,
+    pub timeout_ms: u64,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDropPolicy {
+    DropNewest,
+    BlockWithTimeout,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditConfig {
+    pub channel_capacity: usize,
+    pub drop_policy: AuditDropPolicy,
+    pub block_timeout_ms: u64,
+    pub sinks: Vec<String>,
+    pub batch_size: usize,
+    pub flush_interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessConfigEntry {
+    pub enabled: bool,
+    pub turn_timeout_secs: u64,
+    pub permission_default: PermissionDefault,
+    pub profile: CapabilityProfile,
+}
+
+/// Immutable configuration snapshot constructed by `crates/server-core/src/config.rs`
+/// and published atomically via `tokio::sync::watch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterConfigSnapshot {
+    pub strategy: RoutingStrategy,
     pub default_harness: String,
     pub allow_conversation_reroute: bool,
-    pub profiles: BTreeMap<String, CapabilityProfile>,
+    pub assistant_permission_default: PermissionDefault,
+    pub rules: Vec<RouterRuleConfig>,
+    pub classifier: ClassifierConfig,
+    pub audit: AuditConfig,
+    pub harnesses: BTreeMap<String, HarnessConfigEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -897,17 +940,6 @@ pub struct RoutingDecision {
     pub permission_override: Option<PermissionDefault>,
 }
 
-#[derive(Debug, Clone)]
-pub struct DispatchTurn {
-    pub correlation_id: String,
-    pub decision_id: String,
-    pub session_id: Option<String>,
-    pub prompt: String,
-    pub trace: TraceContext,
-    pub timeout_secs: Option<u64>,
-    pub permission_override: Option<PermissionDefault>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendHealth {
@@ -917,13 +949,9 @@ pub enum BackendHealth {
     Draining,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompletionStopReason {
-    EndTurn,
-    MaxTokens,
-    MaxTurnRequests,
-}
+// `CompletionStopReason` is defined in `scomp_acp_bridge` (carried on `TurnOutcome.stop_reason`)
+// and re-exported by `scomp_acp_router`:
+// pub enum CompletionStopReason { EndTurn, MaxTokens, MaxTurnRequests }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutedResponse {
@@ -979,13 +1007,25 @@ pub enum AuditDropError {
     #[error("audit channel closed")]
     ChannelClosed,
 }
+
+/// Concrete hot-path audit producer and background task owner.
+/// The spawned worker task owns `Vec<Arc<dyn AuditSink>>` (`TracingJsonSink`, `SqliteBatchSink`).
+pub struct AuditDispatcher {
+    sender: Sender<AuditEvent>,
+    drop_policy: AuditDropPolicy,
+    block_timeout: Duration,
+    audit_events_dropped: Arc<AtomicU64>,
+    worker: Option<JoinHandle<()>>,
+}
 ```
+
+`AuditDispatcher` exposes `pub fn try_emit(&self, event: AuditEvent) -> Result<(), AuditDropError>` (for non-blocking `"drop_newest"`), `pub async fn emit(&self, event: AuditEvent) -> Result<(), AuditDropError>` (supporting both `"drop_newest"` via `try_send` and `"block_with_timeout"` via `tokio::time::timeout`), and `pub async fn shutdown(self)` to drop the sender and await final `AuditSink::write_batch` / `AuditSink::flush` completion. On the dispatch path, `AcpRouter` constructs `scomp_acp_bridge::Turn` directly using the Section 2.4 extensions, invokes `Harness::ask`, and translates `HarnessError` into `RouterError` at the call site.
 
 ### 6.3 JSON Schema Definitions (Draft 2020-12)
 
 #### `RoutedRequest` Schema
 
-`McpIngressAdapter` maps `AskAssistantInput { question, conversation_id? }` (`crates/server-core/src/mcp/assistant.rs:24-30`) into `RoutedRequest` by setting `prompt = input.question`, `conversation_id = input.conversation_id`, and `ingress = "mcp_streamable_http"` (or `"mcp_stdio"`).
+`AssistantServer::ask_assistant` (`crates/server-core/src/mcp/assistant.rs:74-127`) maps `AskAssistantInput { question, conversation_id? }` (`crates/server-core/src/mcp/assistant.rs:24-30`) directly into `RoutedRequest` by setting `prompt = input.question`, `conversation_id = input.conversation_id`, and `ingress = "mcp_streamable_http"` (or `"mcp_stdio"`). Client-supplied `constraints.permission_override` is restricted by schema to `["reject", null]` so inbound clients can only tighten permissions.
 
 ```json
 {
@@ -1035,7 +1075,7 @@ pub enum AuditDropError {
         "required_tags": { "type": "array", "items": { "type": "string" } },
         "mime_types": { "type": "array", "items": { "type": "string" } },
         "timeout_secs": { "type": ["integer", "null"], "minimum": 1 },
-        "permission_override": { "type": ["string", "null"], "enum": ["reject", "allow", null] },
+        "permission_override": { "type": ["string", "null"], "enum": ["reject", null] },
         "idempotent": { "type": "boolean", "default": false }
       }
     },
@@ -1339,7 +1379,7 @@ All wire frames below trace the Section 4 reference scenario (*"Analyze authenti
 ### 7.2 Distributed Traceability & Secret Redaction
 
 - **W3C Trace Context**:
-  - `IngressAdapter` parses incoming `traceparent` (`00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`) and optional `tracestate`. If absent or malformed, `trace.rs` generates a fresh 16-byte `trace_id` and 8-byte `span_id` using `getrandom`.
+  - Each transport edge in `crates/server-core` passes inbound `traceparent` (`00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`) and optional `tracestate` headers to `scomp_acp_router::trace` helpers. If absent or malformed, `trace.rs` generates a fresh 16-byte `trace_id` and 8-byte `span_id` using `getrandom`.
   - Every `RoutedRequest` receives a 16-byte hex `correlation_id` (and propagates `X-Correlation-Id` on HTTP responses).
   - Downstream ACP `session/prompt` frames carry `_meta.correlation_id`, `_meta.traceparent`, and `_meta.router_decision_id`.
 - **Structured `tracing::info_span!` Hierarchy**:
@@ -1351,13 +1391,13 @@ All wire frames below trace the Section 4 reference scenario (*"Analyze authenti
   - `audit.flush` (background task span for `SqliteBatchSink` transactions)
 - **Strict Secret Redaction**: `tracing` spans and `AuditEvent.details` MUST NEVER record `Authorization` headers, API tokens (`require_api_token`), the 32-byte internal `scomp-memory` Bearer token (`require_internal_token`), or `[harnesses.<name>.env]` secret values.
 
-### 7.3 Async `AuditSink` Backpressure & Durability
+### 7.3 Async `AuditDispatcher` Backpressure & Durability
 
-- **Bounded Channel**: `AuditDispatcher` owns `tokio::sync::mpsc::Sender<AuditEvent>` with capacity `router.audit.channel_capacity` (default `1024`).
-- **Backpressure Policies**:
-  - `"drop_newest"` (default): Calls `sender.try_send(event)`. On `TrySendError::Full`, increments an atomic `audit_events_dropped` counter, logs a rate-limited `tracing::warn!`, and returns `Err(AuditDropError::ChannelFull)` without blocking the turn.
-  - `"block_with_timeout"`: Calls `tokio::time::timeout(block_timeout_ms, sender.send(event))`. If the timeout expires, increments `audit_events_dropped` and returns `Err(AuditDropError::ChannelFull)`.
-- **Graceful Shutdown Flush**: When `Core` cancels its `CancellationToken`, `AcpRouter::shutdown()` drops all clones of `Sender<AuditEvent>` after draining active turns and awaits the background consumer task (`TracingJsonSink` / `SqliteBatchSink`) so all buffered events are committed in a final SQLite transaction before process exit.
+- **Bounded Channel & Background Sinks**: `AuditDispatcher` is the concrete hot-path producer owning `tokio::sync::mpsc::Sender<AuditEvent>` (capacity `router.audit.channel_capacity`, default `1024`), `drop_policy`, `block_timeout`, an atomic `audit_events_dropped` counter, and a background worker `JoinHandle` owning `Vec<Arc<dyn AuditSink>>` (`TracingJsonSink`, `SqliteBatchSink`).
+- **Backpressure Policies & Method Alignment**:
+  - `"drop_newest"` (default): `AuditDispatcher::try_emit` (and `emit`) calls `sender.try_send(event)`. On `TrySendError::Full`, increments `audit_events_dropped`, logs a rate-limited `tracing::warn!`, and returns `Err(AuditDropError::ChannelFull)` without blocking the turn.
+  - `"block_with_timeout"`: `async fn emit(&self, event: AuditEvent)` calls `tokio::time::timeout(block_timeout, sender.send(event)).await` asynchronously (never blocking a Tokio runtime thread). If the timeout expires, it increments `audit_events_dropped` and returns `Err(AuditDropError::ChannelFull)`.
+- **Graceful Shutdown Flush**: When `Core` cancels its `CancellationToken`, `AcpRouter::shutdown()` drops all clones of `Sender<AuditEvent>` after draining active turns and awaits `AuditDispatcher::shutdown()`, so the background task drains remaining events via `AuditSink::write_batch` and invokes `AuditSink::flush` before process exit.
 
 ---
 
@@ -1432,7 +1472,7 @@ pub enum RouterError {
 | `AgentUnavailable` | `ROUTER_AGENT_UNAVAILABLE` | `-32005` | `503` | `SafeWithBackoff` | `HarnessError::Spawn` / circuit breaker open (including pinned enabled harness) |
 | `TurnTimedOut` | `ROUTER_TURN_TIMEOUT` | `-32006` | `504` | `SafeWithBackoff` | `HarnessError::TimedOut(secs)` |
 | `TurnCancelled` | `ROUTER_TURN_CANCELLED` | `-32007` | `499` | `Never` | `HarnessError::Cancelled` / client drop |
-| `UpstreamDisconnected` | `ROUTER_UPSTREAM_DISCONNECTED` | `-32008` | `502` | `SafeWithBackoff` | `live.connection.termination().is_some()` |
+| `UpstreamDisconnected` | `ROUTER_UPSTREAM_DISCONNECTED` | `-32008` | `502` | `SafeWithBackoff` | `HarnessError::Disconnected` (when `connection.termination().is_some()` in `ask_inner`) |
 | `ResumeUnsupported` | `ROUTER_RESUME_UNSUPPORTED` | `-32009` | `422` | `AfterRebind` | `HarnessError::ResumeUnsupported` |
 | `NoEligibleAgent` | `ROUTER_NO_ELIGIBLE_AGENT` | `-32010` | `422` | `Never` | `RoutingPolicy::select` finds no candidate |
 | `AgentRefused` | `ROUTER_AGENT_REFUSED` | `-32011` | `422` | `Never` | `HarnessError::Refused` (`StopReason::Refusal`) |
@@ -1449,28 +1489,25 @@ pub enum RouterError {
 | Decision Area | Alternatives Considered | Chosen Design | Technical Justification |
 | :--- | :--- | :--- | :--- |
 | **Crate Topology** | Embed router inside `crates/server-core` vs. dedicated `crates/acp-router` | Dedicated `crates/acp-router` (`scomp-acp-router`) | Isolates routing, policy, and audit logic from HTTP/MCP transport wiring; preserves clean dependency DAG (`scomp-core -> scomp-acp-router -> scomp-acp-bridge + scomp-storage`). |
-| **Runtime Extensibility** | Dynamic `.so` plugins (`libloading`) / embedded WASM runtime vs. safe Rust traits + TOML | Safe Rust traits + atomic TOML hot-reload | `#![forbid(unsafe_code)]` prohibits `dlopen`/`libloading`; traits + `scomp.toml` reload provide zero-`unsafe` extensibility with compile-time type safety. |
-| **Intent Classification** | Hardcoded LLM router call vs. deterministic/pluggable pipeline | `RuleBasedClassifier` + optional `ExternalHttpClassifier` | Eliminates mandatory extra LLM round-trip latency and vendor lock-in while allowing optional external classification when needed. |
+| **Runtime Extensibility** | Dynamic `.so` plugins (`libloading`) / embedded WASM runtime vs. safe Rust traits + config reload | Safe Rust traits + atomic `RouterConfigSnapshot` reload | `#![forbid(unsafe_code)]` prohibits `dlopen`/`libloading`; traits + `server-core` TOML parsing into `AcpRouter::reload_config` provide zero-`unsafe` extensibility with compile-time type safety. |
+| **Intent Classification** | Hardcoded LLM router call vs. deterministic/pluggable pipeline | Direct `[[router.rules]]` evaluation + optional `ExternalHttpClassifier` | Eliminates mandatory extra LLM round-trip latency and vendor lock-in while allowing optional external classification when configured. |
 | **Audit Persistence** | Synchronous `Store` writes on request hot path vs. bounded async `mpsc` | Bounded `tokio::sync::mpsc::Sender<AuditEvent>` + `SqliteBatchSink` | `Store` uses a single `Arc<Mutex<Connection>>`; off-thread batching prevents audit logging from serializing concurrent agent turns. |
 | **Agent Process Isolation** | Shared global `AcpHarness` pool vs. one `AcpHarness` per `[harnesses.<name>]` | Isolated `AcpHarness` per configured agent | Prevents a crash, `INITIALIZE_TIMEOUT`, or `Live` mutex contention in one agent (`sec-auditor`) from affecting others (`omp`, `agy`). |
 | **Config Snapshot Swap** | `arc-swap` crate vs. `tokio::sync::watch` | `tokio::sync::watch<Arc<RouterConfigSnapshot>>` | Already available in `tokio = "1.54.1"` with zero new dependencies, lock-free `borrow().clone()` reads, and atomic snapshot replacement. |
 
 ### 9.2 Workspace Crate Inventory
 
-All core dependencies required by `crates/acp-router` are already present in the root `Cargo.toml` (`--locked` reproducible with zero `Cargo.toml` edits in this phase):
+All core dependencies required by `crates/acp-router` are already present in the root `Cargo.toml` (`--locked` reproducible with zero `Cargo.toml` edits in this phase); `rmcp`, `axum`, and `toml` remain exclusively in `scomp-core` (`crates/server-core`) to preserve the strict crate layer boundary:
 
 | Crate | Root `Cargo.toml` Version | Role in `scomp-acp-router` |
 | :--- | :---: | :--- |
-| `agent-client-protocol` | `5.8.0` | ACP v1 capability types (`AgentCapabilities`, `StopReason`) via `scomp-acp-bridge` |
-| `rmcp` | `3.13.0` | MCP `AskAssistantInput` / `AskAssistantOutput` & progress notification mapping |
-| `axum` | `0.8.9` | HTTP status/header integration in `server-core` ingress |
+| `agent-client-protocol` | `5.8.0` | ACP v1 capability types (`AgentCapabilities`) exposed via `scomp-acp-bridge` |
 | `tokio` | `1.54.1` | `sync::watch`, bounded `sync::mpsc`, `Mutex`, `time::sleep` / `timeout` |
-| `tokio-stream` | `0.1.19` | Async stream adapters for future SSE/streaming ingress |
+| `tokio-stream` | `0.1.19` | Async stream adapters for future SSE/streaming router helpers |
 | `tokio-util` | `0.7.20` | `CancellationToken` for client-abort propagation and shutdown |
 | `serde` | `1.0.230` | `Serialize` / `Deserialize` with `#[serde(deny_unknown_fields)]` |
 | `serde_json` | `1.0.157` | JSON-RPC `_meta` bags, audit `payload_json`, and JSON Schema payloads |
 | `thiserror` | `2.0.21` | Ergonomic `RouterError` and `AuditDropError` derivation |
-| `toml` | `1.2.3` | `scomp.toml` parsing (`preserve_order` for deterministic rule order) |
 | `tracing` | `0.1.44` | Structured `info_span!` hierarchy and redacted diagnostics |
 | `tracing-subscriber` | `0.3.23` | `TracingJsonSink` formatting (note: future JSON output may enable `tracing-subscriber`'s `"json"` feature if desired) |
 | `rusqlite` | `0.44.0` | Batched transactions in `SqliteBatchSink` via `scomp-storage` |
