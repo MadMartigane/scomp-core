@@ -956,6 +956,7 @@ async fn admin_api_end_to_end_with_mcp() {
         )
         .await;
         assert_eq!(delete_again.status, 404);
+        assert_eq!(delete_again.body["error"], "token not found or not revoked");
         assert_eq!(
             post_mcp_status(&http, &mcp_url, Some(&secret2), None, None).await,
             401

@@ -59,6 +59,14 @@ struct TokensView {
     secret: Element,
 }
 
+/// How a token action updates the one-time secret panel after succeeding.
+#[derive(Clone, Copy)]
+enum SecretPanelAction {
+    Show,
+    Clear,
+    Preserve,
+}
+
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
     spawn_local(async {
@@ -469,7 +477,12 @@ fn tokens_section(parent: &Element) -> Result<TokensView, JsValue> {
     let form_view = view.clone();
     on(&form, "submit", move |event| {
         event.prevent_default();
-        spawn_token_action(&form_view, "POST", "/api/tokens".to_owned(), true);
+        spawn_token_action(
+            &form_view,
+            "POST",
+            "/api/tokens".to_owned(),
+            SecretPanelAction::Show,
+        );
     })?;
     Ok(view)
 }
@@ -481,10 +494,15 @@ fn spawn_load_tokens(view: &TokensView) {
     });
 }
 
-fn spawn_token_action(view: &TokensView, method: &'static str, path: String, shows_secret: bool) {
+fn spawn_token_action(
+    view: &TokensView,
+    method: &'static str,
+    path: String,
+    secret_action: SecretPanelAction,
+) {
     let view = view.clone();
     spawn_local(async move {
-        report(token_action(&view, method, &path, shows_secret).await);
+        report(token_action(&view, method, &path, secret_action).await);
     });
 }
 
@@ -492,7 +510,7 @@ async fn token_action(
     view: &TokensView,
     method: &str,
     path: &str,
-    shows_secret: bool,
+    secret_action: SecretPanelAction,
 ) -> Result<(), JsValue> {
     clear_error();
     let body = if method == "POST" && path == "/api/tokens" {
@@ -503,10 +521,10 @@ async fn token_action(
     let Some(reply) = call(method, path, body).await? else {
         return Ok(());
     };
-    if shows_secret {
-        show_secret(view, &field(&reply.body, "secret"))?;
-    } else {
-        view.secret.set_text_content(None);
+    match secret_action {
+        SecretPanelAction::Show => show_secret(view, &field(&reply.body, "secret"))?,
+        SecretPanelAction::Clear => view.secret.set_text_content(None),
+        SecretPanelAction::Preserve => {}
     }
     load_tokens(view).await
 }
@@ -582,7 +600,7 @@ fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
                 "Rotate",
                 "POST",
                 format!("/api/tokens/{id}/rotate"),
-                true,
+                SecretPanelAction::Show,
                 "btn btn--secondary btn--sm",
             )?,
         )?;
@@ -593,7 +611,7 @@ fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
                 "Revoke",
                 "POST",
                 format!("/api/tokens/{id}/revoke"),
-                false,
+                SecretPanelAction::Clear,
                 "btn btn--danger btn--sm",
             )?,
         )?;
@@ -605,7 +623,7 @@ fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
                 "Delete",
                 "DELETE",
                 format!("/api/tokens/{id}"),
-                false,
+                SecretPanelAction::Preserve,
                 "btn btn--danger btn--sm",
             )?,
         )?;
@@ -628,13 +646,13 @@ fn token_button(
     label: &str,
     method: &'static str,
     path: String,
-    shows_secret: bool,
+    secret_action: SecretPanelAction,
     class: &str,
 ) -> Result<Element, JsValue> {
     let created = button(label, class)?;
     let view = view.clone();
     on_click(&created, move || {
-        spawn_token_action(&view, method, path.clone(), shows_secret);
+        spawn_token_action(&view, method, path.clone(), secret_action);
     })?;
     Ok(created)
 }
