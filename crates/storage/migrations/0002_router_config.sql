@@ -2,6 +2,9 @@ CREATE TABLE acp_harnesses (
     name TEXT PRIMARY KEY,
     command TEXT NOT NULL,
     args_json TEXT NOT NULL DEFAULT '[]',
+    -- Stored unencrypted as plaintext JSON so runtime harness spawning can inject env vars;
+    -- OS file permissions / disk encryption protect the SQLite file at rest, while admin HTTP APIs
+    -- redact values on read and support write-only preservation on update.
     env_json TEXT NOT NULL DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     workdir TEXT,
@@ -22,7 +25,7 @@ CREATE TABLE acp_harnesses (
 CREATE TABLE router_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     strategy TEXT NOT NULL DEFAULT 'capability_first' CHECK (strategy IN ('capability_first', 'rules_only', 'default_only')),
-    default_harness TEXT,
+    default_harness TEXT REFERENCES acp_harnesses(name) ON DELETE RESTRICT ON UPDATE RESTRICT,
     allow_conversation_reroute INTEGER NOT NULL DEFAULT 0 CHECK (allow_conversation_reroute IN (0, 1)),
     classifier_kind TEXT NOT NULL DEFAULT 'rules' CHECK (classifier_kind IN ('rules', 'external_http', 'composite')),
     classifier_timeout_ms INTEGER NOT NULL DEFAULT 500 CHECK (classifier_timeout_ms >= 1),
@@ -45,7 +48,7 @@ CREATE TABLE router_rules (
     match_domains_json TEXT NOT NULL DEFAULT '[]',
     match_keywords_json TEXT NOT NULL DEFAULT '[]',
     match_mime_types_json TEXT NOT NULL DEFAULT '[]',
-    target_harness TEXT NOT NULL,
+    target_harness TEXT NOT NULL REFERENCES acp_harnesses(name) ON DELETE RESTRICT ON UPDATE RESTRICT,
     fallback_harnesses_json TEXT NOT NULL DEFAULT '[]',
     timeout_secs INTEGER CHECK (timeout_secs IS NULL OR timeout_secs >= 1),
     permission_override TEXT CHECK (permission_override IS NULL OR permission_override IN ('reject', 'allow')),

@@ -1,0 +1,700 @@
+//! ACP Harnesses panel: form widgets, payload serialization, and table actions.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use serde_json::{Map, Value, json};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{Element, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
+
+use crate::{
+    TableRow, append, button, call, clear_error, element, element_with_class, field, fill_table,
+    on, on_click, report, submit_button, text_cell,
+};
+
+use super::parsers::{
+    MASKED_ENV_DISPLAY, format_masked_env_lines, json_string_array, opt_trimmed, parse_csv_list,
+    parse_env_lines, parse_err, parse_lines_list, parse_optional_uint, parse_required_uint,
+    parse_signed_or_zero,
+};
+use super::{
+    clear_status, fieldset, permission_select, run_row_action, set_status, status_banner,
+    typed_checkbox_field, typed_input_field, typed_textarea_field,
+};
+
+pub(super) type HarnessSyncFn = Rc<dyn Fn(&[String]) -> Result<(), JsValue>>;
+
+#[derive(Clone)]
+struct HarnessForm {
+    name: HtmlInputElement,
+    command: HtmlInputElement,
+    enabled: HtmlInputElement,
+    workdir: HtmlInputElement,
+    timeout: HtmlInputElement,
+    permission: HtmlSelectElement,
+    args: HtmlTextAreaElement,
+    env: HtmlTextAreaElement,
+    cap_domains: HtmlInputElement,
+    cap_tags: HtmlInputElement,
+    cap_languages: HtmlInputElement,
+    cap_priority: HtmlInputElement,
+    cap_max_sessions: HtmlInputElement,
+    hc_interval: HtmlInputElement,
+    hc_threshold: HtmlInputElement,
+    hc_cooldown: HtmlInputElement,
+    submit: Element,
+}
+
+impl HarnessForm {
+    fn read_values(&self) -> HarnessFormValues {
+        HarnessFormValues {
+            name: self.name.value(),
+            command: self.command.value(),
+            enabled: self.enabled.checked(),
+            workdir: self.workdir.value(),
+            turn_timeout: self.timeout.value(),
+            permission_default: self.permission.value(),
+            args: self.args.value(),
+            env: self.env.value(),
+            cap_domains: self.cap_domains.value(),
+            cap_tags: self.cap_tags.value(),
+            cap_languages: self.cap_languages.value(),
+            cap_priority: self.cap_priority.value(),
+            cap_max_sessions: self.cap_max_sessions.value(),
+            hc_interval: self.hc_interval.value(),
+            hc_threshold: self.hc_threshold.value(),
+            hc_cooldown: self.hc_cooldown.value(),
+        }
+    }
+}
+
+/// Panel-local handles for the ACP Harnesses management section.
+#[derive(Clone)]
+pub(super) struct HarnessesView {
+    form: HarnessForm,
+    table: Element,
+    status: Element,
+    editing: Rc<RefCell<Option<String>>>,
+    masked_env_keys: Rc<RefCell<BTreeSet<String>>>,
+    sync_harnesses: HarnessSyncFn,
+}
+
+/// Plain form values read from [`HarnessForm`] for pure payload construction and unit tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HarnessFormValues {
+    pub(crate) name: String,
+    pub(crate) command: String,
+    pub(crate) enabled: bool,
+    pub(crate) workdir: String,
+    pub(crate) turn_timeout: String,
+    pub(crate) permission_default: String,
+    pub(crate) args: String,
+    pub(crate) env: String,
+    pub(crate) cap_domains: String,
+    pub(crate) cap_tags: String,
+    pub(crate) cap_languages: String,
+    pub(crate) cap_priority: String,
+    pub(crate) cap_max_sessions: String,
+    pub(crate) hc_interval: String,
+    pub(crate) hc_threshold: String,
+    pub(crate) hc_cooldown: String,
+}
+
+/// Validates form values and builds a JSON body matching `CreateHarnessRequest` (`is_create = true`)
+/// or `UpdateHarnessRequest` (`is_create = false`), preserving untouched masked env entries via
+/// `{"set": true}`.
+pub(crate) fn build_harness_payload(
+    values: &HarnessFormValues,
+    is_create: bool,
+    masked_env_keys: &BTreeSet<String>,
+) -> Result<Value, String> {
+    let workdir = opt_trimmed(&values.workdir);
+    let turn_timeout_secs = parse_optional_uint::<u64>(&values.turn_timeout, "Turn timeout")?;
+    let permission_default = opt_trimmed(&values.permission_default);
+    let args = parse_lines_list(&values.args);
+    let parsed_env = parse_env_lines(&values.env)?;
+
+    let mut env_payload = Map::new();
+    for (key, value) in parsed_env {
+        let entry = if !is_create && masked_env_keys.contains(&key) && value == MASKED_ENV_DISPLAY {
+            json!({ "set": true })
+        } else {
+            Value::String(value)
+        };
+        env_payload.insert(key, entry);
+    }
+
+    let domains = parse_csv_list(&values.cap_domains);
+    let tags = parse_csv_list(&values.cap_tags);
+    let languages = parse_csv_list(&values.cap_languages);
+    let priority = parse_signed_or_zero::<i32>(&values.cap_priority, "Priority")?;
+    let max_concurrent_sessions =
+        parse_optional_uint::<u32>(&values.cap_max_sessions, "Max concurrent sessions")?;
+
+    let interval_secs = parse_required_uint::<u64>(&values.hc_interval, "Health check interval")?;
+    let failure_threshold = parse_required_uint::<u32>(&values.hc_threshold, "Failure threshold")?;
+    let cooldown_secs = parse_required_uint::<u64>(&values.hc_cooldown, "Cooldown")?;
+
+    let mut payload = Map::new();
+    if is_create {
+        payload.insert(
+            "name".to_owned(),
+            Value::String(values.name.trim().to_owned()),
+        );
+    }
+    payload.insert("command".to_owned(), Value::String(values.command.clone()));
+    payload.insert("args".to_owned(), json!(args));
+    payload.insert("env".to_owned(), Value::Object(env_payload));
+    payload.insert("enabled".to_owned(), Value::Bool(values.enabled));
+    payload.insert("workdir".to_owned(), json!(workdir));
+    payload.insert("turn_timeout_secs".to_owned(), json!(turn_timeout_secs));
+    payload.insert("permission_default".to_owned(), json!(permission_default));
+    payload.insert(
+        "capabilities".to_owned(),
+        json!({
+            "domains": domains,
+            "tags": tags,
+            "languages": languages,
+            "priority": priority,
+            "max_concurrent_sessions": max_concurrent_sessions,
+        }),
+    );
+    payload.insert(
+        "health_check".to_owned(),
+        json!({
+            "interval_secs": interval_secs,
+            "failure_threshold": failure_threshold,
+            "cooldown_secs": cooldown_secs,
+        }),
+    );
+
+    Ok(Value::Object(payload))
+}
+
+/// Mounts the ACP Harnesses form, status banner, and table into `panel`.
+pub(super) fn mount_into(
+    panel: &Element,
+    sync_harnesses: HarnessSyncFn,
+) -> Result<HarnessesView, JsValue> {
+    let form_el = element_with_class("form", "stack-form", None)?;
+    let status = status_banner()?;
+    let table = element_with_class("div", "table-wrap", None)?;
+
+    let core_grid = element_with_class("div", "form-grid", None)?;
+    let (name_field, name_input) = typed_input_field("harness-name", "text", "Name", true)?;
+    name_input.set_attribute("maxlength", "64")?;
+    name_input.set_attribute("placeholder", "e.g. claude-code")?;
+    let (cmd_field, cmd_input) = typed_input_field("harness-command", "text", "Command", true)?;
+    cmd_input.set_attribute("maxlength", "256")?;
+    cmd_input.set_attribute("placeholder", "e.g. claude-code-acp")?;
+
+    let enabled_wrap = element_with_class("div", "field", None)?;
+    append(
+        &enabled_wrap,
+        &element_with_class("span", "field-label", Some("Status"))?,
+    )?;
+    let (enabled_checkbox, enabled_input) =
+        typed_checkbox_field("harness-enabled", "Enabled", true)?;
+    append(&enabled_wrap, &enabled_checkbox)?;
+
+    let (workdir_field, workdir_input) =
+        typed_input_field("harness-workdir", "text", "Workdir", false)?;
+    let (timeout_field, timeout_input) =
+        typed_input_field("harness-timeout", "number", "Turn timeout (s)", false)?;
+    timeout_input.set_attribute("min", "1")?;
+    let (perm_field, perm_select) = permission_select("harness-permission", "Permission default")?;
+
+    append(&core_grid, &name_field)?;
+    append(&core_grid, &cmd_field)?;
+    append(&core_grid, &enabled_wrap)?;
+    append(&core_grid, &workdir_field)?;
+    append(&core_grid, &timeout_field)?;
+    append(&core_grid, &perm_field)?;
+    append(&form_el, &core_grid)?;
+
+    let proc_grid = element_with_class("div", "form-grid", None)?;
+    let (args_field, args_area) = typed_textarea_field("harness-args", "Arguments (one per line)")?;
+    args_area.set_attribute("placeholder", "--stdio")?;
+    let (env_field, env_area) = typed_textarea_field(
+        "harness-env",
+        "Environment (KEY=VALUE per line; existing values masked)",
+    )?;
+    env_area.set_attribute("placeholder", "RUST_LOG=info")?;
+    append(&proc_grid, &args_field)?;
+    append(&proc_grid, &env_field)?;
+    append(&form_el, &proc_grid)?;
+
+    let (cap_fieldset, cap_grid) = fieldset("Capabilities")?;
+    let (domains_field, domains_input) = typed_input_field(
+        "harness-cap-domains",
+        "text",
+        "Domains (comma-separated)",
+        false,
+    )?;
+    let (tags_field, tags_input) =
+        typed_input_field("harness-cap-tags", "text", "Tags (comma-separated)", false)?;
+    let (langs_field, langs_input) = typed_input_field(
+        "harness-cap-languages",
+        "text",
+        "Languages (comma-separated)",
+        false,
+    )?;
+    let (prio_field, prio_input) =
+        typed_input_field("harness-cap-priority", "number", "Priority", false)?;
+    prio_input.set_attribute("value", "0")?;
+    let (max_sess_field, max_sess_input) = typed_input_field(
+        "harness-cap-max-sessions",
+        "number",
+        "Max concurrent sessions",
+        false,
+    )?;
+    max_sess_input.set_attribute("min", "1")?;
+    append(&cap_grid, &domains_field)?;
+    append(&cap_grid, &tags_field)?;
+    append(&cap_grid, &langs_field)?;
+    append(&cap_grid, &prio_field)?;
+    append(&cap_grid, &max_sess_field)?;
+    append(&form_el, &cap_fieldset)?;
+
+    let (hc_fieldset, hc_grid) = fieldset("Health check")?;
+    let (hc_int_field, hc_int_input) =
+        typed_input_field("harness-hc-interval", "number", "Interval (s)", true)?;
+    hc_int_input.set_attribute("min", "1")?;
+    hc_int_input.set_attribute("value", "30")?;
+    let (hc_thr_field, hc_thr_input) =
+        typed_input_field("harness-hc-threshold", "number", "Failure threshold", true)?;
+    hc_thr_input.set_attribute("min", "1")?;
+    hc_thr_input.set_attribute("value", "3")?;
+    let (hc_cool_field, hc_cool_input) =
+        typed_input_field("harness-hc-cooldown", "number", "Cooldown (s)", true)?;
+    hc_cool_input.set_attribute("min", "1")?;
+    hc_cool_input.set_attribute("value", "60")?;
+    append(&hc_grid, &hc_int_field)?;
+    append(&hc_grid, &hc_thr_field)?;
+    append(&hc_grid, &hc_cool_field)?;
+    append(&form_el, &hc_fieldset)?;
+
+    let submit = submit_button("Add harness", "btn btn--primary")?;
+    let reset_btn = button("Reset", "btn btn--ghost")?;
+    let actions = element_with_class("div", "form-actions", None)?;
+    append(&actions, &submit)?;
+    append(&actions, &reset_btn)?;
+    append(&form_el, &actions)?;
+
+    let view = HarnessesView {
+        form: HarnessForm {
+            name: name_input,
+            command: cmd_input,
+            enabled: enabled_input,
+            workdir: workdir_input,
+            timeout: timeout_input,
+            permission: perm_select,
+            args: args_area,
+            env: env_area,
+            cap_domains: domains_input,
+            cap_tags: tags_input,
+            cap_languages: langs_input,
+            cap_priority: prio_input,
+            cap_max_sessions: max_sess_input,
+            hc_interval: hc_int_input,
+            hc_threshold: hc_thr_input,
+            hc_cooldown: hc_cool_input,
+            submit,
+        },
+        table: table.clone(),
+        status: status.clone(),
+        editing: Rc::new(RefCell::new(None)),
+        masked_env_keys: Rc::new(RefCell::new(BTreeSet::new())),
+        sync_harnesses,
+    };
+
+    let reset_view = view.clone();
+    on_click(&reset_btn, move || {
+        reset_harness_form(&reset_view);
+    })?;
+
+    let submit_view = view.clone();
+    on(&form_el, "submit", move |event| {
+        event.prevent_default();
+        let view = submit_view.clone();
+        spawn_local(async move {
+            report(submit_harness_form(&view).await);
+        });
+    })?;
+
+    append(panel, &form_el)?;
+    append(panel, &status)?;
+    append(panel, &table)?;
+    Ok(view)
+}
+
+fn reset_harness_form(view: &HarnessesView) {
+    *view.editing.borrow_mut() = None;
+    view.masked_env_keys.borrow_mut().clear();
+    view.form.submit.set_text_content(Some("Add harness"));
+    view.form.name.set_disabled(false);
+    view.form.name.set_value("");
+    view.form.command.set_value("");
+    view.form.enabled.set_checked(true);
+    view.form.workdir.set_value("");
+    view.form.timeout.set_value("");
+    view.form.permission.set_value("");
+    view.form.args.set_value("");
+    view.form.env.set_value("");
+    view.form.cap_domains.set_value("");
+    view.form.cap_tags.set_value("");
+    view.form.cap_languages.set_value("");
+    view.form.cap_priority.set_value("0");
+    view.form.cap_max_sessions.set_value("");
+    view.form.hc_interval.set_value("30");
+    view.form.hc_threshold.set_value("3");
+    view.form.hc_cooldown.set_value("60");
+}
+
+fn populate_harness_form(view: &HarnessesView, item: &Value) {
+    let name = field(item, "name");
+    *view.editing.borrow_mut() = Some(name.clone());
+    view.form.submit.set_text_content(Some("Save harness"));
+    view.form.name.set_value(&name);
+    view.form.name.set_disabled(true);
+    view.form.command.set_value(&field(item, "command"));
+    view.form
+        .enabled
+        .set_checked(item["enabled"].as_bool().unwrap_or(true));
+    view.form.workdir.set_value(&field(item, "workdir"));
+    view.form
+        .timeout
+        .set_value(&field(item, "turn_timeout_secs"));
+    view.form
+        .permission
+        .set_value(&field(item, "permission_default"));
+
+    let args = json_string_array(&item["args"]).join("\n");
+    view.form.args.set_value(&args);
+    let (env_text, masked_keys) = item["env"]
+        .as_object()
+        .map(format_masked_env_lines)
+        .unwrap_or_default();
+    *view.masked_env_keys.borrow_mut() = masked_keys;
+    view.form.env.set_value(&env_text);
+
+    let caps = &item["capabilities"];
+    view.form
+        .cap_domains
+        .set_value(&json_string_array(&caps["domains"]).join(", "));
+    view.form
+        .cap_tags
+        .set_value(&json_string_array(&caps["tags"]).join(", "));
+    view.form
+        .cap_languages
+        .set_value(&json_string_array(&caps["languages"]).join(", "));
+    let prio = caps["priority"].as_i64().unwrap_or(0).to_string();
+    view.form.cap_priority.set_value(&prio);
+    view.form
+        .cap_max_sessions
+        .set_value(&field(caps, "max_concurrent_sessions"));
+
+    let hc = &item["health_check"];
+    view.form.hc_interval.set_value(&field(hc, "interval_secs"));
+    view.form
+        .hc_threshold
+        .set_value(&field(hc, "failure_threshold"));
+    view.form.hc_cooldown.set_value(&field(hc, "cooldown_secs"));
+    clear_status(&view.status);
+}
+
+async fn submit_harness_form(view: &HarnessesView) -> Result<(), JsValue> {
+    clear_error();
+    clear_status(&view.status);
+
+    let values = view.form.read_values();
+    let editing = view.editing.borrow().clone();
+    let masked_keys = view.masked_env_keys.borrow().clone();
+    let payload = parse_err(build_harness_payload(
+        &values,
+        editing.is_none(),
+        &masked_keys,
+    ))?;
+
+    let (method, path, status_msg) = match editing {
+        Some(existing) => (
+            "PUT",
+            format!("/api/router/harnesses/{existing}"),
+            format!("Saved harness '{existing}'."),
+        ),
+        None => (
+            "POST",
+            "/api/router/harnesses".to_owned(),
+            format!("Added harness '{}'.", values.name.trim()),
+        ),
+    };
+
+    let Some(_) = call(method, &path, Some(payload)).await? else {
+        return Ok(());
+    };
+
+    reset_harness_form(view);
+    set_status(&view.status, &status_msg);
+    load_harnesses(view).await
+}
+
+/// Fetches harnesses, updates dependent panel `<select>` options, and renders the table.
+pub(super) async fn load_harnesses(view: &HarnessesView) -> Result<(), JsValue> {
+    let Some(reply) = call("GET", "/api/router/harnesses", None).await? else {
+        return Ok(());
+    };
+    let harnesses = reply.body.as_array().map(Vec::as_slice).unwrap_or_default();
+    let enabled_names: Vec<String> = harnesses
+        .iter()
+        .filter(|item| item["enabled"].as_bool().unwrap_or(false))
+        .map(|item| field(item, "name"))
+        .filter(|name| !name.is_empty())
+        .collect();
+    (view.sync_harnesses)(&enabled_names)?;
+
+    let rows = harnesses
+        .iter()
+        .map(|item| harness_row(view, item))
+        .collect::<Result<Vec<_>, _>>()?;
+    fill_table(
+        &view.table,
+        &[
+            "Name", "Command", "Status", "Domains", "Priority", "Timeout", "Actions",
+        ],
+        &rows,
+    )
+}
+
+fn harness_row(view: &HarnessesView, item: &Value) -> Result<TableRow, JsValue> {
+    let name = field(item, "name");
+    let enabled = item["enabled"].as_bool().unwrap_or(false);
+
+    let status_cell = element("td", None)?;
+    let badge_class = if enabled {
+        "badge"
+    } else {
+        "badge badge--muted"
+    };
+    let badge_text = if enabled { "Enabled" } else { "Disabled" };
+    append(
+        &status_cell,
+        &element_with_class("span", badge_class, Some(badge_text))?,
+    )?;
+
+    let domains = json_string_array(&item["capabilities"]["domains"]);
+    let domains_text = if domains.is_empty() {
+        "-".to_owned()
+    } else {
+        domains.join(", ")
+    };
+
+    let priority_text = item["capabilities"]["priority"]
+        .as_i64()
+        .unwrap_or(0)
+        .to_string();
+
+    let timeout_raw = field(item, "turn_timeout_secs");
+    let timeout_text = if timeout_raw.is_empty() {
+        "-".to_owned()
+    } else {
+        format!("{timeout_raw}s")
+    };
+
+    let actions = element_with_class("td", "table-actions", None)?;
+
+    let edit_btn = button("Edit", "btn btn--secondary btn--sm")?;
+    let edit_view = view.clone();
+    let edit_item = item.clone();
+    on_click(&edit_btn, move || {
+        populate_harness_form(&edit_view, &edit_item);
+    })?;
+    append(&actions, &edit_btn)?;
+
+    let (toggle_label, toggle_suffix) = if enabled {
+        ("Disable", "disable")
+    } else {
+        ("Enable", "enable")
+    };
+    let toggle_btn = button(toggle_label, "btn btn--ghost btn--sm")?;
+    let toggle_view = view.clone();
+    let toggle_name = name.clone();
+    on_click(&toggle_btn, move || {
+        let view = toggle_view.clone();
+        let path = format!("/api/router/harnesses/{toggle_name}/{toggle_suffix}");
+        let msg = if toggle_suffix == "disable" {
+            format!("Disabled harness '{toggle_name}'.")
+        } else {
+            format!("Enabled harness '{toggle_name}'.")
+        };
+        spawn_local(async move {
+            report(
+                run_row_action(
+                    &view.status,
+                    "POST",
+                    &path,
+                    &msg,
+                    None,
+                    || {},
+                    || load_harnesses(&view),
+                )
+                .await,
+            );
+        });
+    })?;
+    append(&actions, &toggle_btn)?;
+
+    let delete_btn = button("Delete", "btn btn--danger btn--sm")?;
+    let del_view = view.clone();
+    let del_name = name.clone();
+    on_click(&delete_btn, move || {
+        let view = del_view.clone();
+        let path = format!("/api/router/harnesses/{del_name}");
+        let msg = format!("Deleted harness '{del_name}'.");
+        let del_name = del_name.clone();
+        spawn_local(async move {
+            report(
+                run_row_action(
+                    &view.status,
+                    "DELETE",
+                    &path,
+                    &msg,
+                    Some((&view.editing, &del_name)),
+                    || reset_harness_form(&view),
+                    || load_harnesses(&view),
+                )
+                .await,
+            );
+        });
+    })?;
+    append(&actions, &delete_btn)?;
+
+    Ok(TableRow {
+        cells: vec![
+            text_cell(&name)?,
+            text_cell(&field(item, "command"))?,
+            status_cell,
+            text_cell(&domains_text)?,
+            text_cell(&priority_text)?,
+            text_cell(&timeout_text)?,
+            actions,
+        ],
+        muted: !enabled,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_values() -> HarnessFormValues {
+        HarnessFormValues {
+            name: " claude-code ".to_owned(),
+            command: "claude".to_owned(),
+            enabled: true,
+            workdir: " /workspace ".to_owned(),
+            turn_timeout: "120".to_owned(),
+            permission_default: "reject".to_owned(),
+            args: "--stdio\n--verbose".to_owned(),
+            env: "API_KEY=sk-secret\nRUST_LOG=info".to_owned(),
+            cap_domains: "code, review".to_owned(),
+            cap_tags: "fast, rust".to_owned(),
+            cap_languages: "rust, ts".to_owned(),
+            cap_priority: "10".to_owned(),
+            cap_max_sessions: "4".to_owned(),
+            hc_interval: "30".to_owned(),
+            hc_threshold: "3".to_owned(),
+            hc_cooldown: "60".to_owned(),
+        }
+    }
+
+    #[test]
+    fn build_harness_payload_for_create_matches_dto_schema() {
+        let payload = build_harness_payload(&sample_values(), true, &BTreeSet::new())
+            .expect("valid create harness payload");
+
+        assert_eq!(
+            payload,
+            json!({
+                "name": "claude-code",
+                "command": "claude",
+                "args": ["--stdio", "--verbose"],
+                "env": {
+                    "API_KEY": "sk-secret",
+                    "RUST_LOG": "info"
+                },
+                "enabled": true,
+                "workdir": "/workspace",
+                "turn_timeout_secs": 120,
+                "permission_default": "reject",
+                "capabilities": {
+                    "domains": ["code", "review"],
+                    "tags": ["fast", "rust"],
+                    "languages": ["rust", "ts"],
+                    "priority": 10,
+                    "max_concurrent_sessions": 4
+                },
+                "health_check": {
+                    "interval_secs": 30,
+                    "failure_threshold": 3,
+                    "cooldown_secs": 60
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn build_harness_payload_for_update_preserves_masked_and_updates_plain() {
+        let mut values = sample_values();
+        values.workdir = "  ".to_owned();
+        values.turn_timeout = String::new();
+        values.permission_default = String::new();
+        values.cap_priority = String::new();
+        values.cap_max_sessions = String::new();
+        values.env = format!(
+            "API_KEY={MASKED_ENV_DISPLAY}\nRUST_LOG=debug\nNEW_UNMASKED={MASKED_ENV_DISPLAY}"
+        );
+        let masked_keys = BTreeSet::from(["API_KEY".to_owned(), "REMOVED_KEY".to_owned()]);
+
+        let payload =
+            build_harness_payload(&values, false, &masked_keys).expect("valid update payload");
+
+        assert!(payload.get("name").is_none());
+        assert_eq!(
+            payload["env"],
+            json!({
+                "API_KEY": { "set": true },
+                "RUST_LOG": "debug",
+                "NEW_UNMASKED": MASKED_ENV_DISPLAY
+            })
+        );
+        assert_eq!(payload["workdir"], Value::Null);
+        assert_eq!(payload["turn_timeout_secs"], Value::Null);
+        assert_eq!(payload["permission_default"], Value::Null);
+        assert_eq!(payload["capabilities"]["priority"], 0);
+        assert_eq!(
+            payload["capabilities"]["max_concurrent_sessions"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn build_harness_payload_rejects_zero_health_check_and_bad_env() {
+        let mut zero_interval = sample_values();
+        zero_interval.hc_interval = "0".to_owned();
+        assert!(build_harness_payload(&zero_interval, true, &BTreeSet::new()).is_err());
+
+        let mut zero_threshold = sample_values();
+        zero_threshold.hc_threshold = "0".to_owned();
+        assert!(build_harness_payload(&zero_threshold, true, &BTreeSet::new()).is_err());
+
+        let mut zero_cooldown = sample_values();
+        zero_cooldown.hc_cooldown = "0".to_owned();
+        assert!(build_harness_payload(&zero_cooldown, true, &BTreeSet::new()).is_err());
+
+        let mut bad_env = sample_values();
+        bad_env.env = "NOT_A_PAIR".to_owned();
+        assert!(build_harness_payload(&bad_env, true, &BTreeSet::new()).is_err());
+    }
+}
