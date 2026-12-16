@@ -85,6 +85,17 @@ impl Store {
         })
     }
 
+    /// Deletes a revoked token permanently; returns `true` when a revoked row was removed.
+    pub fn token_delete(&self, id: i64) -> Result<bool, StoreError> {
+        self.with_conn(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM api_tokens WHERE id = ?1 AND revoked_at IS NOT NULL",
+                params![id],
+            )?;
+            Ok(deleted == 1)
+        })
+    }
+
     pub fn token_list(&self) -> Result<Vec<ApiToken>, StoreError> {
         self.with_conn(|conn| {
             let mut statement = conn.prepare(&format!(
@@ -143,6 +154,25 @@ mod tests {
         assert!(!store.token_verify(&new_secret)?);
         assert!(store.token_rotate(token.id)?.is_none());
         assert_eq!(store.token_list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_removes_only_revoked_tokens() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let (token, secret) = store.token_create("cli")?;
+
+        assert!(!store.token_delete(token.id)?);
+        assert_eq!(store.token_list()?.len(), 1);
+        assert!(store.token_verify(&secret)?);
+
+        assert!(!store.token_delete(999_999)?);
+
+        assert!(store.token_revoke(token.id)?);
+        assert!(store.token_delete(token.id)?);
+        assert!(!store.token_delete(token.id)?);
+        assert!(store.token_list()?.is_empty());
+        assert!(!store.token_verify(&secret)?);
         Ok(())
     }
 }

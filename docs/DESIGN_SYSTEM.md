@@ -131,7 +131,7 @@ Every DOM element generated in `crates/admin-ui/src/lib.rs` maps to these semant
   - `.btn--sm` (compact action button for table rows)
   - `.btn--block` (full-width button)
 - **Alerts**: `.alert.alert--error` (`#error`, `role="alert"`, `aria-live="assertive"`), automatically hidden via `:empty`.
-- **Secret Reveal**: `.secret-panel` (`role="status"`, `aria-live="polite"`, hidden via `:empty`) containing `.secret-notice` and `.secret` (`user-select: all`, `overflow-wrap: anywhere`).
+- **Secret Reveal**: `.secret-panel` (`role="status"`, `aria-live="polite"`, hidden via `:empty`) containing `.secret-notice` and `.secret-value` (stacked on mobile, row-aligned at `min-width: 40rem`, wrapping `.secret` with `user-select: all` / `overflow-wrap: anywhere` and the `.btn.btn--secondary.btn--sm` copy button).
 - **Tables & States**: `.table-wrap`, `.data-table`, `th[scope="col"]`, `td[data-label]`, `.table-actions`, `.is-revoked` (muted row state for revoked tokens), and `.empty-state`.
 
 ---

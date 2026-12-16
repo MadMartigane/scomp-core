@@ -12,6 +12,11 @@ const STATUS_UNAUTHORIZED: u16 = 401;
 const STATUS_SERVICE_UNAVAILABLE: u16 = 503;
 const ERROR_ELEMENT_ID: &str = "error";
 const SECRET_NOTICE: &str = "Copy this token now: it will not be shown again.";
+const COPY_LABEL: &str = "Copy";
+const COPIED_LABEL: &str = "Copied";
+const CLIPBOARD_UNAVAILABLE: &str =
+    "Clipboard unavailable in this browser context; select the token manually.";
+const CLIPBOARD_COPY_FAILED: &str = "Failed to copy token to clipboard; select the token manually.";
 const INVALID_PASSWORD: &str = "Invalid password";
 const PASSWORD_NOT_CONFIGURED: &str = "Admin password not configured: run scomp-core hash-password";
 
@@ -52,6 +57,14 @@ impl TableRow {
 struct TokensView {
     table: Element,
     secret: Element,
+}
+
+/// How a token action updates the one-time secret panel after succeeding.
+#[derive(Clone, Copy)]
+enum SecretPanelAction {
+    Show,
+    Clear,
+    Preserve,
 }
 
 #[wasm_bindgen(start)]
@@ -464,7 +477,12 @@ fn tokens_section(parent: &Element) -> Result<TokensView, JsValue> {
     let form_view = view.clone();
     on(&form, "submit", move |event| {
         event.prevent_default();
-        spawn_token_action(&form_view, "POST", "/api/tokens".to_owned(), true);
+        spawn_token_action(
+            &form_view,
+            "POST",
+            "/api/tokens".to_owned(),
+            SecretPanelAction::Show,
+        );
     })?;
     Ok(view)
 }
@@ -476,10 +494,15 @@ fn spawn_load_tokens(view: &TokensView) {
     });
 }
 
-fn spawn_token_action(view: &TokensView, method: &'static str, path: String, shows_secret: bool) {
+fn spawn_token_action(
+    view: &TokensView,
+    method: &'static str,
+    path: String,
+    secret_action: SecretPanelAction,
+) {
     let view = view.clone();
     spawn_local(async move {
-        report(token_action(&view, method, &path, shows_secret).await);
+        report(token_action(&view, method, &path, secret_action).await);
     });
 }
 
@@ -487,10 +510,10 @@ async fn token_action(
     view: &TokensView,
     method: &str,
     path: &str,
-    shows_secret: bool,
+    secret_action: SecretPanelAction,
 ) -> Result<(), JsValue> {
     clear_error();
-    let body = if path == "/api/tokens" {
+    let body = if method == "POST" && path == "/api/tokens" {
         Some(json!({ "name": input_value("token-name")? }))
     } else {
         None
@@ -498,10 +521,10 @@ async fn token_action(
     let Some(reply) = call(method, path, body).await? else {
         return Ok(());
     };
-    if shows_secret {
-        show_secret(view, &field(&reply.body, "secret"))?;
-    } else {
-        view.secret.set_text_content(None);
+    match secret_action {
+        SecretPanelAction::Show => show_secret(view, &field(&reply.body, "secret"))?,
+        SecretPanelAction::Clear => view.secret.set_text_content(None),
+        SecretPanelAction::Preserve => {}
     }
     load_tokens(view).await
 }
@@ -512,10 +535,40 @@ fn show_secret(view: &TokensView, secret: &str) -> Result<(), JsValue> {
         &view.secret,
         &element_with_class("p", "secret-notice", Some(SECRET_NOTICE))?,
     )?;
+    let value_row = element_with_class("div", "secret-value", None)?;
     append(
-        &view.secret,
+        &value_row,
         &element_with_class("code", "secret", Some(secret))?,
     )?;
+    let copy_btn = button(COPY_LABEL, "btn btn--secondary btn--sm")?;
+    let copy_target = copy_btn.clone();
+    let secret_text = secret.to_owned();
+    on_click(&copy_btn, move || {
+        let copy_target = copy_target.clone();
+        let secret_text = secret_text.clone();
+        spawn_local(async move {
+            report(copy_secret(&copy_target, &secret_text).await);
+        });
+    })?;
+    append(&value_row, &copy_btn)?;
+    append(&view.secret, &value_row)?;
+    Ok(())
+}
+
+async fn copy_secret(target: &Element, secret: &str) -> Result<(), JsValue> {
+    clear_error();
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window available"))?;
+    if !window.is_secure_context() {
+        return Err(JsValue::from_str(CLIPBOARD_UNAVAILABLE));
+    }
+    let clipboard = window.navigator().clipboard();
+    if clipboard.is_undefined() || clipboard.is_null() {
+        return Err(JsValue::from_str(CLIPBOARD_UNAVAILABLE));
+    }
+    JsFuture::from(clipboard.write_text(secret))
+        .await
+        .map_err(|_| JsValue::from_str(CLIPBOARD_COPY_FAILED))?;
+    target.set_text_content(Some(COPIED_LABEL));
     Ok(())
 }
 
@@ -545,9 +598,9 @@ fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
             &token_button(
                 view,
                 "Rotate",
-                "rotate",
-                &id,
-                true,
+                "POST",
+                format!("/api/tokens/{id}/rotate"),
+                SecretPanelAction::Show,
                 "btn btn--secondary btn--sm",
             )?,
         )?;
@@ -556,9 +609,21 @@ fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
             &token_button(
                 view,
                 "Revoke",
-                "revoke",
-                &id,
-                false,
+                "POST",
+                format!("/api/tokens/{id}/revoke"),
+                SecretPanelAction::Clear,
+                "btn btn--danger btn--sm",
+            )?,
+        )?;
+    } else {
+        append(
+            &actions,
+            &token_button(
+                view,
+                "Delete",
+                "DELETE",
+                format!("/api/tokens/{id}"),
+                SecretPanelAction::Preserve,
                 "btn btn--danger btn--sm",
             )?,
         )?;
@@ -579,16 +644,15 @@ fn token_row(view: &TokensView, token: &Value) -> Result<TableRow, JsValue> {
 fn token_button(
     view: &TokensView,
     label: &str,
-    action: &str,
-    id: &str,
-    shows_secret: bool,
+    method: &'static str,
+    path: String,
+    secret_action: SecretPanelAction,
     class: &str,
 ) -> Result<Element, JsValue> {
     let created = button(label, class)?;
     let view = view.clone();
-    let path = format!("/api/tokens/{id}/{action}");
     on_click(&created, move || {
-        spawn_token_action(&view, "POST", path.clone(), shows_secret);
+        spawn_token_action(&view, method, path.clone(), secret_action);
     })?;
     Ok(created)
 }

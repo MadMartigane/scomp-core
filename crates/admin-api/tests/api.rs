@@ -256,3 +256,69 @@ async fn api_sets_no_store_and_unknown_api_returns_404() -> Result<(), Box<dyn s
     assert_eq!(unknown_reply.status, StatusCode::NOT_FOUND);
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_token_requires_session_and_revocation() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+
+    let anonymous = call(&app, "DELETE", "/api/tokens/1", None, None).await?;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.body["error"], "not authenticated");
+
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let created = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        cookie,
+        Some(json!({ "name": "temp" })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let id = created.body["token"]["id"].as_i64().ok_or("missing id")?;
+
+    let active_delete = call(&app, "DELETE", &format!("/api/tokens/{id}"), cookie, None).await?;
+    assert_eq!(active_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        active_delete.body["error"],
+        "token not found or not revoked"
+    );
+
+    let listed = call(&app, "GET", "/api/tokens", cookie, None).await?;
+    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+
+    let missing_delete = call(&app, "DELETE", "/api/tokens/999999", cookie, None).await?;
+    assert_eq!(missing_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_delete.body["error"],
+        "token not found or not revoked"
+    );
+
+    let revoked = call(
+        &app,
+        "POST",
+        &format!("/api/tokens/{id}/revoke"),
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT);
+
+    let deleted = call(&app, "DELETE", &format!("/api/tokens/{id}"), cookie, None).await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+
+    let listed_after = call(&app, "GET", "/api/tokens", cookie, None).await?;
+    assert_eq!(listed_after.body.as_array().map(Vec::len), Some(0));
+
+    let second_delete = call(&app, "DELETE", &format!("/api/tokens/{id}"), cookie, None).await?;
+    assert_eq!(second_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        second_delete.body["error"],
+        "token not found or not revoked"
+    );
+
+    Ok(())
+}
