@@ -7,6 +7,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Document, Element, Event, Request, RequestInit, Response};
 
+mod router;
+
 const STATUS_NO_CONTENT: u16 = 204;
 const STATUS_UNAUTHORIZED: u16 = 401;
 const STATUS_SERVICE_UNAVAILABLE: u16 = 503;
@@ -21,9 +23,9 @@ const INVALID_PASSWORD: &str = "Invalid password";
 const PASSWORD_NOT_CONFIGURED: &str = "Admin password not configured: run scomp-core hash-password";
 
 /// Status code and parsed JSON body (`Null` when the body is empty).
-struct Reply {
+pub(crate) struct Reply {
     status: u16,
-    body: Value,
+    pub(crate) body: Value,
 }
 
 impl Reply {
@@ -38,13 +40,13 @@ impl Reply {
     }
 }
 
-struct TableRow {
+pub(crate) struct TableRow {
     cells: Vec<Element>,
-    muted: bool,
+    pub(crate) muted: bool,
 }
 
 impl TableRow {
-    fn new(cells: Vec<Element>) -> Self {
+    pub(crate) fn new(cells: Vec<Element>) -> Self {
         Self {
             cells,
             muted: false,
@@ -75,7 +77,7 @@ pub fn start() -> Result<(), JsValue> {
     Ok(())
 }
 
-fn report(result: Result<(), JsValue>) {
+pub(crate) fn report(result: Result<(), JsValue>) {
     let Err(error) = result else { return };
     let message = error
         .as_string()
@@ -89,7 +91,7 @@ fn report(result: Result<(), JsValue>) {
     }
 }
 
-fn document() -> Result<Document, JsValue> {
+pub(crate) fn document() -> Result<Document, JsValue> {
     web_sys::window()
         .and_then(|window| window.document())
         .ok_or_else(|| JsValue::from_str("no document available"))
@@ -129,7 +131,11 @@ async fn fetch_json(method: &str, path: &str, body: Option<Value>) -> Result<Rep
 
 /// Calls an authenticated route; a 401 renders the login view and yields `None`,
 /// any other failure status is an error.
-async fn call(method: &str, path: &str, body: Option<Value>) -> Result<Option<Reply>, JsValue> {
+pub(crate) async fn call(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Option<Reply>, JsValue> {
     let reply = fetch_json(method, path, body).await?;
     if reply.status == STATUS_UNAUTHORIZED {
         render_login()?;
@@ -143,49 +149,60 @@ async fn call(method: &str, path: &str, body: Option<Value>) -> Result<Option<Re
 
 // ---- DOM helpers ----
 
-fn element(tag: &str, text: Option<&str>) -> Result<Element, JsValue> {
+pub(crate) fn element(tag: &str, text: Option<&str>) -> Result<Element, JsValue> {
     let created = document()?.create_element(tag)?;
     created.set_text_content(text);
     Ok(created)
 }
 
-fn element_with_class(tag: &str, class: &str, text: Option<&str>) -> Result<Element, JsValue> {
+pub(crate) fn element_with_class(
+    tag: &str,
+    class: &str,
+    text: Option<&str>,
+) -> Result<Element, JsValue> {
     let created = element(tag, text)?;
     created.set_class_name(class);
     Ok(created)
 }
 
-fn button(label: &str, class: &str) -> Result<Element, JsValue> {
+pub(crate) fn button(label: &str, class: &str) -> Result<Element, JsValue> {
     let created = element_with_class("button", class, Some(label))?;
     created.set_attribute("type", "button")?;
     Ok(created)
 }
 
-fn submit_button(label: &str, class: &str) -> Result<Element, JsValue> {
+pub(crate) fn submit_button(label: &str, class: &str) -> Result<Element, JsValue> {
     let created = element_with_class("button", class, Some(label))?;
     created.set_attribute("type", "submit")?;
     Ok(created)
 }
 
-fn on(target: &Element, event: &str, handler: impl FnMut(Event) + 'static) -> Result<(), JsValue> {
+pub(crate) fn on(
+    target: &Element,
+    event: &str,
+    handler: impl FnMut(Event) + 'static,
+) -> Result<(), JsValue> {
     let closure = Closure::<dyn FnMut(Event)>::new(handler);
     target.add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())?;
     closure.forget();
     Ok(())
 }
 
-fn on_click(target: &Element, mut action: impl FnMut() + 'static) -> Result<(), JsValue> {
+pub(crate) fn on_click(
+    target: &Element,
+    mut action: impl FnMut() + 'static,
+) -> Result<(), JsValue> {
     on(target, "click", move |_| action())
 }
 
-fn input(id: &str, kind: &str) -> Result<Element, JsValue> {
+pub(crate) fn input(id: &str, kind: &str) -> Result<Element, JsValue> {
     let created = element("input", None)?;
     created.set_attribute("type", kind)?;
     created.set_id(id);
     Ok(created)
 }
 
-fn input_value(id: &str) -> Result<String, JsValue> {
+pub(crate) fn input_value(id: &str) -> Result<String, JsValue> {
     document()?
         .get_element_by_id(id)
         .and_then(|found| found.dyn_into::<web_sys::HtmlInputElement>().ok())
@@ -193,13 +210,20 @@ fn input_value(id: &str) -> Result<String, JsValue> {
         .ok_or_else(|| JsValue::from_str(&format!("missing input #{id}")))
 }
 
-fn form_field(id: &str, kind: &str, label_text: &str) -> Result<(Element, Element), JsValue> {
+pub(crate) fn form_field(
+    id: &str,
+    kind: &str,
+    label_text: &str,
+    required: bool,
+) -> Result<(Element, Element), JsValue> {
     let wrapper = element_with_class("div", "field", None)?;
     let label = element_with_class("label", "field-label", Some(label_text))?;
     label.set_attribute("for", id)?;
     let field_input = input(id, kind)?;
     field_input.set_class_name("input");
-    field_input.set_attribute("required", "")?;
+    if required {
+        field_input.set_attribute("required", "")?;
+    }
     append(&wrapper, &label)?;
     append(&wrapper, &field_input)?;
     Ok((wrapper, field_input))
@@ -213,7 +237,7 @@ fn error_paragraph() -> Result<Element, JsValue> {
     Ok(paragraph)
 }
 
-fn clear_error() {
+pub(crate) fn clear_error() {
     if let Some(shown) = document()
         .ok()
         .and_then(|document| document.get_element_by_id(ERROR_ELEMENT_ID))
@@ -222,7 +246,7 @@ fn clear_error() {
     }
 }
 
-fn field(value: &Value, key: &str) -> String {
+pub(crate) fn field(value: &Value, key: &str) -> String {
     match &value[key] {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
@@ -230,12 +254,16 @@ fn field(value: &Value, key: &str) -> String {
     }
 }
 
-fn text_cell(text: &str) -> Result<Element, JsValue> {
+pub(crate) fn text_cell(text: &str) -> Result<Element, JsValue> {
     element("td", Some(text))
 }
 
 /// Replaces the content of `container` with a table of ready-made `td` cells.
-fn fill_table(container: &Element, headers: &[&str], rows: &[TableRow]) -> Result<(), JsValue> {
+pub(crate) fn fill_table(
+    container: &Element,
+    headers: &[&str],
+    rows: &[TableRow],
+) -> Result<(), JsValue> {
     if rows.is_empty() {
         container.set_text_content(None);
         append(
@@ -323,7 +351,7 @@ fn render_login() -> Result<(), JsValue> {
     )?;
 
     let form = element_with_class("form", "stack-form", None)?;
-    let (password_field, password_input) = form_field("password", "password", "Password")?;
+    let (password_field, password_input) = form_field("password", "password", "Password", true)?;
     password_input.set_attribute("autocomplete", "current-password")?;
     let submit = submit_button("Sign in", "btn btn--primary btn--block")?;
     append(&form, &password_field)?;
@@ -385,6 +413,7 @@ fn render_dashboard() -> Result<(), JsValue> {
 
     let tokens = tokens_section(&main)?;
     spawn_load_tokens(&tokens);
+    router::mount_router_sections(&main)?;
     let memory = list_section(&main, "Memory")?;
     spawn_load_list(
         memory,
@@ -410,7 +439,7 @@ async fn sign_out_now() -> Result<(), JsValue> {
     render_login()
 }
 
-fn section(parent: &Element, title: &str) -> Result<Element, JsValue> {
+pub(crate) fn section(parent: &Element, title: &str) -> Result<Element, JsValue> {
     let created = element_with_class("section", "panel", None)?;
     let header = element_with_class("div", "panel-header", None)?;
     append(
@@ -458,7 +487,7 @@ fn tokens_section(parent: &Element) -> Result<TokensView, JsValue> {
     let created = section(parent, "API tokens")?;
 
     let form = element_with_class("form", "inline-form", None)?;
-    let (name_field, name_input) = form_field("token-name", "text", "Name")?;
+    let (name_field, name_input) = form_field("token-name", "text", "Name", true)?;
     name_input.set_attribute("placeholder", "e.g. mcp-client")?;
     name_input.set_attribute("maxlength", "64")?;
     let create = submit_button("Create token", "btn btn--primary")?;
@@ -657,7 +686,7 @@ fn token_button(
     Ok(created)
 }
 
-fn append(parent: &Element, child: &Element) -> Result<(), JsValue> {
+pub(crate) fn append(parent: &Element, child: &Element) -> Result<(), JsValue> {
     parent.append_child(child).map(drop)
 }
 

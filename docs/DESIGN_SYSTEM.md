@@ -121,7 +121,8 @@ Every DOM element generated in `crates/admin-ui/src/lib.rs` maps to these semant
 - **Auth Shell & Card**: `.auth-shell` -> `.panel.auth-card` containing `.brand-kicker` (`SCOMP // CORE`), `.auth-title`, `.auth-subtitle`, `.stack-form`, and `#error`.
 - **Dashboard Shell & Topbar**: `.dashboard-shell` containing `.topbar` (`.brand` with `.brand-dot`, `.topbar-title`, `.badge`, plus `.btn.btn--ghost` sign-out action) and `.dashboard-main`.
 - **Panels**: `.panel` with `1px` top neon accent hairline (`::before`), `.panel-header`, and `.panel-title`.
-- **Forms & Inputs**: `.stack-form` (vertical), `.inline-form` (stacked on mobile, row-aligned at `min-width: 40rem`), `.field`, `.field-label`, and `.input` (`min-height: 44px`).
+- **Forms & Inputs**: `.stack-form` (vertical), `.inline-form` (stacked on mobile, row-aligned at `min-width: 40rem`), `.form-grid` (1-column mobile, 2-column at `40rem`, 3-column at `64rem`), `.form-fieldset` with `.form-legend`, `.form-actions`, `.field`, `.field-label`, `.input`, `.select`, `.textarea`, and `.checkbox-field` / `.checkbox-group` (all interactive controls maintain `min-height: 44px`).
+- **Badges & Status**: `.badge` (accent neon), `.badge--muted` (muted elevated badge for disabled states), and `.status-banner` (`role="status"`, `aria-live="polite"`, hidden via `:empty`).
 - **Buttons**:
   - `.btn` (base, `min-height: 44px` on mobile)
   - `.btn--primary` (neon green fill, dark inverse text)
