@@ -1,5 +1,7 @@
 //! JSON API: tokens, memory and conversations.
 
+use std::borrow::Cow;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderValue};
@@ -16,23 +18,39 @@ const TOKEN_NAME_MAX_CHARS: usize = 64;
 /// Error answered as `{"error": "<message>"}`.
 pub(crate) struct ApiError {
     status: StatusCode,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl ApiError {
-    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
-        Self { status, message }
+    pub(crate) fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 
-    pub(crate) fn internal(message: &'static str) -> Self {
+    pub(crate) fn bad_request(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub(crate) fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub(crate) fn internal(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
 
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
-        tracing::error!(%error, "store operation failed");
-        Self::internal("internal error")
+        match error {
+            StoreError::Conflict(message) => Self::conflict(message),
+            other => {
+                tracing::error!(%other, "store operation failed");
+                Self::internal("internal error")
+            }
+        }
     }
 }
 
@@ -149,6 +167,7 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/memory", get(list_memory))
         .route("/api/conversations", get(list_conversations))
+        .merge(crate::router_routes::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,

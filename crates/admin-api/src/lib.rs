@@ -3,6 +3,7 @@
 
 mod assets;
 mod auth;
+mod router_routes;
 mod routes;
 
 use std::collections::HashMap;
