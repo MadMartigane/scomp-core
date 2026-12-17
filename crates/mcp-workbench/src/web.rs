@@ -1227,7 +1227,8 @@ mod tests {
         let store = Store::open_in_memory()?;
         seed_inspect_store(&store)?;
         let password_hash = password.map(scomp_admin_api::hash_password).transpose()?;
-        let admin_state = scomp_admin_api::AdminState::new(store, password_hash)?;
+        let admin_state =
+            scomp_admin_api::AdminState::new(store, password_hash, std::env::temp_dir())?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {

@@ -18,7 +18,6 @@ use crate::routes::ApiError;
 
 const IDENTIFIER_MAX_BYTES: usize = 64;
 const COMMAND_MAX_CHARS: usize = 256;
-const WORKDIR_MAX_CHARS: usize = 4096;
 const ARGS_MAX_COUNT: usize = 64;
 const ARG_MAX_CHARS: usize = 1024;
 const ENV_MAX_COUNT: usize = 64;
@@ -206,6 +205,12 @@ fn validate_command(raw: &str) -> Result<String, ApiError> {
     if !(1..=COMMAND_MAX_CHARS).contains(&trimmed.chars().count()) {
         return Err(ApiError::bad_request("command must be 1 to 256 characters"));
     }
+    if !crate::SUPPORTED_HARNESS_COMMANDS.contains(&trimmed) {
+        return Err(ApiError::bad_request(format!(
+            "command must be one of: {}",
+            crate::SUPPORTED_HARNESS_COMMANDS.join(", ")
+        )));
+    }
     Ok(trimmed.to_owned())
 }
 
@@ -220,17 +225,13 @@ fn normalize_optional_string(raw: Option<String>) -> Option<String> {
     })
 }
 
-fn validate_workdir(raw: Option<String>) -> Result<Option<String>, ApiError> {
-    let workdir = normalize_optional_string(raw);
-    if let Some(ref dir) = workdir {
-        reject_nul(dir, "workdir")?;
-        if dir.chars().count() > WORKDIR_MAX_CHARS {
-            return Err(ApiError::bad_request(format!(
-                "workdir must be at most {WORKDIR_MAX_CHARS} characters"
-            )));
-        }
-    }
-    Ok(workdir)
+fn validate_workdir(
+    base_workdir: &std::path::Path,
+    raw: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    let (normalized, _) = crate::resolve_jailed_workdir(base_workdir, raw.as_deref())
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(normalized)
 }
 
 fn normalize_list_entry(raw: &str, field: &str, max_chars: usize) -> Result<String, ApiError> {
@@ -422,12 +423,13 @@ struct HarnessFields {
 }
 
 fn build_harness_input(
+    base_workdir: &std::path::Path,
     fields: HarnessFields,
     env: BTreeMap<String, String>,
 ) -> Result<HarnessInput, ApiError> {
     let command = validate_command(&fields.command)?;
     let args = normalize_args(fields.args)?;
-    let workdir = validate_workdir(fields.workdir)?;
+    let workdir = validate_workdir(base_workdir, fields.workdir)?;
     let turn_timeout_secs =
         validate_positive_opt_u64(fields.turn_timeout_secs, "turn_timeout_secs")?;
     let domains = normalize_string_list(fields.capabilities.domains, "capabilities.domains")?;
@@ -651,6 +653,21 @@ fn build_rule_input(req: UpdateRuleRequest) -> Result<RouterRuleInput, ApiError>
     })
 }
 
+#[derive(serde::Serialize)]
+struct HarnessOptionsResponse {
+    allowed_commands: Vec<&'static str>,
+    base_workdir: String,
+    default_workdir: &'static str,
+}
+
+async fn harness_options(State(state): State<AdminState>) -> Json<HarnessOptionsResponse> {
+    Json(HarnessOptionsResponse {
+        allowed_commands: crate::SUPPORTED_HARNESS_COMMANDS.to_vec(),
+        base_workdir: state.base_workdir.display().to_string(),
+        default_workdir: crate::DEFAULT_HARNESS_WORKDIR,
+    })
+}
+
 async fn list_harnesses(
     State(state): State<AdminState>,
 ) -> Result<Json<Vec<HarnessResponse>>, ApiError> {
@@ -668,8 +685,12 @@ async fn create_harness(
     Json(body): Json<CreateHarnessRequest>,
 ) -> Result<(StatusCode, Json<HarnessResponse>), ApiError> {
     let name = validate_identifier(&body.name, "name")?;
+    if name == "options" {
+        return Err(ApiError::bad_request("name 'options' is reserved"));
+    }
     let env = validate_env(body.env)?;
     let input = build_harness_input(
+        &state.base_workdir,
         HarnessFields {
             command: body.command,
             args: body.args,
@@ -704,6 +725,7 @@ async fn update_harness(
 ) -> Result<Json<HarnessResponse>, ApiError> {
     let env_update = validate_env_update(body.env)?;
     let input = build_harness_input(
+        &state.base_workdir,
         HarnessFields {
             command: body.command,
             args: body.args,
@@ -834,6 +856,7 @@ pub(crate) fn routes() -> Router<AdminState> {
             "/api/router/harnesses",
             get(list_harnesses).post(create_harness),
         )
+        .route("/api/router/harnesses/options", get(harness_options))
         .route(
             "/api/router/harnesses/{name}",
             get(get_harness).put(update_harness).delete(delete_harness),

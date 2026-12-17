@@ -1437,7 +1437,8 @@ mod tests {
         let store = Store::open_in_memory()?;
         let (active_tok, revoked_tok) = seed_test_store(&store)?;
         let hash = scomp_admin_api::hash_password("good-secret")?;
-        let admin_state = scomp_admin_api::AdminState::new(store, Some(hash))?;
+        let admin_state =
+            scomp_admin_api::AdminState::new(store, Some(hash), std::env::temp_dir())?;
         let server = spawn_test_server(scomp_admin_api::router(admin_state)).await?;
 
         // Valid login + full JSON decoding (trailing slash also trimmed).
@@ -1476,7 +1477,8 @@ mod tests {
         }
 
         // Unconfigured password -> 503 Service Unavailable.
-        let unconfigured_state = scomp_admin_api::AdminState::new(Store::open_in_memory()?, None)?;
+        let unconfigured_state =
+            scomp_admin_api::AdminState::new(Store::open_in_memory()?, None, std::env::temp_dir())?;
         let unconfigured_server =
             spawn_test_server(scomp_admin_api::router(unconfigured_state)).await?;
         let unconfigured_res =

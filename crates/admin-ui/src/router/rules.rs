@@ -122,41 +122,72 @@ pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
     let table = element_with_class("div", "table-wrap", None)?;
 
     let grid = element_with_class("div", "form-grid", None)?;
-    let (id_field, id_input) = typed_input_field("rule-id", "text", "Rule ID", true)?;
+    let (id_field, id_input) = typed_input_field(
+        "rule-id",
+        "text",
+        "Rule ID",
+        true,
+        "Unique identifier for this personal routing rule (cannot be renamed after creation).",
+    )?;
     id_input.set_attribute("maxlength", "64")?;
     id_input.set_attribute("placeholder", "e.g. rust-refactor")?;
-    let (pos_field, pos_input) = typed_input_field("rule-position", "number", "Position", true)?;
+    let (pos_field, pos_input) = typed_input_field(
+        "rule-position",
+        "number",
+        "Position",
+        true,
+        "Evaluation order for this rule; lower numbers are evaluated earlier when matching incoming MCP requests.",
+    )?;
     pos_input.set_attribute("value", "0")?;
     let target_select = typed_select_element("rule-target", &[])?;
-    let target_field = wrap_select_field("rule-target", "Target harness", &target_select, true)?;
+    let target_field = wrap_select_field(
+        "rule-target",
+        "Target harness",
+        &target_select,
+        true,
+        "Primary enabled ACP harness that receives requests matching this rule.",
+    )?;
     let (fallbacks_field, fallbacks_input) = typed_input_field(
         "rule-fallbacks",
         "text",
         "Fallback harnesses (comma-separated)",
         false,
+        "Optional comma-separated backup harness names tried in order if the target harness is unavailable or unhealthy.",
     )?;
     let (domains_field, domains_input) = typed_input_field(
         "rule-domains",
         "text",
         "Match domains (comma-separated)",
         false,
+        "Comma-separated classified request domains that trigger this rule; leave blank to match any domain.",
     )?;
     let (keywords_field, keywords_input) = typed_input_field(
         "rule-keywords",
         "text",
         "Match keywords (comma-separated)",
         false,
+        "Comma-separated keywords matched against incoming request content; leave blank to ignore keywords.",
     )?;
     let (mime_field, mime_input) = typed_input_field(
         "rule-mime-types",
         "text",
         "Match MIME types (comma-separated)",
         false,
+        "Comma-separated attachment or content MIME types (for example, text/rust) that trigger this rule; leave blank to match any type.",
     )?;
-    let (timeout_field, timeout_input) =
-        typed_input_field("rule-timeout", "number", "Timeout override (s)", false)?;
+    let (timeout_field, timeout_input) = typed_input_field(
+        "rule-timeout",
+        "number",
+        "Timeout override (s)",
+        false,
+        "Optional turn timeout in seconds that overrides the target harness timeout for requests matching this rule.",
+    )?;
     timeout_input.set_attribute("min", "1")?;
-    let (perm_field, perm_select) = permission_select("rule-permission", "Permission override")?;
+    let (perm_field, perm_select) = permission_select(
+        "rule-permission",
+        "Permission override",
+        "Optional ACP permission policy for matching requests: Inherit uses the harness default, reject denies, allow approves.",
+    )?;
 
     append(&grid, &id_field)?;
     append(&grid, &pos_field)?;

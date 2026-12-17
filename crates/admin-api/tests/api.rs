@@ -1,8 +1,13 @@
+use std::path::PathBuf;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{Request, StatusCode};
-use scomp_admin_api::{AdminError, AdminState, hash_password, router};
+use scomp_admin_api::{
+    AdminError, AdminState, DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, hash_password,
+    router,
+};
 use scomp_storage::{GLOBAL_SECTOR, Store};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -17,7 +22,14 @@ struct Reply {
 }
 
 fn app(store: &Store) -> Result<Router, Box<dyn std::error::Error>> {
-    let state = AdminState::new(store.clone(), Some(hash_password(PASSWORD)?))?;
+    app_with_workdir(store, std::env::temp_dir())
+}
+
+fn app_with_workdir(
+    store: &Store,
+    base_workdir: PathBuf,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let state = AdminState::new(store.clone(), Some(hash_password(PASSWORD)?), base_workdir)?;
     Ok(router(state))
 }
 
@@ -211,7 +223,11 @@ async fn memory_and_conversations_are_listed() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 async fn login_without_configured_password() -> Result<(), Box<dyn std::error::Error>> {
-    let app = router(AdminState::new(Store::open_in_memory()?, None)?);
+    let app = router(AdminState::new(
+        Store::open_in_memory()?,
+        None,
+        std::env::temp_dir(),
+    )?);
     let reply = call(
         &app,
         "POST",
@@ -227,7 +243,11 @@ async fn login_without_configured_password() -> Result<(), Box<dyn std::error::E
 
 #[test]
 fn invalid_hash_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let result = AdminState::new(Store::open_in_memory()?, Some("not-a-phc".into()));
+    let result = AdminState::new(
+        Store::open_in_memory()?,
+        Some("not-a-phc".into()),
+        std::env::temp_dir(),
+    );
     assert!(matches!(result, Err(AdminError::InvalidHash(_))));
     Ok(())
 }
@@ -330,6 +350,7 @@ async fn router_routes_require_session_and_set_no_store() -> Result<(), Box<dyn 
 
     for (method, uri) in [
         ("GET", "/api/router/harnesses"),
+        ("GET", "/api/router/harnesses/options"),
         ("GET", "/api/router/config"),
         ("GET", "/api/router/rules"),
     ] {
@@ -423,7 +444,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         "POST",
         "/api/router/harnesses",
         cookie,
-        Some(json!({ "name": "bad name!", "command": "claude" })),
+        Some(json!({ "name": "bad name!", "command": "agy" })),
     )
     .await?;
     assert_eq!(invalid_name.status, StatusCode::BAD_REQUEST);
@@ -433,7 +454,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         "POST",
         "/api/router/harnesses",
         cookie,
-        Some(json!({ "name": "claude", "command": "claude", "turn_timeout_secs": 0 })),
+        Some(json!({ "name": "claude", "command": "agy", "turn_timeout_secs": 0 })),
     )
     .await?;
     assert_eq!(invalid_timeout.status, StatusCode::BAD_REQUEST);
@@ -443,7 +464,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         "POST",
         "/api/router/harnesses",
         cookie,
-        Some(json!({ "name": "claude", "command": "claude", "extra": true })),
+        Some(json!({ "name": "claude", "command": "agy", "extra": true })),
     )
     .await?;
     assert_eq!(unknown_field.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -455,7 +476,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         cookie,
         Some(json!({
             "name": "claude-code",
-            "command": "claude",
+            "command": "agy",
             "args": ["--acp"],
             "env": { "ANTHROPIC_MODEL": "sonnet" },
             "turn_timeout_secs": 120,
@@ -483,7 +504,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         "POST",
         "/api/router/harnesses",
         cookie,
-        Some(json!({ "name": "claude-code", "command": "claude" })),
+        Some(json!({ "name": "claude-code", "command": "agy" })),
     )
     .await?;
     assert_eq!(duplicate.status, StatusCode::CONFLICT);
@@ -498,7 +519,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
     .await?;
     assert_eq!(fetched.status, StatusCode::OK);
     assert_eq!(fetched.cache_control.as_deref(), Some("no-store"));
-    assert_eq!(fetched.body["command"], "claude");
+    assert_eq!(fetched.body["command"], "agy");
     assert_eq!(
         fetched.body["env"],
         json!({ "ANTHROPIC_MODEL": { "set": true } })
@@ -510,7 +531,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         "/api/router/harnesses/claude-code",
         cookie,
         Some(json!({
-            "command": "claude-cli",
+            "command": "omp",
             "args": ["--acp", "--verbose"],
             "env": { "ANTHROPIC_MODEL": { "set": true } },
             "enabled": true,
@@ -531,7 +552,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
     )
     .await?;
     assert_eq!(updated.status, StatusCode::OK);
-    assert_eq!(updated.body["command"], "claude-cli");
+    assert_eq!(updated.body["command"], "omp");
     assert_eq!(updated.body["permission_default"], "allow");
     assert_eq!(
         updated.body["env"],
@@ -556,9 +577,9 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
 
     // Partial PUT omitting `enabled` or `args` is rejected and never re-enables a disabled harness.
     for partial_body in [
-        json!({ "command": "claude-cli" }),
+        json!({ "command": "omp" }),
         json!({
-            "command": "claude-cli",
+            "command": "omp",
             "args": [],
             "env": {},
             "workdir": null,
@@ -568,7 +589,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
             "health_check": { "interval_secs": 30, "failure_threshold": 3, "cooldown_secs": 60 }
         }),
         json!({
-            "command": "claude-cli",
+            "command": "omp",
             "env": {},
             "enabled": true,
             "workdir": null,
@@ -640,7 +661,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         "PUT",
         "/api/router/harnesses/claude-code",
         cookie,
-        Some(full_harness_put("claude", true, json!({}))),
+        Some(full_harness_put("agy", true, json!({}))),
     )
     .await?;
     assert_eq!(missing_put.status, StatusCode::NOT_FOUND);
@@ -678,7 +699,7 @@ async fn router_config_and_rules_validation_and_referential_protection()
             "POST",
             "/api/router/harnesses",
             cookie,
-            Some(json!({ "name": name, "command": name, "enabled": enabled })),
+            Some(json!({ "name": name, "command": "agy", "enabled": enabled })),
         )
         .await?;
         assert_eq!(res.status, StatusCode::CREATED);
@@ -846,7 +867,7 @@ async fn router_config_and_rules_validation_and_referential_protection()
         "PUT",
         "/api/router/harnesses/primary",
         cookie,
-        Some(full_harness_put("primary", false, json!({}))),
+        Some(full_harness_put("agy", false, json!({}))),
     )
     .await?;
     assert_eq!(put_disable.status, StatusCode::CONFLICT);
@@ -948,7 +969,7 @@ async fn router_rejects_u64_values_exceeding_i64_max() -> Result<(), Box<dyn std
         cookie,
         Some(json!({
             "name": "overflow-test",
-            "command": "echo",
+            "command": "agy",
             "health_check": {
                 "interval_secs": u64::MAX,
                 "failure_threshold": 1,
@@ -967,7 +988,7 @@ async fn router_rejects_u64_values_exceeding_i64_max() -> Result<(), Box<dyn std
         cookie,
         Some(json!({
             "name": "overflow-test",
-            "command": "echo",
+            "command": "agy",
             "turn_timeout_secs": u64::MAX
         })),
     )
@@ -992,7 +1013,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         cookie,
         Some(json!({
             "name": "sec-harness",
-            "command": "sec-acp",
+            "command": "agy",
             "env": {
                 "API_KEY": "sk-live-secret",
                 "LOG_LEVEL": "info",
@@ -1042,7 +1063,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         "/api/router/harnesses/sec-harness",
         cookie,
         Some(json!({
-            "command": "sec-acp-v2",
+            "command": "omp",
             "args": [],
             "enabled": true,
             "workdir": null,
@@ -1074,7 +1095,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         "/api/router/harnesses/sec-harness",
         cookie,
         Some(full_harness_put(
-            "sec-acp-v2",
+            "omp",
             true,
             json!({
                 "API_KEY": { "set": true },
@@ -1108,7 +1129,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         "/api/router/harnesses/sec-harness",
         cookie,
         Some(json!({
-            "command": "sec-acp-v2",
+            "command": "omp",
             "args": [],
             "env": {
                 "API_KEY": { "set": true },
@@ -1166,7 +1187,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         "/api/router/harnesses/sec-harness",
         cookie,
         Some(json!({
-            "command": "sec-acp-v2",
+            "command": "omp",
             "args": [],
             "env": { "MISSING": { "set": true } },
             "enabled": true,
@@ -1186,7 +1207,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         "/api/router/harnesses/sec-harness",
         cookie,
         Some(json!({
-            "command": "sec-acp-v2",
+            "command": "omp",
             "args": [],
             "env": { "API_KEY": { "set": false } },
             "enabled": true,
@@ -1207,7 +1228,7 @@ async fn harness_env_redaction_and_write_only_preservation()
         "/api/router/harnesses/sec-harness",
         cookie,
         Some(json!({
-            "command": "sec-acp-v2",
+            "command": "omp",
             "args": [],
             "env": {},
             "enabled": true,
@@ -1255,39 +1276,39 @@ async fn harness_input_validation_and_spawn_hardening() -> Result<(), Box<dyn st
         json!({ "name": "h1", "command": too_long_cmd }),
         json!({ "name": "h1", "command": "cmd\0bad" }),
         // Blank, invalid, whitespace-colliding duplicate, NUL, and disallowed env keys/values
-        json!({ "name": "h1", "command": "cmd", "env": { "": "1" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "   ": "1" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "FOO": "1", " FOO ": "2" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "BAD=KEY": "1" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "BAD KEY": "1" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "123BAD": "1" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "FOO\0BAR": "1" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "FOO": "val\0bad" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "FOO": too_long_env_val } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "LD_PRELOAD": "/tmp/evil.so" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "LD_LIBRARY_PATH": "/tmp" } }),
-        json!({ "name": "h1", "command": "cmd", "env": { "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib" } }),
-        json!({ "name": "h1", "command": "cmd", "env": Value::Object(too_many_env) }),
+        json!({ "name": "h1", "command": "agy", "env": { "": "1" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "   ": "1" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "FOO": "1", " FOO ": "2" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "BAD=KEY": "1" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "BAD KEY": "1" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "123BAD": "1" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "FOO\0BAR": "1" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "FOO": "val\0bad" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "FOO": too_long_env_val } }),
+        json!({ "name": "h1", "command": "agy", "env": { "LD_PRELOAD": "/tmp/evil.so" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "LD_LIBRARY_PATH": "/tmp" } }),
+        json!({ "name": "h1", "command": "agy", "env": { "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib" } }),
+        json!({ "name": "h1", "command": "agy", "env": Value::Object(too_many_env) }),
         // NUL and bounds on workdir & args
-        json!({ "name": "h1", "command": "cmd", "workdir": "/tmp\0bad" }),
-        json!({ "name": "h1", "command": "cmd", "workdir": too_long_workdir }),
-        json!({ "name": "h1", "command": "cmd", "args": [""] }),
-        json!({ "name": "h1", "command": "cmd", "args": ["   "] }),
-        json!({ "name": "h1", "command": "cmd", "args": ["arg\0bad"] }),
-        json!({ "name": "h1", "command": "cmd", "args": [too_long_arg] }),
-        json!({ "name": "h1", "command": "cmd", "args": too_many_items }),
+        json!({ "name": "h1", "command": "agy", "workdir": "/tmp\0bad" }),
+        json!({ "name": "h1", "command": "agy", "workdir": too_long_workdir }),
+        json!({ "name": "h1", "command": "agy", "args": [""] }),
+        json!({ "name": "h1", "command": "agy", "args": ["   "] }),
+        json!({ "name": "h1", "command": "agy", "args": ["arg\0bad"] }),
+        json!({ "name": "h1", "command": "agy", "args": [too_long_arg] }),
+        json!({ "name": "h1", "command": "agy", "args": too_many_items }),
         // Zero values on positive capability/health-check fields
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "max_concurrent_sessions": 0 } }),
-        json!({ "name": "h1", "command": "cmd", "health_check": { "interval_secs": 0 } }),
-        json!({ "name": "h1", "command": "cmd", "health_check": { "failure_threshold": 0 } }),
-        json!({ "name": "h1", "command": "cmd", "health_check": { "cooldown_secs": 0 } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "max_concurrent_sessions": 0 } }),
+        json!({ "name": "h1", "command": "agy", "health_check": { "interval_secs": 0 } }),
+        json!({ "name": "h1", "command": "agy", "health_check": { "failure_threshold": 0 } }),
+        json!({ "name": "h1", "command": "agy", "health_check": { "cooldown_secs": 0 } }),
         // Capability list normalization failures
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "domains": [""] } }),
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "domains": ["code", " code "] } }),
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "tags": ["fast", "FAST"] } }),
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "languages": ["   "] } }),
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "languages": [too_long_entry] } }),
-        json!({ "name": "h1", "command": "cmd", "capabilities": { "domains": too_many_items } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "domains": [""] } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "domains": ["code", " code "] } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "tags": ["fast", "FAST"] } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "languages": ["   "] } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "languages": [too_long_entry] } }),
+        json!({ "name": "h1", "command": "agy", "capabilities": { "domains": too_many_items } }),
     ];
 
     for payload in bad_payloads {
@@ -1303,7 +1324,7 @@ async fn harness_input_validation_and_spawn_hardening() -> Result<(), Box<dyn st
         cookie,
         Some(json!({
             "name": "norm-harness",
-            "command": "  my-acp  ",
+            "command": "  agy  ",
             "args": [" -v ", " -v "],
             "capabilities": {
                 "domains": [" code "],
@@ -1314,7 +1335,7 @@ async fn harness_input_validation_and_spawn_hardening() -> Result<(), Box<dyn st
     )
     .await?;
     assert_eq!(normalized.status, StatusCode::CREATED);
-    assert_eq!(normalized.body["command"], "my-acp");
+    assert_eq!(normalized.body["command"], "agy");
     assert_eq!(normalized.body["args"], json!(["-v", "-v"]));
     assert_eq!(normalized.body["capabilities"]["domains"], json!(["code"]));
     assert_eq!(normalized.body["capabilities"]["tags"], json!(["fast"]));
@@ -1427,7 +1448,7 @@ async fn router_rules_list_ordering_404_and_validation() -> Result<(), Box<dyn s
             "POST",
             "/api/router/harnesses",
             cookie,
-            Some(json!({ "name": name, "command": name, "enabled": enabled })),
+            Some(json!({ "name": name, "command": "agy", "enabled": enabled })),
         )
         .await?;
         assert_eq!(res.status, StatusCode::CREATED);
@@ -1565,7 +1586,7 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
         "POST",
         "/api/router/harnesses",
         Some(&cookie),
-        Some(json!({ "name": "h-sys", "command": "echo" })),
+        Some(json!({ "name": "h-sys", "command": "agy" })),
     )
     .await?;
     assert_eq!(res.status, StatusCode::CREATED);
@@ -1697,6 +1718,206 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     )
     .await?;
     assert_eq!(del_user.status, StatusCode::NO_CONTENT);
+
+    Ok(())
+}
+
+struct TestTempDir {
+    path: PathBuf,
+}
+
+impl TestTempDir {
+    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "scomp-admin-api-{label}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[tokio::test]
+async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn std::error::Error>>
+{
+    let base_dir = TestTempDir::new("workdir-base")?;
+    let outside_dir = TestTempDir::new("workdir-outside")?;
+    std::fs::create_dir_all(base_dir.path.join("sub/agent"))?;
+    std::fs::create_dir_all(base_dir.path.join("nested"))?;
+    std::fs::write(base_dir.path.join("regular-file"), b"hello")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_dir.path, base_dir.path.join("escape_link"))?;
+
+    let canonical_base = std::fs::canonicalize(&base_dir.path)?;
+    let app = app_with_workdir(&Store::open_in_memory()?, base_dir.path.clone())?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    // GET /api/router/harnesses/options returns allowlist, canonical base_workdir, and default_workdir.
+    let options = call(&app, "GET", "/api/router/harnesses/options", cookie, None).await?;
+    assert_eq!(options.status, StatusCode::OK);
+    assert_eq!(options.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        options.body["allowed_commands"],
+        json!(SUPPORTED_HARNESS_COMMANDS)
+    );
+    assert_eq!(
+        options.body["base_workdir"],
+        json!(canonical_base.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        options.body["default_workdir"],
+        json!(DEFAULT_HARNESS_WORKDIR)
+    );
+
+    // Seed a valid harness for PUT tests.
+    let seed = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({ "name": "constrained", "command": "agy" })),
+    )
+    .await?;
+    assert_eq!(seed.status, StatusCode::CREATED);
+
+    // Unsupported commands are rejected on both POST and PUT with 400 listing allowed commands.
+    for bad_cmd in ["claude", "/bin/sh", "agy --flag"] {
+        let post_bad = call(
+            &app,
+            "POST",
+            "/api/router/harnesses",
+            cookie,
+            Some(json!({ "name": "bad-cmd", "command": bad_cmd })),
+        )
+        .await?;
+        assert_eq!(post_bad.status, StatusCode::BAD_REQUEST);
+        let post_err = post_bad.body["error"].as_str().ok_or("error string")?;
+        assert!(post_err.contains("agy"), "unexpected error: {post_err}");
+        assert!(post_err.contains("omp"), "unexpected error: {post_err}");
+
+        let put_bad = call(
+            &app,
+            "PUT",
+            "/api/router/harnesses/constrained",
+            cookie,
+            Some(full_harness_put(bad_cmd, true, json!({}))),
+        )
+        .await?;
+        assert_eq!(put_bad.status, StatusCode::BAD_REQUEST);
+        let put_err = put_bad.body["error"].as_str().ok_or("error string")?;
+        assert!(put_err.contains("agy"), "unexpected error: {put_err}");
+        assert!(put_err.contains("omp"), "unexpected error: {put_err}");
+    }
+
+    // Reserved harness name "options" is rejected on POST.
+    let reserved = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({ "name": "options", "command": "agy" })),
+    )
+    .await?;
+    assert_eq!(reserved.status, StatusCode::BAD_REQUEST);
+
+    // Valid workdir inputs: ".", "", null -> stored as null; relative subpaths -> normalized.
+    for (idx, (raw_workdir, expected)) in [
+        (json!("."), Value::Null),
+        (json!(""), Value::Null),
+        (Value::Null, Value::Null),
+        (json!("sub/agent"), json!("sub/agent")),
+        (json!("./nested"), json!("nested")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("wd-ok-{idx}");
+        let post_ok = call(
+            &app,
+            "POST",
+            "/api/router/harnesses",
+            cookie,
+            Some(json!({
+                "name": name,
+                "command": "omp",
+                "workdir": raw_workdir,
+            })),
+        )
+        .await?;
+        assert_eq!(post_ok.status, StatusCode::CREATED);
+        assert_eq!(post_ok.body["workdir"], expected);
+
+        let mut put_body = full_harness_put("agy", true, json!({}));
+        put_body["workdir"] = raw_workdir;
+        let put_ok = call(
+            &app,
+            "PUT",
+            "/api/router/harnesses/constrained",
+            cookie,
+            Some(put_body),
+        )
+        .await?;
+        assert_eq!(put_ok.status, StatusCode::OK);
+        assert_eq!(put_ok.body["workdir"], expected);
+    }
+
+    // Invalid workdir inputs: absolute, traversal, NUL, regular file, and symlink escapes.
+    let mut bad_workdirs = vec![
+        "/etc",
+        "../outside",
+        "sub/../../outside",
+        "sub\0bad",
+        "regular-file",
+    ];
+    #[cfg(unix)]
+    bad_workdirs.extend(["escape_link", "escape_link/child"]);
+
+    for bad_wd in bad_workdirs {
+        let post_bad = call(
+            &app,
+            "POST",
+            "/api/router/harnesses",
+            cookie,
+            Some(json!({
+                "name": "wd-bad",
+                "command": "agy",
+                "workdir": bad_wd,
+            })),
+        )
+        .await?;
+        assert_eq!(
+            post_bad.status,
+            StatusCode::BAD_REQUEST,
+            "expected POST 400 for workdir {bad_wd:?}, got {}",
+            post_bad.body
+        );
+
+        let mut put_body = full_harness_put("agy", true, json!({}));
+        put_body["workdir"] = json!(bad_wd);
+        let put_bad = call(
+            &app,
+            "PUT",
+            "/api/router/harnesses/constrained",
+            cookie,
+            Some(put_body),
+        )
+        .await?;
+        assert_eq!(
+            put_bad.status,
+            StatusCode::BAD_REQUEST,
+            "expected PUT 400 for workdir {bad_wd:?}, got {}",
+            put_bad.body
+        );
+    }
 
     Ok(())
 }

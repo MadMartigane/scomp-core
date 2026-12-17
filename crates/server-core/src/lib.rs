@@ -6,7 +6,7 @@ mod mcp;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,10 +101,22 @@ async fn await_task(task: ServerTask) {
 /// Everything both transports share: store, harness, internal MCP server.
 struct Core {
     store: Store,
+    base_workdir: PathBuf,
     harness: Arc<dyn Harness>,
     server: AssistantServer,
     internal_task: ServerTask,
     cancel: CancellationToken,
+}
+
+fn resolve_harness_workdir(base_workdir: &Path, raw: Option<&str>) -> Result<PathBuf, RunError> {
+    let (_, resolved) =
+        scomp_admin_api::resolve_jailed_workdir(base_workdir, raw).map_err(|err| {
+            ConfigError::Invalid {
+                name: "harness.workdir".to_owned(),
+                message: err.to_string(),
+            }
+        })?;
+    Ok(resolved)
 }
 
 async fn setup(config: &Config) -> Result<Core, RunError> {
@@ -146,11 +158,7 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         }
         .into());
     }
-    let harness_workdir = harness_record
-        .workdir
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or(workdir);
+    let harness_workdir = resolve_harness_workdir(&workdir, harness_record.workdir.as_deref())?;
     let harness_timeout = Duration::from_secs(
         harness_record
             .turn_timeout_secs
@@ -183,6 +191,7 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
     );
     Ok(Core {
         store,
+        base_workdir: workdir,
         harness,
         server,
         internal_task: task,
@@ -224,7 +233,11 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let mcp_listener = TcpListener::bind(http.bind).await?;
     let mcp_addr = mcp_listener.local_addr()?;
 
-    let admin_router = scomp_admin_api::router(AdminState::new(core.store, admin.password_hash)?);
+    let admin_router = scomp_admin_api::router(AdminState::new(
+        core.store,
+        admin.password_hash,
+        core.base_workdir,
+    )?);
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
 
@@ -797,6 +810,74 @@ has_password=true
                 Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
                     if name == "admin.password_hash"
             ));
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("scomp-core-{prefix}-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_harness_workdir_enforces_jail() {
+        let root = TempDirGuard::new("workdir-jail");
+        let base = root.path().join("base");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(base.join("sub/agent")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canonical_base = base.canonicalize().unwrap();
+
+        assert_eq!(
+            resolve_harness_workdir(&base, None).unwrap(),
+            canonical_base
+        );
+        assert_eq!(
+            resolve_harness_workdir(&base, Some(".")).unwrap(),
+            canonical_base
+        );
+        assert_eq!(
+            resolve_harness_workdir(&base, Some("sub/agent")).unwrap(),
+            canonical_base.join("sub/agent")
+        );
+
+        for invalid in ["/etc", "../outside"] {
+            assert!(matches!(
+                resolve_harness_workdir(&base, Some(invalid)),
+                Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
+                    if name == "harness.workdir"
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            let link = base.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            for escape in ["escape_link", "escape_link/nonexistent"] {
+                assert!(matches!(
+                    resolve_harness_workdir(&base, Some(escape)),
+                    Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
+                        if name == "harness.workdir"
+                ));
+            }
         }
     }
 }

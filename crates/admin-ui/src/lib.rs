@@ -210,21 +210,86 @@ pub(crate) fn input_value(id: &str) -> Result<String, JsValue> {
         .ok_or_else(|| JsValue::from_str(&format!("missing input #{id}")))
 }
 
+fn help_element_id(field_id: &str) -> String {
+    format!("{field_id}-help")
+}
+
+fn help_toggle_aria_label(label_text: &str) -> String {
+    format!("Toggle help for {label_text}")
+}
+
+fn toggle_field_help(toggle: &Element, help: &Element) -> Result<(), JsValue> {
+    if help.has_attribute("hidden") {
+        help.remove_attribute("hidden")?;
+        toggle.set_attribute("aria-expanded", "true")?;
+    } else {
+        help.set_attribute("hidden", "")?;
+        toggle.set_attribute("aria-expanded", "false")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn append_field_header(
+    wrapper: &Element,
+    id: &str,
+    label_text: &str,
+    for_control: bool,
+    help_text: Option<&str>,
+) -> Result<(), JsValue> {
+    let label = if for_control {
+        let el = element_with_class("label", "field-label", Some(label_text))?;
+        el.set_attribute("for", id)?;
+        el
+    } else {
+        element_with_class("span", "field-label", Some(label_text))?
+    };
+
+    let Some(help) = help_text else {
+        return append(wrapper, &label);
+    };
+
+    let help_id = help_element_id(id);
+    let header = element_with_class("div", "field-header", None)?;
+    let toggle = element_with_class("button", "field-help-toggle", None)?;
+    toggle.set_attribute("type", "button")?;
+    toggle.set_attribute("aria-expanded", "false")?;
+    toggle.set_attribute("aria-controls", &help_id)?;
+    toggle.set_attribute("aria-label", &help_toggle_aria_label(label_text))?;
+    let icon = element_with_class("span", "field-help-icon", None)?;
+    icon.set_attribute("aria-hidden", "true")?;
+    append(&toggle, &icon)?;
+    append(&header, &toggle)?;
+    append(&header, &label)?;
+
+    let help_el = element_with_class("p", "field-help", Some(help))?;
+    help_el.set_id(&help_id);
+    help_el.set_attribute("hidden", "")?;
+
+    let toggle_ref = toggle.clone();
+    let help_ref = help_el.clone();
+    on_click(&toggle, move || {
+        report(toggle_field_help(&toggle_ref, &help_ref));
+    })?;
+
+    append(wrapper, &header)?;
+    append(wrapper, &help_el)?;
+    Ok(())
+}
+
 pub(crate) fn form_field(
     id: &str,
     kind: &str,
     label_text: &str,
     required: bool,
+    help_text: Option<&str>,
 ) -> Result<(Element, Element), JsValue> {
     let wrapper = element_with_class("div", "field", None)?;
-    let label = element_with_class("label", "field-label", Some(label_text))?;
-    label.set_attribute("for", id)?;
+    append_field_header(&wrapper, id, label_text, true, help_text)?;
     let field_input = input(id, kind)?;
     field_input.set_class_name("input");
     if required {
         field_input.set_attribute("required", "")?;
     }
-    append(&wrapper, &label)?;
     append(&wrapper, &field_input)?;
     Ok((wrapper, field_input))
 }
@@ -351,7 +416,8 @@ fn render_login() -> Result<(), JsValue> {
     )?;
 
     let form = element_with_class("form", "stack-form", None)?;
-    let (password_field, password_input) = form_field("password", "password", "Password", true)?;
+    let (password_field, password_input) =
+        form_field("password", "password", "Password", true, None)?;
     password_input.set_attribute("autocomplete", "current-password")?;
     let submit = submit_button("Sign in", "btn btn--primary btn--block")?;
     append(&form, &password_field)?;
@@ -487,7 +553,15 @@ fn tokens_section(parent: &Element) -> Result<TokensView, JsValue> {
     let created = section(parent, "API tokens")?;
 
     let form = element_with_class("form", "inline-form", None)?;
-    let (name_field, name_input) = form_field("token-name", "text", "Name", true)?;
+    let (name_field, name_input) = form_field(
+        "token-name",
+        "text",
+        "Name",
+        true,
+        Some(
+            "Human-readable label identifying which MCP client or integration uses this bearer token (1–64 characters).",
+        ),
+    )?;
     name_input.set_attribute("placeholder", "e.g. mcp-client")?;
     name_input.set_attribute("maxlength", "64")?;
     let create = submit_button("Create token", "btn btn--primary")?;
@@ -726,5 +800,11 @@ mod tests {
             without_error.error_message(),
             "Request failed (500): unexpected response"
         );
+    }
+
+    #[test]
+    fn help_id_and_aria_label_match_expected_format() {
+        assert_eq!(help_element_id("token-name"), "token-name-help");
+        assert_eq!(help_toggle_aria_label("Name"), "Toggle help for Name");
     }
 }
