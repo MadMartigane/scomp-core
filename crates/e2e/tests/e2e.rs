@@ -227,7 +227,7 @@ fn session_id_of(answer: &str, resumed: bool) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stdio_lists_only_ask_assistant_and_resumes() {
+async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
     within(async {
         let env = TestEnv::new(60, "reject", &[]);
         let mut command = tokio::process::Command::new(SCOMP_CORE);
@@ -239,8 +239,55 @@ async fn stdio_lists_only_ask_assistant_and_resumes() {
         }
         let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
         let tools = client.list_all_tools().await.unwrap();
-        let names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        assert_eq!(names, ["ask_assistant"]);
+        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "ask_assistant",
+                "memory_delete",
+                "memory_get",
+                "memory_list",
+                "memory_set",
+            ]
+        );
+
+        // Direct MCP memory procedures work without going through ask_assistant.
+        let mut set_args = serde_json::Map::new();
+        set_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
+        set_args.insert("content".to_owned(), serde_json::json!("en"));
+        let set_res = client
+            .call_tool(CallToolRequestParams::new("memory_set").with_arguments(set_args))
+            .await
+            .unwrap();
+        assert_ne!(set_res.is_error, Some(true));
+
+        let mut get_args = serde_json::Map::new();
+        get_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
+        let get_res = client
+            .call_tool(CallToolRequestParams::new("memory_get").with_arguments(get_args))
+            .await
+            .unwrap();
+        assert_ne!(get_res.is_error, Some(true));
+        let get_json = get_res.structured_content.unwrap();
+        assert_eq!(get_json["content"], "en");
+
+        let list_res = client
+            .call_tool(CallToolRequestParams::new("memory_list"))
+            .await
+            .unwrap();
+        assert_ne!(list_res.is_error, Some(true));
+        let list_json = list_res.structured_content.unwrap();
+        assert_eq!(list_json["entries"][0]["key"], "prefs/lang");
+
+        let mut del_args = serde_json::Map::new();
+        del_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
+        let del_res = client
+            .call_tool(CallToolRequestParams::new("memory_delete").with_arguments(del_args))
+            .await
+            .unwrap();
+        assert_ne!(del_res.is_error, Some(true));
+        assert_eq!(del_res.structured_content.unwrap()["deleted"], true);
 
         let (answer, id) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(answer, "echo: hello");
@@ -293,6 +340,105 @@ async fn http_answers_with_progress() {
         let (answer, _) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(answer, "echo: hello");
         assert!(progress.count() >= 1);
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_memory_tools_crud_and_validation() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let call_tool = |name: &'static str, args: serde_json::Value| {
+            let params =
+                CallToolRequestParams::new(name).with_arguments(args.as_object().cloned().unwrap());
+            client.call_tool(params)
+        };
+
+        // memory_set with multiple prefixes
+        for (key, content) in [("alpha/1", "a1"), ("alpha/2", "a2"), ("beta/1", "b1")] {
+            let res = call_tool(
+                "memory_set",
+                serde_json::json!({ "key": key, "content": content }),
+            )
+            .await
+            .unwrap();
+            assert_ne!(res.is_error, Some(true), "memory_set {key} failed: {res:?}");
+            let body = res.structured_content.unwrap();
+            assert_eq!(body["key"], key);
+            assert_eq!(body["content"], content);
+            assert_eq!(body["sector_id"], "global");
+        }
+
+        // memory_get existing key
+        let got = call_tool("memory_get", serde_json::json!({ "key": "alpha/1" }))
+            .await
+            .unwrap();
+        assert_ne!(got.is_error, Some(true));
+        assert_eq!(got.structured_content.unwrap()["content"], "a1");
+
+        // memory_list full
+        let all = client
+            .call_tool(CallToolRequestParams::new("memory_list"))
+            .await
+            .unwrap();
+        assert_ne!(all.is_error, Some(true));
+        let all_keys: Vec<_> = all.structured_content.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(all_keys, ["alpha/1", "alpha/2", "beta/1"]);
+
+        // memory_list with prefix filter
+        let filtered = call_tool("memory_list", serde_json::json!({ "prefix": "alpha/" }))
+            .await
+            .unwrap();
+        assert_ne!(filtered.is_error, Some(true));
+        let filtered_keys: Vec<_> = filtered.structured_content.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(filtered_keys, ["alpha/1", "alpha/2"]);
+
+        // memory_delete existing -> deleted: true, missing -> deleted: false
+        let del_existing = call_tool("memory_delete", serde_json::json!({ "key": "alpha/1" }))
+            .await
+            .unwrap();
+        assert_ne!(del_existing.is_error, Some(true));
+        assert_eq!(del_existing.structured_content.unwrap()["deleted"], true);
+
+        let del_missing = call_tool("memory_delete", serde_json::json!({ "key": "alpha/1" }))
+            .await
+            .unwrap();
+        assert_ne!(del_missing.is_error, Some(true));
+        assert_eq!(del_missing.structured_content.unwrap()["deleted"], false);
+
+        // Negative cases: memory_get missing key -> is_error: Some(true)
+        let missing_get = call_tool("memory_get", serde_json::json!({ "key": "alpha/1" }))
+            .await
+            .unwrap();
+        assert_eq!(missing_get.is_error, Some(true));
+
+        // Negative cases: memory_set empty, whitespace, and >256-char key -> is_error: Some(true)
+        for bad_key in [String::new(), "   ".to_owned(), "k".repeat(257)] {
+            let bad_set = call_tool(
+                "memory_set",
+                serde_json::json!({ "key": bad_key, "content": "v" }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bad_set.is_error, Some(true));
+        }
+
         let _ = client.cancel().await;
         running.shutdown().await;
     })

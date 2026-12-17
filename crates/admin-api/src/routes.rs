@@ -41,6 +41,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, message)
     }
 
+    pub(crate) fn forbidden(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
     pub(crate) fn internal(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
@@ -52,6 +56,7 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound(message) => Self::not_found(message),
             StoreError::InvalidInput(message) => Self::bad_request(message),
             StoreError::Conflict(message) => Self::conflict(message),
+            StoreError::Forbidden(message) => Self::forbidden(message),
             other => {
                 tracing::error!(%other, "store operation failed");
                 Self::internal("internal error")
