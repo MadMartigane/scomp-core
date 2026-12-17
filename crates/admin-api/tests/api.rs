@@ -1580,6 +1580,29 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     assert_eq!(created_user.status, StatusCode::CREATED);
     assert_eq!(created_user.body["origin"], "user");
 
+    // Clients cannot forge `"origin": "system"` on POST or PUT (rejected with 422).
+    let forged_post = call(
+        &app,
+        "POST",
+        "/api/router/rules",
+        Some(&cookie),
+        Some(json!({ "id": "forged-sys", "origin": "system", "position": 2, "target_harness": "h-sys" })),
+    )
+    .await?;
+    assert_eq!(forged_post.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let mut forged_put_body = full_rule_put(2, "h-sys", json!([]));
+    forged_put_body["origin"] = json!("system");
+    let forged_put = call(
+        &app,
+        "PUT",
+        "/api/router/rules/user-proc",
+        Some(&cookie),
+        Some(forged_put_body),
+    )
+    .await?;
+    assert_eq!(forged_put.status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // Both rules are readable via GET /api/router/rules and GET /api/router/rules/{id}.
     let list = call(&app, "GET", "/api/router/rules", Some(&cookie), None).await?;
     assert_eq!(list.status, StatusCode::OK);
@@ -1630,6 +1653,20 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     )
     .await?;
     assert_eq!(del_sys.status, StatusCode::FORBIDDEN);
+
+    // Verify the system rule remained completely unchanged after rejected PUT/DELETE.
+    let after_sys = call(
+        &app,
+        "GET",
+        "/api/router/rules/sys-proc",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(after_sys.status, StatusCode::OK);
+    assert_eq!(after_sys.body["origin"], "system");
+    assert_eq!(after_sys.body["position"], 0);
+    assert_eq!(after_sys.body["match_domains"], json!(["memory"]));
 
     // Deleting the personal rule succeeds.
     let del_user = call(

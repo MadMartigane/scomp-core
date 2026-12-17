@@ -6,7 +6,8 @@ use scomp_storage::{GLOBAL_SECTOR, Store};
 use tokio::sync::broadcast;
 
 use super::{
-    ASK_TIMEOUT, ScenarioContext, ScenarioOutcome, ask_turn, is_conversation_id, step, with_sandbox,
+    ASK_TIMEOUT, EXPECTED_MCP_TOOLS, ScenarioContext, ScenarioOutcome, ask_turn,
+    is_conversation_id, sorted_tool_names, step, with_sandbox,
 };
 use crate::mcp_client::{McpEndpoint, ProgressRelay, ask_with_client, connect};
 use crate::model::{PermissionPolicy, SandboxOptions, TargetMode, WorkbenchError, WorkbenchEvent};
@@ -205,16 +206,8 @@ async fn verify_stdio_session(
             .list_all_tools()
             .await
             .map_err(|err| WorkbenchError::Mcp(format!("stdio tools/list failed: {err}")))?;
-        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        names.sort_unstable();
-        let tools_ok = names
-            == [
-                "ask_assistant",
-                "memory_delete",
-                "memory_get",
-                "memory_list",
-                "memory_set",
-            ];
+        let names = sorted_tool_names(tools.iter().map(|t| t.name.as_ref()));
+        let tools_ok = names == EXPECTED_MCP_TOOLS;
         steps.push(step(
             "Stdio tools/list",
             tools_ok,

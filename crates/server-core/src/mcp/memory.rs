@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware::from_fn_with_state;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{schemars, tool, tool_router};
+use rmcp::{schemars, tool, tool_handler};
 use scomp_storage::{GLOBAL_SECTOR, MemoryEntry, Store, StoreError, hash_secret, random_hex};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -24,37 +25,43 @@ pub(crate) struct MemoryServer {
     store: Store,
 }
 
+impl AsRef<Store> for MemoryServer {
+    fn as_ref(&self) -> &Store {
+        &self.store
+    }
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct KeyInput {
+struct KeyInput {
     /// Memory key.
-    pub(crate) key: String,
+    key: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct SetInput {
+struct SetInput {
     /// Memory key, 1 to 256 characters.
-    pub(crate) key: String,
+    key: String,
     /// Content stored under the key.
-    pub(crate) content: String,
+    content: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct ListInput {
+struct ListInput {
     /// Only keys starting with this prefix are listed.
-    pub(crate) prefix: Option<String>,
+    prefix: Option<String>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct MemoryRecord {
-    pub(crate) sector_id: String,
-    pub(crate) key: String,
-    pub(crate) content: String,
-    pub(crate) created_at: String,
-    pub(crate) updated_at: String,
+struct MemoryRecord {
+    sector_id: String,
+    key: String,
+    content: String,
+    created_at: String,
+    updated_at: String,
 }
 
 impl From<MemoryEntry> for MemoryRecord {
@@ -71,57 +78,63 @@ impl From<MemoryEntry> for MemoryRecord {
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct MemoryKey {
-    pub(crate) key: String,
-    pub(crate) updated_at: String,
+struct MemoryKey {
+    key: String,
+    updated_at: String,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct MemoryKeys {
-    pub(crate) entries: Vec<MemoryKey>,
+struct MemoryKeys {
+    entries: Vec<MemoryKey>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub(crate) struct MemoryDeleted {
-    pub(crate) deleted: bool,
+struct MemoryDeleted {
+    deleted: bool,
 }
 
 fn storage_error(error: StoreError) -> String {
     format!("storage error: {error}")
 }
 
-pub(crate) fn exec_memory_get(
-    store: &Store,
-    input: KeyInput,
+#[tool(description = "Read one entry of the shared global memory by key.")]
+fn memory_get<S: AsRef<Store>>(
+    service: &S,
+    Parameters(input): Parameters<KeyInput>,
 ) -> Result<Json<MemoryRecord>, String> {
-    store
+    service
+        .as_ref()
         .memory_get(GLOBAL_SECTOR, &input.key)
         .map_err(storage_error)?
         .map(|entry| Json(entry.into()))
         .ok_or_else(|| format!("no memory entry for key {}", input.key))
 }
 
-pub(crate) fn exec_memory_set(
-    store: &Store,
-    input: SetInput,
+#[tool(description = "Create or update one entry of the shared global memory.")]
+fn memory_set<S: AsRef<Store>>(
+    service: &S,
+    Parameters(input): Parameters<SetInput>,
 ) -> Result<Json<MemoryRecord>, String> {
     let key_length = input.key.trim().chars().count();
     if key_length == 0 || input.key.chars().count() > MAX_KEY_CHARS {
         return Err(format!("key must be 1 to {MAX_KEY_CHARS} characters"));
     }
-    store
+    service
+        .as_ref()
         .memory_set(GLOBAL_SECTOR, &input.key, &input.content)
         .map(|entry| Json(entry.into()))
         .map_err(storage_error)
 }
 
-pub(crate) fn exec_memory_list(
-    store: &Store,
-    input: ListInput,
+#[tool(description = "List the keys of the shared global memory, optionally by prefix.")]
+fn memory_list<S: AsRef<Store>>(
+    service: &S,
+    Parameters(input): Parameters<ListInput>,
 ) -> Result<Json<MemoryKeys>, String> {
-    let entries = store
+    let entries = service
+        .as_ref()
         .memory_list(GLOBAL_SECTOR, input.prefix.as_deref())
         .map_err(storage_error)?
         .into_iter()
@@ -133,14 +146,24 @@ pub(crate) fn exec_memory_list(
     Ok(Json(MemoryKeys { entries }))
 }
 
-pub(crate) fn exec_memory_delete(
-    store: &Store,
-    input: KeyInput,
+#[tool(description = "Delete one entry of the shared global memory by key.")]
+fn memory_delete<S: AsRef<Store>>(
+    service: &S,
+    Parameters(input): Parameters<KeyInput>,
 ) -> Result<Json<MemoryDeleted>, String> {
-    store
+    service
+        .as_ref()
         .memory_delete(GLOBAL_SECTOR, &input.key)
         .map(|deleted| Json(MemoryDeleted { deleted }))
         .map_err(storage_error)
+}
+
+pub(crate) fn tool_router<S: AsRef<Store> + Send + Sync + 'static>() -> ToolRouter<S> {
+    ToolRouter::new()
+        .with_route((memory_get_tool_attr(), memory_get::<S>))
+        .with_route((memory_set_tool_attr(), memory_set::<S>))
+        .with_route((memory_list_tool_attr(), memory_list::<S>))
+        .with_route((memory_delete_tool_attr(), memory_delete::<S>))
 }
 
 impl MemoryServer {
@@ -149,40 +172,8 @@ impl MemoryServer {
     }
 }
 
-#[tool_router(server_handler)]
-impl MemoryServer {
-    #[tool(description = "Read one entry of the shared global memory by key.")]
-    async fn memory_get(
-        &self,
-        Parameters(input): Parameters<KeyInput>,
-    ) -> Result<Json<MemoryRecord>, String> {
-        exec_memory_get(&self.store, input)
-    }
-
-    #[tool(description = "Create or update one entry of the shared global memory.")]
-    async fn memory_set(
-        &self,
-        Parameters(input): Parameters<SetInput>,
-    ) -> Result<Json<MemoryRecord>, String> {
-        exec_memory_set(&self.store, input)
-    }
-
-    #[tool(description = "List the keys of the shared global memory, optionally by prefix.")]
-    async fn memory_list(
-        &self,
-        Parameters(input): Parameters<ListInput>,
-    ) -> Result<Json<MemoryKeys>, String> {
-        exec_memory_list(&self.store, input)
-    }
-
-    #[tool(description = "Delete one entry of the shared global memory by key.")]
-    async fn memory_delete(
-        &self,
-        Parameters(input): Parameters<KeyInput>,
-    ) -> Result<Json<MemoryDeleted>, String> {
-        exec_memory_delete(&self.store, input)
-    }
-}
+#[tool_handler(router = tool_router::<Self>())]
+impl rmcp::ServerHandler for MemoryServer {}
 
 /// A running internal memory server, reachable only on loopback with `token`.
 pub(crate) struct InternalMcp {
@@ -228,87 +219,95 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    #[tokio::test]
-    async fn memory_crud_and_prefix_listing() -> TestResult {
+    #[test]
+    fn memory_crud_and_prefix_listing() -> TestResult {
         let server = MemoryServer::new(Store::open_in_memory()?);
 
-        let created = server
-            .memory_set(Parameters(SetInput {
+        let created = memory_set(
+            &server,
+            Parameters(SetInput {
                 key: "beta/1".to_owned(),
                 content: "b1".to_owned(),
-            }))
-            .await?;
+            }),
+        )?;
         assert_eq!(created.0.sector_id, GLOBAL_SECTOR);
         assert_eq!(created.0.key, "beta/1");
         assert_eq!(created.0.content, "b1");
 
-        server
-            .memory_set(Parameters(SetInput {
+        memory_set(
+            &server,
+            Parameters(SetInput {
                 key: "alpha/2".to_owned(),
                 content: "a2".to_owned(),
-            }))
-            .await?;
-        server
-            .memory_set(Parameters(SetInput {
+            }),
+        )?;
+        memory_set(
+            &server,
+            Parameters(SetInput {
                 key: "alpha/1".to_owned(),
                 content: "a1".to_owned(),
-            }))
-            .await?;
-        server
-            .memory_set(Parameters(SetInput {
+            }),
+        )?;
+        memory_set(
+            &server,
+            Parameters(SetInput {
                 key: "a%literal".to_owned(),
                 content: "pct".to_owned(),
-            }))
-            .await?;
+            }),
+        )?;
 
-        let got = server
-            .memory_get(Parameters(KeyInput {
+        let got = memory_get(
+            &server,
+            Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
-            }))
-            .await?;
+            }),
+        )?;
         assert_eq!(got.0.content, "a1");
 
-        let all = server
-            .memory_list(Parameters(ListInput { prefix: None }))
-            .await?;
+        let all = memory_list(&server, Parameters(ListInput { prefix: None }))?;
         let all_keys: Vec<&str> = all.0.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(all_keys, ["a%literal", "alpha/1", "alpha/2", "beta/1"]);
 
-        let alpha = server
-            .memory_list(Parameters(ListInput {
+        let alpha = memory_list(
+            &server,
+            Parameters(ListInput {
                 prefix: Some("alpha/".to_owned()),
-            }))
-            .await?;
+            }),
+        )?;
         let alpha_keys: Vec<&str> = alpha.0.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(alpha_keys, ["alpha/1", "alpha/2"]);
 
-        let literal = server
-            .memory_list(Parameters(ListInput {
+        let literal = memory_list(
+            &server,
+            Parameters(ListInput {
                 prefix: Some("a%".to_owned()),
-            }))
-            .await?;
+            }),
+        )?;
         let literal_keys: Vec<&str> = literal.0.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(literal_keys, ["a%literal"]);
 
-        let first_del = server
-            .memory_delete(Parameters(KeyInput {
+        let first_del = memory_delete(
+            &server,
+            Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
-            }))
-            .await?;
+            }),
+        )?;
         assert!(first_del.0.deleted);
 
-        let second_del = server
-            .memory_delete(Parameters(KeyInput {
+        let second_del = memory_delete(
+            &server,
+            Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
-            }))
-            .await?;
+            }),
+        )?;
         assert!(!second_del.0.deleted);
 
-        let missing = server
-            .memory_get(Parameters(KeyInput {
+        let missing = memory_get(
+            &server,
+            Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
-            }))
-            .await;
+            }),
+        );
         assert!(matches!(
             missing,
             Err(ref msg) if msg == "no memory entry for key alpha/1"
@@ -316,17 +315,18 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn memory_set_validates_key_length() -> TestResult {
+    #[test]
+    fn memory_set_validates_key_length() -> TestResult {
         let server = MemoryServer::new(Store::open_in_memory()?);
 
         for invalid_key in ["".to_owned(), "   ".to_owned(), "x".repeat(257)] {
-            let result = server
-                .memory_set(Parameters(SetInput {
+            let result = memory_set(
+                &server,
+                Parameters(SetInput {
                     key: invalid_key,
                     content: "val".to_owned(),
-                }))
-                .await;
+                }),
+            );
             assert!(matches!(
                 result,
                 Err(ref msg) if msg == "key must be 1 to 256 characters"
@@ -334,12 +334,13 @@ mod tests {
         }
 
         let max_key = "k".repeat(256);
-        let accepted = server
-            .memory_set(Parameters(SetInput {
+        let accepted = memory_set(
+            &server,
+            Parameters(SetInput {
                 key: max_key.clone(),
                 content: "ok".to_owned(),
-            }))
-            .await?;
+            }),
+        )?;
         assert_eq!(accepted.0.key, max_key);
         Ok(())
     }

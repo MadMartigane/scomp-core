@@ -3,8 +3,8 @@
 use tokio::sync::broadcast;
 
 use super::{
-    ASK_TIMEOUT, ScenarioContext, ScenarioOutcome, ask_turn, is_conversation_id, step,
-    with_http_target, with_sandbox,
+    ASK_TIMEOUT, EXPECTED_MCP_TOOLS, ScenarioContext, ScenarioOutcome, ask_turn,
+    is_conversation_id, sorted_tool_names, step, with_http_target, with_sandbox,
 };
 use crate::mcp_client::{McpEndpoint, list_tools, probe_http_auth};
 use crate::model::{
@@ -23,21 +23,13 @@ pub(super) async fn run_tools_contract(ctx: &ScenarioContext) -> ScenarioOutcome
 async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> ScenarioOutcome {
     let endpoint = McpEndpoint::http(mcp_url, bearer_token);
     let tools = list_tools(&endpoint).await?;
-    let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-    names.sort_unstable();
-    let expected = [
-        "ask_assistant",
-        "memory_delete",
-        "memory_get",
-        "memory_list",
-        "memory_set",
-    ];
-    let passed = names == expected;
+    let names = sorted_tool_names(tools.iter().map(|t| t.name.as_str()));
+    let passed = names == EXPECTED_MCP_TOOLS;
     let detail = format!("advertised tools: {names:?}");
     let summary = if passed {
-        format!("tools/list returned exact contract {expected:?}")
+        format!("tools/list returned exact contract {EXPECTED_MCP_TOOLS:?}")
     } else {
-        format!("expected {expected:?}, got {names:?}")
+        format!("expected {EXPECTED_MCP_TOOLS:?}, got {names:?}")
     };
     Ok((summary, vec![step("Verify tools/list", passed, detail)]))
 }

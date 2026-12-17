@@ -15,6 +15,7 @@ use scomp_mcp_workbench::model::{
     WorkbenchError,
 };
 use scomp_mcp_workbench::sandbox::{SandboxManager, render_sandbox_toml};
+use scomp_mcp_workbench::scenarios::{EXPECTED_MCP_TOOLS, sorted_tool_names};
 use scomp_mcp_workbench::web::{AppState, router, serve_with_shutdown};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -216,18 +217,8 @@ async fn web_playground_sandbox_lifecycle_ask_progress_and_inspect() -> TestResu
             .error_for_status()?
             .json()
             .await?;
-        let mut tool_names: Vec<&str> = tools_resp.tools.iter().map(|t| t.name.as_str()).collect();
-        tool_names.sort_unstable();
-        assert_eq!(
-            tool_names,
-            vec![
-                "ask_assistant",
-                "memory_delete",
-                "memory_get",
-                "memory_list",
-                "memory_set",
-            ]
-        );
+        let tool_names = sorted_tool_names(tools_resp.tools.iter().map(|t| t.name.as_str()));
+        assert_eq!(tool_names, EXPECTED_MCP_TOOLS);
 
         // Subscribe to SSE /api/events before calling /api/mcp/ask.
         let mut sse_resp = client.get(format!("{base}/api/events")).send().await?;

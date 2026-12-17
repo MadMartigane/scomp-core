@@ -764,7 +764,7 @@ fn ensure_harness_exists_tx(conn: &Connection, name: &str) -> Result<(), StoreEr
     Ok(())
 }
 
-fn ensure_rule_mutable_tx(conn: &Connection, id: &str) -> Result<(), StoreError> {
+fn check_rule_mutable_tx(conn: &Connection, id: &str) -> Result<bool, StoreError> {
     let origin_raw: Option<String> = conn
         .query_row(
             "SELECT origin FROM router_rules WHERE id = ?1",
@@ -773,14 +773,14 @@ fn ensure_rule_mutable_tx(conn: &Connection, id: &str) -> Result<(), StoreError>
         )
         .optional()?;
     let Some(origin_raw) = origin_raw else {
-        return Err(StoreError::NotFound("routing rule not found".to_owned()));
+        return Ok(false);
     };
     if RuleOrigin::from_db(&origin_raw)? == RuleOrigin::System {
         return Err(StoreError::Forbidden(format!(
             "system routing rule '{id}' is read-only and cannot be modified or deleted"
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn validate_enabled_harness_tx(
@@ -1234,7 +1234,9 @@ impl Store {
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_rule_mutable_tx(&tx, id)?;
+            if !check_rule_mutable_tx(&tx, id)? {
+                return Err(StoreError::NotFound("routing rule not found".to_owned()));
+            }
             validate_rule_harnesses_tx(&tx, &input.target_harness, &input.fallback_harnesses)?;
             let updated = tx.query_row(
                 &format!(
@@ -1275,20 +1277,8 @@ impl Store {
     pub fn router_rule_delete(&self, id: &str) -> Result<bool, StoreError> {
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let origin_raw: Option<String> = tx
-                .query_row(
-                    "SELECT origin FROM router_rules WHERE id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(origin_raw) = origin_raw else {
+            if !check_rule_mutable_tx(&tx, id)? {
                 return Ok(false);
-            };
-            if RuleOrigin::from_db(&origin_raw)? == RuleOrigin::System {
-                return Err(StoreError::Forbidden(format!(
-                    "system routing rule '{id}' is read-only and cannot be modified or deleted"
-                )));
             }
             let deleted = tx.execute("DELETE FROM router_rules WHERE id = ?1", params![id])?;
             tx.commit()?;
