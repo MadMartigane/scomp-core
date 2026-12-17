@@ -12,8 +12,9 @@ use agent_client_protocol::v1::schema::{
     Implementation, InitializeRequest, LoadSessionRequest, McpServer, McpServerHttp,
     NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    StopReason, TextContent,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigValueId, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -47,6 +48,9 @@ pub struct AcpHarnessConfig {
     pub turn_timeout: Duration,
     pub permission_default: PermissionDefault,
     pub mcp_servers: Vec<HttpMcpServer>,
+    /// Optional ACP model ID applied via `session/set_config_option` whenever
+    /// a session is created, resumed, or loaded.
+    pub model: Option<String>,
 }
 
 struct Live {
@@ -214,6 +218,32 @@ impl AcpHarness {
             .collect()
     }
 
+    /// Applies the configured model via `session/set_config_option` when set.
+    async fn apply_model_option(
+        &self,
+        connection: &ConnectionTo<Agent>,
+        session_id: &SessionId,
+        config_options: Option<&[SessionConfigOption]>,
+    ) -> Result<(), HarnessError> {
+        let Some(model) = self.config.model.as_ref() else {
+            return Ok(());
+        };
+        let config_id = model_config_id(config_options);
+        connection
+            .send_request(SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                config_id,
+                SessionConfigOptionValue::ValueId {
+                    value: SessionConfigValueId::new(model.as_str()),
+                },
+            ))
+            .block_task()
+            .await
+            .map_err(protocol_error)?;
+        tracing::debug!(%session_id, %model, "applied ACP session model");
+        Ok(())
+    }
+
     /// Opens a new session, or resumes the given one when not live yet.
     async fn open_session(
         &self,
@@ -224,38 +254,40 @@ impl AcpHarness {
     ) -> Result<SessionId, HarnessError> {
         let mcp_servers = self.mcp_servers(capabilities);
         let workdir = self.config.workdir.clone();
-        let session_id = match requested {
+        let (session_id, config_options) = match requested {
             None => {
                 let response = connection
                     .send_request(NewSessionRequest::new(workdir).mcp_servers(mcp_servers))
                     .block_task()
                     .await
                     .map_err(protocol_error)?;
-                response.session_id
+                (response.session_id, response.config_options)
             }
             Some(id) if already_live => return Ok(id),
             Some(id) if capabilities.session_capabilities.resume.is_some() => {
-                connection
+                let response = connection
                     .send_request(
                         ResumeSessionRequest::new(id.clone(), workdir).mcp_servers(mcp_servers),
                     )
                     .block_task()
                     .await
                     .map_err(protocol_error)?;
-                id
+                (id, response.config_options)
             }
             Some(id) if capabilities.load_session => {
-                connection
+                let response = connection
                     .send_request(
                         LoadSessionRequest::new(id.clone(), workdir).mcp_servers(mcp_servers),
                     )
                     .block_task()
                     .await
                     .map_err(protocol_error)?;
-                id
+                (id, response.config_options)
             }
             Some(_) => return Err(HarnessError::ResumeUnsupported),
         };
+        self.apply_model_option(connection, &session_id, config_options.as_deref())
+            .await?;
         self.remember_session(&session_id).await;
         Ok(session_id)
     }
@@ -407,6 +439,14 @@ impl Drop for TurnGuard {
     }
 }
 
+fn model_config_id(config_options: Option<&[SessionConfigOption]>) -> SessionConfigId {
+    config_options
+        .into_iter()
+        .flatten()
+        .find(|opt| opt.category == Some(SessionConfigOptionCategory::Model))
+        .map_or_else(|| SessionConfigId::new("model"), |opt| opt.id.clone())
+}
+
 fn protocol_error(error: agent_client_protocol::Error) -> HarnessError {
     HarnessError::Protocol(error.to_string())
 }
@@ -526,5 +566,48 @@ mod tests {
         ];
         let outcome = choose_permission(&options, PermissionDefault::Allow);
         assert_eq!(selected_id(&outcome).as_deref(), Some("allow_once"));
+    }
+
+    fn select_option(
+        id: &str,
+        category: Option<SessionConfigOptionCategory>,
+    ) -> SessionConfigOption {
+        use agent_client_protocol::v1::schema::SessionConfigSelectOption;
+
+        let mut option = SessionConfigOption::select(
+            id.to_owned(),
+            id,
+            "default",
+            vec![SessionConfigSelectOption::new("default", "Default")],
+        );
+        option.category = category;
+        option
+    }
+
+    #[test]
+    fn model_config_id_prefers_model_category() {
+        let options = [
+            select_option("mode", Some(SessionConfigOptionCategory::Mode)),
+            select_option(
+                "thought_level",
+                Some(SessionConfigOptionCategory::ThoughtLevel),
+            ),
+            select_option("llm_model", Some(SessionConfigOptionCategory::Model)),
+        ];
+        assert_eq!(model_config_id(Some(&options)).0.as_ref(), "llm_model");
+    }
+
+    #[test]
+    fn model_config_id_falls_back_to_model() {
+        assert_eq!(model_config_id(None).0.as_ref(), "model");
+
+        let options = [
+            select_option("mode", Some(SessionConfigOptionCategory::Mode)),
+            select_option(
+                "thought_level",
+                Some(SessionConfigOptionCategory::ThoughtLevel),
+            ),
+        ];
+        assert_eq!(model_config_id(Some(&options)).0.as_ref(), "model");
     }
 }

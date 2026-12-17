@@ -129,6 +129,7 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         command: harness_config.command.clone(),
         args: harness_config.args.clone(),
         env: harness_config.env.clone(),
+        model: harness_config.model.clone(),
         workdir,
         turn_timeout: Duration::from_secs(config.assistant.turn_timeout_secs),
         permission_default: config.assistant.permission_default,
