@@ -10,7 +10,9 @@ use agent_client_protocol::v1::schema::{
     McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionId, SessionNotification, SessionResumeCapabilities, SessionUpdate, StopReason,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
     ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
@@ -23,6 +25,7 @@ use tokio::sync::Notify;
 struct FakeSession {
     mcp_servers: Vec<McpServer>,
     prompts: Vec<String>,
+    model: String,
     resumed: bool,
     cancelled: u32,
     cancel: Arc<Notify>,
@@ -33,11 +36,26 @@ impl FakeSession {
         Self {
             mcp_servers,
             prompts: Vec::new(),
+            model: "default-model".to_owned(),
             resumed,
             cancelled: 0,
             cancel: Arc::new(Notify::new()),
         }
     }
+}
+
+fn model_config_options(current: &str) -> Vec<SessionConfigOption> {
+    let mut option = SessionConfigOption::select(
+        "model",
+        "Model",
+        current.to_owned(),
+        vec![SessionConfigSelectOption::new(
+            current.to_owned(),
+            current.to_owned(),
+        )],
+    );
+    option.category = Some(SessionConfigOptionCategory::Model);
+    vec![option]
 }
 
 type Sessions = Arc<Mutex<HashMap<String, FakeSession>>>;
@@ -206,7 +224,7 @@ async fn run_prompt(
     question: String,
 ) -> Result<StopReason> {
     let key = session_id.to_string();
-    let (previous, resumed, cancelled, cancel, servers) = {
+    let (previous, resumed, cancelled, cancel, servers, model) = {
         let guard = lock(&sessions)?;
         let session = guard
             .get(&key)
@@ -217,10 +235,12 @@ async fn run_prompt(
             session.cancelled,
             Arc::clone(&session.cancel),
             session.mcp_servers.clone(),
+            session.model.clone(),
         )
     };
     let answer = match question.as_str() {
         "history" => format!("history: {}", previous.join(" | ")),
+        "model" => format!("model: {model}"),
         "session" => format!("session {key} resumed={resumed} cancelled={cancelled}"),
         "memory-roundtrip" => memory_roundtrip(servers)
             .await
@@ -293,6 +313,7 @@ async fn main() -> Result<()> {
     let new_sessions = Arc::clone(&sessions);
     let resume_sessions = Arc::clone(&sessions);
     let load_sessions = Arc::clone(&sessions);
+    let config_sessions = Arc::clone(&sessions);
     let cancel_sessions = Arc::clone(&sessions);
     let prompt_sessions = Arc::clone(&sessions);
 
@@ -329,9 +350,10 @@ async fn main() -> Result<()> {
                     *counter
                 };
                 let id = format!("fake-session-{}-{number}", std::process::id());
-                lock(&new_sessions)?
-                    .insert(id.clone(), FakeSession::new(request.mcp_servers, false));
-                responder.respond(NewSessionResponse::new(id))
+                let session = FakeSession::new(request.mcp_servers, false);
+                let options = model_config_options(&session.model);
+                lock(&new_sessions)?.insert(id.clone(), session);
+                responder.respond(NewSessionResponse::new(id).config_options(options))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -341,21 +363,39 @@ async fn main() -> Result<()> {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::method_not_found());
                 }
-                lock(&resume_sessions)?.insert(
-                    request.session_id.to_string(),
-                    FakeSession::new(request.mcp_servers, true),
-                );
-                responder.respond(ResumeSessionResponse::new())
+                let session = FakeSession::new(request.mcp_servers, true);
+                let options = model_config_options(&session.model);
+                lock(&resume_sessions)?.insert(request.session_id.to_string(), session);
+                responder.respond(ResumeSessionResponse::new().config_options(options))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: LoadSessionRequest, responder, _connection| {
-                lock(&load_sessions)?.insert(
-                    request.session_id.to_string(),
-                    FakeSession::new(request.mcp_servers, true),
-                );
-                responder.respond(LoadSessionResponse::new())
+                let session = FakeSession::new(request.mcp_servers, true);
+                let options = model_config_options(&session.model);
+                lock(&load_sessions)?.insert(request.session_id.to_string(), session);
+                responder.respond(LoadSessionResponse::new().config_options(options))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest, responder, _connection| {
+                let mut guard = lock(&config_sessions)?;
+                let Some(session) = guard.get_mut(&request.session_id.to_string()) else {
+                    return responder
+                        .respond_with_error(agent_client_protocol::Error::invalid_params());
+                };
+                match (request.config_id.0.as_ref(), request.value) {
+                    ("model", SessionConfigOptionValue::ValueId { value }) => {
+                        session.model = value.0.to_string();
+                        let options = model_config_options(&session.model);
+                        responder.respond(SetSessionConfigOptionResponse::new(options))
+                    }
+                    _ => {
+                        responder.respond_with_error(agent_client_protocol::Error::invalid_params())
+                    }
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )

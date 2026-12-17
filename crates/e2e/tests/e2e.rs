@@ -590,7 +590,7 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
     let missing_out = String::from_utf8(missing.stdout).unwrap();
     assert!(missing_out.contains("exists=false\n"), "{missing_out}");
     assert!(
-        missing_out.contains("default_harness=omp\n"),
+        missing_out.contains("default_harness=agy\n"),
         "{missing_out}"
     );
     assert!(
@@ -604,7 +604,7 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
             cfg_arg,
             "init",
             "--default-harness",
-            "agy",
+            "omp",
             "--http-bind",
             "127.0.0.1:9100",
             "--admin-bind",
@@ -623,7 +623,7 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
     assert!(shown.status.success());
     let shown_out = String::from_utf8(shown.stdout).unwrap();
     assert!(shown_out.contains("exists=true\n"), "{shown_out}");
-    assert!(shown_out.contains("default_harness=agy\n"), "{shown_out}");
+    assert!(shown_out.contains("default_harness=omp\n"), "{shown_out}");
     assert!(
         shown_out.contains("http_bind=127.0.0.1:9100\n"),
         "{shown_out}"
@@ -985,4 +985,75 @@ async fn admin_api_end_to_end_with_mcp() {
         running.shutdown().await;
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_model_is_applied_via_acp_config_option() {
+    within(async {
+        let env_with_model = TestEnv::new(60, "reject", &[]);
+        let mut toml = std::fs::read_to_string(env_with_model.config_path()).unwrap();
+        toml.push_str("model = \"gemini-4-hydrogen-medium\"\n");
+        std::fs::write(env_with_model.config_path(), toml).unwrap();
+
+        let running = start_serve(env_with_model.config()).await.unwrap();
+        let (_, secret) = env_with_model.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (answer, _) = answer_of(&ask(&client, "model", None).await);
+        assert_eq!(answer, "model: gemini-4-hydrogen-medium");
+        let _ = client.cancel().await;
+        running.shutdown().await;
+
+        let env_default = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env_default.config()).await.unwrap();
+        let (_, secret) = env_default.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (answer, _) = answer_of(&ask(&client, "model", None).await);
+        assert_eq!(answer, "model: default-model");
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[test]
+fn assistant_workspace_is_standalone_without_symlinks() {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let assistant_dir = workspace_root.join("assistant");
+    let skills_dir = assistant_dir.join(".agents/skills");
+    let skills_meta = std::fs::symlink_metadata(&skills_dir).unwrap();
+    assert!(
+        skills_meta.is_dir(),
+        "{} must be a directory",
+        skills_dir.display()
+    );
+    assert!(
+        !skills_meta.file_type().is_symlink(),
+        "{} must not be a symlink",
+        skills_dir.display()
+    );
+
+    let expected_files = [
+        "AGENTS.md",
+        ".agents/skills/scomp-memory/SKILL.md",
+        ".agents/skills/execute/SKILL.md",
+        ".agents/skills/spec-it/SKILL.md",
+        ".agents/skills/code-review/SKILL.md",
+        ".agents/agents/coder.md",
+        ".agents/agents/planner.md",
+        ".agents/agents/reviewer.md",
+    ];
+    for rel in expected_files {
+        let path = assistant_dir.join(rel);
+        let meta = std::fs::symlink_metadata(&path)
+            .unwrap_or_else(|err| panic!("missing {}: {err}", path.display()));
+        assert!(
+            meta.file_type().is_file(),
+            "{} must be a regular file",
+            path.display()
+        );
+    }
 }
