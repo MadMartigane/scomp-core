@@ -21,6 +21,23 @@ use crate::sandbox::{SandboxManager, require_fake_agent, resolve_external_mcp_ur
 pub(super) const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const BUSY_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Canonical sorted list of MCP tools advertised by `scomp-core`.
+pub const EXPECTED_MCP_TOOLS: [&str; 5] = [
+    "ask_assistant",
+    "memory_delete",
+    "memory_get",
+    "memory_list",
+    "memory_set",
+];
+
+/// Collects and sorts tool names for comparison against [`EXPECTED_MCP_TOOLS`].
+#[must_use]
+pub fn sorted_tool_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = names.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
 pub(super) type ScenarioOutcome = Result<(String, Vec<ScenarioStep>), WorkbenchError>;
 
 /// Execution context for running guided verification scenarios.

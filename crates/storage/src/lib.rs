@@ -19,7 +19,7 @@ pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,
     HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput,
     HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput, RouterConfigRecord,
-    RouterRuleInput, RouterRuleRecord, RouterStrategy,
+    RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
 pub use tokens::ApiToken;
 
@@ -31,6 +31,7 @@ const WAL_MODE: &str = "wal";
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_router_config.sql"),
+    include_str!("../migrations/0003_router_rule_origin.sql"),
 ];
 
 /// Errors raised by the storage layer.
@@ -57,6 +58,8 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("invalid stored data: {0}")]
     InvalidData(String),
 }
@@ -160,7 +163,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 2);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 3);
         Ok(())
     }
 
@@ -169,7 +172,78 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 2);
+        assert_eq!(Store::open(&path)?.schema_version()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v2_to_v3_backfills_existing_router_rules_as_user() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.execute_batch(MIGRATIONS[0])?;
+            conn.execute_batch(MIGRATIONS[1])?;
+            conn.pragma_update(None, "user_version", 2_u32)?;
+            conn.execute(
+                "INSERT INTO acp_harnesses (
+                     name, command, args_json, env_json, enabled, workdir,
+                     turn_timeout_secs, permission_default, cap_domains_json, cap_tags_json,
+                     cap_languages_json, cap_priority, cap_max_concurrent_sessions,
+                     hc_interval_secs, hc_failure_threshold, hc_cooldown_secs,
+                     created_at, updated_at
+                 ) VALUES (
+                     'h-v2', 'echo', '[]', '{}', 1, NULL,
+                     NULL, NULL, '[]', '[]',
+                     '[]', 0, NULL,
+                     30, 3, 60,
+                     '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z'
+                 )",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO router_rules (
+                     id, position, match_domains_json, match_keywords_json,
+                     match_mime_types_json, target_harness, fallback_harnesses_json,
+                     timeout_secs, permission_override, created_at, updated_at
+                 ) VALUES (
+                     'legacy-rule', 5, '[\"code\"]', '[]',
+                     '[]', 'h-v2', '[]',
+                     NULL, NULL, '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z'
+                 )",
+                [],
+            )?;
+        }
+
+        let store = Store::open(&path)?;
+        assert_eq!(store.schema_version()?, 3);
+
+        let migrated = store
+            .router_rule_get("legacy-rule")?
+            .ok_or("expected migrated legacy-rule")?;
+        assert_eq!(migrated.origin, RuleOrigin::User);
+        assert_eq!(migrated.position, 5);
+        assert_eq!(migrated.match_domains, vec!["code".to_owned()]);
+
+        let updated = store.router_rule_update(
+            "legacy-rule",
+            &RouterRuleInput {
+                position: 10,
+                match_domains: vec!["review".to_owned()],
+                match_keywords: vec![],
+                match_mime_types: vec![],
+                target_harness: "h-v2".to_owned(),
+                fallback_harnesses: vec![],
+                timeout_secs: None,
+                permission_override: None,
+            },
+        )?;
+        assert_eq!(updated.origin, RuleOrigin::User);
+        assert_eq!(updated.position, 10);
+
+        assert!(store.router_rule_delete("legacy-rule")?);
+        assert!(store.router_rule_get("legacy-rule")?.is_none());
         Ok(())
     }
 

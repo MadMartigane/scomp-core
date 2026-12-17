@@ -301,6 +301,7 @@ pub(super) async fn load_rules(view: &RulesView) -> Result<(), JsValue> {
         &view.table,
         &[
             "ID",
+            "Origin",
             "Pos",
             "Target",
             "Fallbacks",
@@ -314,6 +315,9 @@ pub(super) async fn load_rules(view: &RulesView) -> Result<(), JsValue> {
 
 fn rule_row(view: &RulesView, item: &Value) -> Result<TableRow, JsValue> {
     let id = field(item, "id");
+    let origin = field(item, "origin");
+    let is_system = origin == "system";
+    let origin_label = if is_system { "System" } else { "Personal" };
     let pos = field(item, "position");
     let target = field(item, "target_harness");
 
@@ -359,41 +363,47 @@ fn rule_row(view: &RulesView, item: &Value) -> Result<TableRow, JsValue> {
     };
 
     let actions = element_with_class("td", "table-actions", None)?;
-    let edit_btn = button("Edit", "btn btn--secondary btn--sm")?;
-    let edit_view = view.clone();
-    let edit_item = item.clone();
-    on_click(&edit_btn, move || {
-        populate_rule_form(&edit_view, &edit_item);
-    })?;
-    append(&actions, &edit_btn)?;
+    if is_system {
+        let ro_label = element_with_class("span", "muted", Some("Read-only"))?;
+        append(&actions, &ro_label)?;
+    } else {
+        let edit_btn = button("Edit", "btn btn--secondary btn--sm")?;
+        let edit_view = view.clone();
+        let edit_item = item.clone();
+        on_click(&edit_btn, move || {
+            populate_rule_form(&edit_view, &edit_item);
+        })?;
+        append(&actions, &edit_btn)?;
 
-    let delete_btn = button("Delete", "btn btn--danger btn--sm")?;
-    let del_view = view.clone();
-    let del_id = id.clone();
-    on_click(&delete_btn, move || {
-        let view = del_view.clone();
-        let path = format!("/api/router/rules/{del_id}");
-        let msg = format!("Deleted rule '{del_id}'.");
-        let del_id = del_id.clone();
-        spawn_local(async move {
-            report(
-                run_row_action(
-                    &view.status,
-                    "DELETE",
-                    &path,
-                    &msg,
-                    Some((&view.editing, &del_id)),
-                    || reset_rule_form(&view),
-                    || load_rules(&view),
-                )
-                .await,
-            );
-        });
-    })?;
-    append(&actions, &delete_btn)?;
+        let delete_btn = button("Delete", "btn btn--danger btn--sm")?;
+        let del_view = view.clone();
+        let del_id = id.clone();
+        on_click(&delete_btn, move || {
+            let view = del_view.clone();
+            let path = format!("/api/router/rules/{del_id}");
+            let msg = format!("Deleted rule '{del_id}'.");
+            let del_id = del_id.clone();
+            spawn_local(async move {
+                report(
+                    run_row_action(
+                        &view.status,
+                        "DELETE",
+                        &path,
+                        &msg,
+                        Some((&view.editing, &del_id)),
+                        || reset_rule_form(&view),
+                        || load_rules(&view),
+                    )
+                    .await,
+                );
+            });
+        })?;
+        append(&actions, &delete_btn)?;
+    }
 
     Ok(TableRow::new(vec![
         text_cell(&id)?,
+        text_cell(origin_label)?,
         text_cell(&pos)?,
         text_cell(&target)?,
         text_cell(&fallbacks_text)?,

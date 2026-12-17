@@ -1,11 +1,11 @@
-//! Public MCP server: the single `ask_assistant` tool.
+//! Public MCP server: `ask_assistant` and direct shared-memory system procedures.
 
 use std::sync::Arc;
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::ProgressNotificationParam;
 use rmcp::service::RequestContext;
-use rmcp::{RoleServer, schemars, tool, tool_router};
+use rmcp::{RoleServer, schemars, tool, tool_handler, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
 use scomp_storage::{Store, StoreError, random_hex};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,12 @@ pub(crate) struct AssistantServer {
     harness: Arc<dyn Harness>,
     harness_name: Arc<str>,
     store: Store,
+}
+
+impl AsRef<Store> for AssistantServer {
+    fn as_ref(&self) -> &Store {
+        &self.store
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -66,7 +72,7 @@ impl AssistantServer {
     }
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl AssistantServer {
     #[tool(
         description = "Ask the user's personal assistant an open question. The assistant uses its own skills, sub-agents and memory. Pass the returned conversation_id to continue the same conversation."
@@ -126,6 +132,9 @@ impl AssistantServer {
         }))
     }
 }
+
+#[tool_handler(router = (Self::tool_router() + crate::mcp::memory::tool_router()))]
+impl rmcp::ServerHandler for AssistantServer {}
 
 #[cfg(test)]
 mod tests {
