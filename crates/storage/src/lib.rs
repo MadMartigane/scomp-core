@@ -19,7 +19,7 @@ pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,
     HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput,
     HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput, RouterConfigRecord,
-    RouterRuleInput, RouterRuleRecord, RouterStrategy,
+    RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
 pub use tokens::ApiToken;
 
@@ -31,6 +31,7 @@ const WAL_MODE: &str = "wal";
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_router_config.sql"),
+    include_str!("../migrations/0003_router_rule_origin.sql"),
 ];
 
 /// Errors raised by the storage layer.
@@ -57,6 +58,8 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("invalid stored data: {0}")]
     InvalidData(String),
 }
@@ -160,7 +163,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 2);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 3);
         Ok(())
     }
 
@@ -169,7 +172,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 2);
+        assert_eq!(Store::open(&path)?.schema_version()?, 3);
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! Public MCP server: the single `ask_assistant` tool.
+//! Public MCP server: `ask_assistant` and direct shared-memory system procedures.
 
 use std::sync::Arc;
 
@@ -9,6 +9,11 @@ use rmcp::{RoleServer, schemars, tool, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
 use scomp_storage::{Store, StoreError, random_hex};
 use serde::{Deserialize, Serialize};
+
+use crate::mcp::memory::{
+    KeyInput, ListInput, MemoryDeleted, MemoryKeys, MemoryRecord, SetInput, exec_memory_delete,
+    exec_memory_get, exec_memory_list, exec_memory_set,
+};
 
 const CONVERSATION_ID_BYTES: usize = 16;
 
@@ -124,6 +129,38 @@ impl AssistantServer {
             answer: outcome.answer,
             conversation_id,
         }))
+    }
+
+    #[tool(description = "Read one entry of the shared global memory by key.")]
+    async fn memory_get(
+        &self,
+        Parameters(input): Parameters<KeyInput>,
+    ) -> Result<Json<MemoryRecord>, String> {
+        exec_memory_get(&self.store, input)
+    }
+
+    #[tool(description = "Create or update one entry of the shared global memory.")]
+    async fn memory_set(
+        &self,
+        Parameters(input): Parameters<SetInput>,
+    ) -> Result<Json<MemoryRecord>, String> {
+        exec_memory_set(&self.store, input)
+    }
+
+    #[tool(description = "List the keys of the shared global memory, optionally by prefix.")]
+    async fn memory_list(
+        &self,
+        Parameters(input): Parameters<ListInput>,
+    ) -> Result<Json<MemoryKeys>, String> {
+        exec_memory_list(&self.store, input)
+    }
+
+    #[tool(description = "Delete one entry of the shared global memory by key.")]
+    async fn memory_delete(
+        &self,
+        Parameters(input): Parameters<KeyInput>,
+    ) -> Result<Json<MemoryDeleted>, String> {
+        exec_memory_delete(&self.store, input)
     }
 }
 

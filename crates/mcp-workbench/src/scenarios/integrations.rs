@@ -205,8 +205,16 @@ async fn verify_stdio_session(
             .list_all_tools()
             .await
             .map_err(|err| WorkbenchError::Mcp(format!("stdio tools/list failed: {err}")))?;
-        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        let tools_ok = names == ["ask_assistant"];
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        names.sort_unstable();
+        let tools_ok = names
+            == [
+                "ask_assistant",
+                "memory_delete",
+                "memory_get",
+                "memory_list",
+                "memory_set",
+            ];
         steps.push(step(
             "Stdio tools/list",
             tools_ok,

@@ -998,8 +998,8 @@ async fn harness_env_redaction_and_write_only_preservation()
     let expected_initial_redacted = json!({
         "API_KEY": { "set": true },
         "LOG_LEVEL": { "set": true },
-        "REMOVE_ME": { "set": true }
-    });
+
+[647 more lines in file. Use offset=1001 to continue.]    });
     assert_eq!(created.body["env"], expected_initial_redacted);
     assert!(!created.body.to_string().contains("sk-live-secret"));
 
@@ -1531,6 +1531,116 @@ async fn router_rules_list_ordering_404_and_validation() -> Result<(), Box<dyn s
         .await?;
         assert_eq!(res.status, StatusCode::BAD_REQUEST);
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    let app = app(&store)?;
+    let cookie = login(&app).await?;
+
+    // Create a harness via API.
+    let res = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        Some(&cookie),
+        Some(json!({ "name": "h-sys", "command": "echo" })),
+    )
+    .await?;
+    assert_eq!(res.status, StatusCode::CREATED);
+
+    // Seed a system rule in storage and a personal rule via API.
+    store.router_rule_create_with_origin(
+        "sys-proc",
+        scomp_storage::RuleOrigin::System,
+        &scomp_storage::RouterRuleInput {
+            position: 0,
+            match_domains: vec!["memory".to_owned()],
+            match_keywords: vec![],
+            match_mime_types: vec![],
+            target_harness: "h-sys".to_owned(),
+            fallback_harnesses: vec![],
+            timeout_secs: None,
+            permission_override: None,
+        },
+    )?;
+
+    let created_user = call(
+        &app,
+        "POST",
+        "/api/router/rules",
+        Some(&cookie),
+        Some(json!({ "id": "user-proc", "position": 1, "target_harness": "h-sys" })),
+    )
+    .await?;
+    assert_eq!(created_user.status, StatusCode::CREATED);
+    assert_eq!(created_user.body["origin"], "user");
+
+    // Both rules are readable via GET /api/router/rules and GET /api/router/rules/{id}.
+    let list = call(&app, "GET", "/api/router/rules", Some(&cookie), None).await?;
+    assert_eq!(list.status, StatusCode::OK);
+    let rules = list.body.as_array().ok_or("expected array")?;
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["id"], "sys-proc");
+    assert_eq!(rules[0]["origin"], "system");
+    assert_eq!(rules[1]["id"], "user-proc");
+    assert_eq!(rules[1]["origin"], "user");
+
+    let get_sys = call(
+        &app,
+        "GET",
+        "/api/router/rules/sys-proc",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(get_sys.status, StatusCode::OK);
+    assert_eq!(get_sys.body["origin"], "system");
+
+    // Editing or deleting a system rule returns 403 Forbidden.
+    let put_sys = call(
+        &app,
+        "PUT",
+        "/api/router/rules/sys-proc",
+        Some(&cookie),
+        Some(json!({
+            "position": 10,
+            "match_domains": [],
+            "match_keywords": [],
+            "match_mime_types": [],
+            "target_harness": "h-sys",
+            "fallback_harnesses": [],
+            "timeout_secs": null,
+            "permission_override": null
+        })),
+    )
+    .await?;
+    assert_eq!(put_sys.status, StatusCode::FORBIDDEN);
+
+    let del_sys = call(
+        &app,
+        "DELETE",
+        "/api/router/rules/sys-proc",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(del_sys.status, StatusCode::FORBIDDEN);
+
+    // Deleting the personal rule succeeds.
+    let del_user = call(
+        &app,
+        "DELETE",
+        "/api/router/rules/user-proc",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(del_user.status, StatusCode::NO_CONTENT);
 
     Ok(())
 }

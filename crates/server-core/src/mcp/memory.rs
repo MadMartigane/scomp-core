@@ -26,35 +26,35 @@ pub(crate) struct MemoryServer {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct KeyInput {
+pub(crate) struct KeyInput {
     /// Memory key.
-    key: String,
+    pub(crate) key: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct SetInput {
+pub(crate) struct SetInput {
     /// Memory key, 1 to 256 characters.
-    key: String,
+    pub(crate) key: String,
     /// Content stored under the key.
-    content: String,
+    pub(crate) content: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct ListInput {
+pub(crate) struct ListInput {
     /// Only keys starting with this prefix are listed.
-    prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct MemoryRecord {
-    sector_id: String,
-    key: String,
-    content: String,
-    created_at: String,
-    updated_at: String,
+pub(crate) struct MemoryRecord {
+    pub(crate) sector_id: String,
+    pub(crate) key: String,
+    pub(crate) content: String,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
 }
 
 impl From<MemoryEntry> for MemoryRecord {
@@ -71,25 +71,76 @@ impl From<MemoryEntry> for MemoryRecord {
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct MemoryKey {
-    key: String,
-    updated_at: String,
+pub(crate) struct MemoryKey {
+    pub(crate) key: String,
+    pub(crate) updated_at: String,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct MemoryKeys {
-    entries: Vec<MemoryKey>,
+pub(crate) struct MemoryKeys {
+    pub(crate) entries: Vec<MemoryKey>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct MemoryDeleted {
-    deleted: bool,
+pub(crate) struct MemoryDeleted {
+    pub(crate) deleted: bool,
 }
 
 fn storage_error(error: StoreError) -> String {
     format!("storage error: {error}")
+}
+
+pub(crate) fn exec_memory_get(
+    store: &Store,
+    input: KeyInput,
+) -> Result<Json<MemoryRecord>, String> {
+    store
+        .memory_get(GLOBAL_SECTOR, &input.key)
+        .map_err(storage_error)?
+        .map(|entry| Json(entry.into()))
+        .ok_or_else(|| format!("no memory entry for key {}", input.key))
+}
+
+pub(crate) fn exec_memory_set(
+    store: &Store,
+    input: SetInput,
+) -> Result<Json<MemoryRecord>, String> {
+    let key_length = input.key.trim().chars().count();
+    if key_length == 0 || input.key.chars().count() > MAX_KEY_CHARS {
+        return Err(format!("key must be 1 to {MAX_KEY_CHARS} characters"));
+    }
+    store
+        .memory_set(GLOBAL_SECTOR, &input.key, &input.content)
+        .map(|entry| Json(entry.into()))
+        .map_err(storage_error)
+}
+
+pub(crate) fn exec_memory_list(
+    store: &Store,
+    input: ListInput,
+) -> Result<Json<MemoryKeys>, String> {
+    let entries = store
+        .memory_list(GLOBAL_SECTOR, input.prefix.as_deref())
+        .map_err(storage_error)?
+        .into_iter()
+        .map(|entry| MemoryKey {
+            key: entry.key,
+            updated_at: entry.updated_at,
+        })
+        .collect();
+    Ok(Json(MemoryKeys { entries }))
+}
+
+pub(crate) fn exec_memory_delete(
+    store: &Store,
+    input: KeyInput,
+) -> Result<Json<MemoryDeleted>, String> {
+    store
+        .memory_delete(GLOBAL_SECTOR, &input.key)
+        .map(|deleted| Json(MemoryDeleted { deleted }))
+        .map_err(storage_error)
 }
 
 impl MemoryServer {
@@ -105,11 +156,7 @@ impl MemoryServer {
         &self,
         Parameters(input): Parameters<KeyInput>,
     ) -> Result<Json<MemoryRecord>, String> {
-        self.store
-            .memory_get(GLOBAL_SECTOR, &input.key)
-            .map_err(storage_error)?
-            .map(|entry| Json(entry.into()))
-            .ok_or_else(|| format!("no memory entry for key {}", input.key))
+        exec_memory_get(&self.store, input)
     }
 
     #[tool(description = "Create or update one entry of the shared global memory.")]
@@ -117,14 +164,7 @@ impl MemoryServer {
         &self,
         Parameters(input): Parameters<SetInput>,
     ) -> Result<Json<MemoryRecord>, String> {
-        let key_length = input.key.trim().chars().count();
-        if key_length == 0 || input.key.chars().count() > MAX_KEY_CHARS {
-            return Err(format!("key must be 1 to {MAX_KEY_CHARS} characters"));
-        }
-        self.store
-            .memory_set(GLOBAL_SECTOR, &input.key, &input.content)
-            .map(|entry| Json(entry.into()))
-            .map_err(storage_error)
+        exec_memory_set(&self.store, input)
     }
 
     #[tool(description = "List the keys of the shared global memory, optionally by prefix.")]
@@ -132,17 +172,7 @@ impl MemoryServer {
         &self,
         Parameters(input): Parameters<ListInput>,
     ) -> Result<Json<MemoryKeys>, String> {
-        let entries = self
-            .store
-            .memory_list(GLOBAL_SECTOR, input.prefix.as_deref())
-            .map_err(storage_error)?
-            .into_iter()
-            .map(|entry| MemoryKey {
-                key: entry.key,
-                updated_at: entry.updated_at,
-            })
-            .collect();
-        Ok(Json(MemoryKeys { entries }))
+        exec_memory_list(&self.store, input)
     }
 
     #[tool(description = "Delete one entry of the shared global memory by key.")]
@@ -150,10 +180,7 @@ impl MemoryServer {
         &self,
         Parameters(input): Parameters<KeyInput>,
     ) -> Result<Json<MemoryDeleted>, String> {
-        self.store
-            .memory_delete(GLOBAL_SECTOR, &input.key)
-            .map(|deleted| Json(MemoryDeleted { deleted }))
-            .map_err(storage_error)
+        exec_memory_delete(&self.store, input)
     }
 }
 

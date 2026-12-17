@@ -216,8 +216,18 @@ async fn web_playground_sandbox_lifecycle_ask_progress_and_inspect() -> TestResu
             .error_for_status()?
             .json()
             .await?;
-        let tool_names: Vec<&str> = tools_resp.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(tool_names, vec!["ask_assistant"]);
+        let mut tool_names: Vec<&str> = tools_resp.tools.iter().map(|t| t.name.as_str()).collect();
+        tool_names.sort_unstable();
+        assert_eq!(
+            tool_names,
+            vec![
+                "ask_assistant",
+                "memory_delete",
+                "memory_get",
+                "memory_list",
+                "memory_set",
+            ]
+        );
 
         // Subscribe to SSE /api/events before calling /api/mcp/ask.
         let mut sse_resp = client.get(format!("{base}/api/events")).send().await?;
@@ -988,8 +998,8 @@ async fn web_tokens_stdio_scenarios_and_auto_start_serve() -> TestResult {
             .get(format!("{base}/api/status"))
             .send()
             .await?
-            .error_for_status()?
-            .json()
+
+[196 more lines in file. Use offset=1001 to continue.]            .json()
             .await?;
         assert!(
             status.sandbox.running,
@@ -1101,8 +1111,19 @@ async fn web_tokens_stdio_scenarios_and_auto_start_serve() -> TestResult {
             .error_for_status()?
             .json()
             .await?;
-        let stdio_names: Vec<&str> = stdio_tools.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(stdio_names, vec!["ask_assistant"]);
+        let mut stdio_names: Vec<&str> =
+            stdio_tools.tools.iter().map(|t| t.name.as_str()).collect();
+        stdio_names.sort_unstable();
+        assert_eq!(
+            stdio_names,
+            vec![
+                "ask_assistant",
+                "memory_delete",
+                "memory_get",
+                "memory_list",
+                "memory_set",
+            ]
+        );
 
         let stdio_ask: AskResponse = client
             .post(format!("{base}/api/mcp/ask"))

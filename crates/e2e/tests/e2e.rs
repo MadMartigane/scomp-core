@@ -227,7 +227,7 @@ fn session_id_of(answer: &str, resumed: bool) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stdio_lists_only_ask_assistant_and_resumes() {
+async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
     within(async {
         let env = TestEnv::new(60, "reject", &[]);
         let mut command = tokio::process::Command::new(SCOMP_CORE);
@@ -239,8 +239,55 @@ async fn stdio_lists_only_ask_assistant_and_resumes() {
         }
         let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
         let tools = client.list_all_tools().await.unwrap();
-        let names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        assert_eq!(names, ["ask_assistant"]);
+        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "ask_assistant",
+                "memory_delete",
+                "memory_get",
+                "memory_list",
+                "memory_set",
+            ]
+        );
+
+        // Direct MCP memory procedures work without going through ask_assistant.
+        let mut set_args = serde_json::Map::new();
+        set_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
+        set_args.insert("content".to_owned(), serde_json::json!("en"));
+        let set_res = client
+            .call_tool(CallToolRequestParams::new("memory_set").with_arguments(set_args))
+            .await
+            .unwrap();
+        assert_ne!(set_res.is_error, Some(true));
+
+        let mut get_args = serde_json::Map::new();
+        get_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
+        let get_res = client
+            .call_tool(CallToolRequestParams::new("memory_get").with_arguments(get_args))
+            .await
+            .unwrap();
+        assert_ne!(get_res.is_error, Some(true));
+        let get_json = get_res.structured_content.unwrap();
+        assert_eq!(get_json["content"], "en");
+
+        let list_res = client
+            .call_tool(CallToolRequestParams::new("memory_list"))
+            .await
+            .unwrap();
+        assert_ne!(list_res.is_error, Some(true));
+        let list_json = list_res.structured_content.unwrap();
+        assert_eq!(list_json["entries"][0]["key"], "prefs/lang");
+
+        let mut del_args = serde_json::Map::new();
+        del_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
+        let del_res = client
+            .call_tool(CallToolRequestParams::new("memory_delete").with_arguments(del_args))
+            .await
+            .unwrap();
+        assert_ne!(del_res.is_error, Some(true));
+        assert_eq!(del_res.structured_content.unwrap()["deleted"], true);
 
         let (answer, id) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(answer, "echo: hello");
@@ -951,8 +998,8 @@ async fn admin_api_end_to_end_with_mcp() {
             &http,
             Method::DELETE,
             &format!("{admin_base}/api/tokens/{token_id}"),
-            Some(&cookie),
-            None,
+
+[107 more lines in file. Use offset=1001 to continue.]            None,
         )
         .await;
         assert_eq!(delete_again.status, 404);

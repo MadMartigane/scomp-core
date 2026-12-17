@@ -14,9 +14,35 @@ const ROUTER_CONFIG_COLUMNS: &str = "strategy, default_harness, allow_conversati
     audit_channel_capacity, audit_drop_policy, audit_block_timeout_ms, \
     audit_sinks_json, audit_batch_size, audit_flush_interval_ms, updated_at";
 
-const ROUTER_RULE_COLUMNS: &str = "id, position, match_domains_json, match_keywords_json, \
+const ROUTER_RULE_COLUMNS: &str = "id, origin, position, match_domains_json, match_keywords_json, \
     match_mime_types_json, target_harness, fallback_harnesses_json, \
     timeout_secs, permission_override, created_at, updated_at";
+
+/// Origin of a routing rule/procedure: system-managed (read-only) or user-managed (personal).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrigin {
+    System,
+    #[default]
+    User,
+}
+
+impl RuleOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "system" => Ok(Self::System),
+            "user" => Ok(Self::User),
+            _ => Err(StoreError::InvalidData(format!("unknown rule origin: {s}"))),
+        }
+    }
+}
 
 /// Default permission decision for ACP tool/permission requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -324,6 +350,7 @@ pub struct RouterRuleInput {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouterRuleRecord {
     pub id: String,
+    pub origin: RuleOrigin,
     pub position: i64,
     pub match_domains: Vec<String>,
     pub match_keywords: Vec<String>,
@@ -529,18 +556,20 @@ impl RouterConfigRecord {
 impl RouterRuleRecord {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Result<Self, StoreError>> {
         let id: String = row.get(0)?;
-        let position: i64 = row.get(1)?;
-        let match_domains_json: String = row.get(2)?;
-        let match_keywords_json: String = row.get(3)?;
-        let match_mime_types_json: String = row.get(4)?;
-        let target_harness: String = row.get(5)?;
-        let fallback_harnesses_json: String = row.get(6)?;
-        let timeout_raw: Option<i64> = row.get(7)?;
-        let permission_raw: Option<String> = row.get(8)?;
-        let created_at: String = row.get(9)?;
-        let updated_at: String = row.get(10)?;
+        let origin_raw: String = row.get(1)?;
+        let position: i64 = row.get(2)?;
+        let match_domains_json: String = row.get(3)?;
+        let match_keywords_json: String = row.get(4)?;
+        let match_mime_types_json: String = row.get(5)?;
+        let target_harness: String = row.get(6)?;
+        let fallback_harnesses_json: String = row.get(7)?;
+        let timeout_raw: Option<i64> = row.get(8)?;
+        let permission_raw: Option<String> = row.get(9)?;
+        let created_at: String = row.get(10)?;
+        let updated_at: String = row.get(11)?;
 
         Ok((|| {
+            let origin = RuleOrigin::from_db(&origin_raw)?;
             let match_domains: Vec<String> = serde_json::from_str(&match_domains_json)?;
             let match_keywords: Vec<String> = serde_json::from_str(&match_keywords_json)?;
             let match_mime_types: Vec<String> = serde_json::from_str(&match_mime_types_json)?;
@@ -555,6 +584,7 @@ impl RouterRuleRecord {
 
             Ok(Self {
                 id,
+                origin,
                 position,
                 match_domains,
                 match_keywords,
@@ -734,16 +764,21 @@ fn ensure_harness_exists_tx(conn: &Connection, name: &str) -> Result<(), StoreEr
     Ok(())
 }
 
-fn ensure_rule_exists_tx(conn: &Connection, id: &str) -> Result<(), StoreError> {
-    let exists: Option<i64> = conn
+fn ensure_rule_mutable_tx(conn: &Connection, id: &str) -> Result<(), StoreError> {
+    let origin_raw: Option<String> = conn
         .query_row(
-            "SELECT 1 FROM router_rules WHERE id = ?1",
+            "SELECT origin FROM router_rules WHERE id = ?1",
             params![id],
             |row| row.get(0),
         )
         .optional()?;
-    if exists.is_none() {
+    let Some(origin_raw) = origin_raw else {
         return Err(StoreError::NotFound("routing rule not found".to_owned()));
+    };
+    if RuleOrigin::from_db(&origin_raw)? == RuleOrigin::System {
+        return Err(StoreError::Forbidden(format!(
+            "system routing rule '{id}' is read-only and cannot be modified or deleted"
+        )));
     }
     Ok(())
 }
@@ -963,8 +998,8 @@ impl Store {
             if !input.enabled {
                 ensure_harness_unreferenced_tx(&tx, name, "disable")?;
             }
-            let existing_env: BTreeMap<String, String> = serde_json::from_str(&existing_env_json)?;
-            let resolved_env = resolve_env_update(existing_env, env_update)?;
+
+[777 more lines in file. Use offset=1001 to continue.]            let resolved_env = resolve_env_update(existing_env, env_update)?;
             let serialized = serialize_harness(input, &resolved_env)?;
             let updated = update_harness_row(&tx, name, input, &serialized)?
                 .ok_or_else(|| StoreError::NotFound("harness not found".to_owned()))?;
@@ -1123,13 +1158,27 @@ impl Store {
         })
     }
 
-    /// Creates a new routing rule, validating referenced harnesses atomically.
+    /// Creates a new personal (`user`) routing rule, validating referenced harnesses atomically.
     ///
     /// Returns `StoreError::InvalidInput` if any referenced harness is unknown or disabled, or
     /// `StoreError::Conflict` if `id` already exists.
     pub fn router_rule_create(
         &self,
         id: &str,
+        input: &RouterRuleInput,
+    ) -> Result<RouterRuleRecord, StoreError> {
+        self.router_rule_create_with_origin(id, RuleOrigin::User, input)
+    }
+
+    /// Creates a new routing rule with an explicit [`RuleOrigin`] (`system` or `user`), validating
+    /// referenced harnesses atomically.
+    ///
+    /// Returns `StoreError::InvalidInput` if any referenced harness is unknown or disabled, or
+    /// `StoreError::Conflict` if `id` already exists.
+    pub fn router_rule_create_with_origin(
+        &self,
+        id: &str,
+        origin: RuleOrigin,
         input: &RouterRuleInput,
     ) -> Result<RouterRuleRecord, StoreError> {
         let s = serialize_rule(input)?;
@@ -1141,17 +1190,18 @@ impl Store {
                 .query_row(
                     &format!(
                         "INSERT INTO router_rules (
-                             id, position, match_domains_json, match_keywords_json,
+                             id, origin, position, match_domains_json, match_keywords_json,
                              match_mime_types_json, target_harness, fallback_harnesses_json,
                              timeout_secs, permission_override, created_at, updated_at
                          ) VALUES (
-                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                              strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                              strftime('%Y-%m-%dT%H:%M:%fZ','now')
                          ) RETURNING {ROUTER_RULE_COLUMNS}"
                     ),
                     params![
                         id,
+                        origin.as_str(),
                         input.position,
                         s.match_domains_json,
                         s.match_keywords_json,
@@ -1171,8 +1221,10 @@ impl Store {
         })
     }
 
-    /// Updates an existing routing rule by `id`, preserving `created_at` and validating referenced
-    /// harnesses atomically.
+    /// Updates an existing personal (`user`) routing rule by `id`, preserving `created_at` and
+    /// validating referenced harnesses atomically.
+    ///
+    /// Returns `StoreError::Forbidden` if the target rule has `RuleOrigin::System`.
     pub fn router_rule_update(
         &self,
         id: &str,
@@ -1182,7 +1234,7 @@ impl Store {
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_rule_exists_tx(&tx, id)?;
+            ensure_rule_mutable_tx(&tx, id)?;
             validate_rule_harnesses_tx(&tx, &input.target_harness, &input.fallback_harnesses)?;
             let updated = tx.query_row(
                 &format!(
@@ -1217,10 +1269,29 @@ impl Store {
         })
     }
 
-    /// Deletes a routing rule by `id`; returns `true` when a row was removed.
+    /// Deletes a personal (`user`) routing rule by `id`; returns `true` when a row was removed.
+    ///
+    /// Returns `StoreError::Forbidden` if the target rule has `RuleOrigin::System`.
     pub fn router_rule_delete(&self, id: &str) -> Result<bool, StoreError> {
         self.with_conn(|conn| {
-            let deleted = conn.execute("DELETE FROM router_rules WHERE id = ?1", params![id])?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let origin_raw: Option<String> = tx
+                .query_row(
+                    "SELECT origin FROM router_rules WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(origin_raw) = origin_raw else {
+                return Ok(false);
+            };
+            if RuleOrigin::from_db(&origin_raw)? == RuleOrigin::System {
+                return Err(StoreError::Forbidden(format!(
+                    "system routing rule '{id}' is read-only and cannot be modified or deleted"
+                )));
+            }
+            let deleted = tx.execute("DELETE FROM router_rules WHERE id = ?1", params![id])?;
+            tx.commit()?;
             Ok(deleted == 1)
         })
     }
@@ -1653,6 +1724,52 @@ mod tests {
             assert!(del_fk.is_err());
             Ok(())
         })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn system_rules_are_read_only_while_user_rules_remain_mutable() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.harness_create("h1", &sample_harness())?;
+
+        let mut sys_input = sample_rule(0, "h1");
+        sys_input.fallback_harnesses = vec![];
+        let sys_rule =
+            store.router_rule_create_with_origin("sys-memory", RuleOrigin::System, &sys_input)?;
+        assert_eq!(sys_rule.origin, RuleOrigin::System);
+
+        let mut user_input = sample_rule(1, "h1");
+        user_input.fallback_harnesses = vec![];
+        let user_rule = store.router_rule_create("user-custom", &user_input)?;
+        assert_eq!(user_rule.origin, RuleOrigin::User);
+
+        // Router listing returns both system and user rules uniformly ordered by (position, id).
+        let listed = store.router_rule_list()?;
+        let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["sys-memory", "user-custom"]);
+
+        // System rules cannot be updated or deleted.
+        assert!(matches!(
+            store.router_rule_update("sys-memory", &sys_input),
+            Err(StoreError::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.router_rule_delete("sys-memory"),
+            Err(StoreError::Forbidden(_))
+        ));
+
+        // User rules can be updated and deleted normally.
+        let mut updated_user = user_input.clone();
+        updated_user.position = 5;
+        let updated = store.router_rule_update("user-custom", &updated_user)?;
+        assert_eq!(updated.position, 5);
+        assert_eq!(updated.origin, RuleOrigin::User);
+        assert!(store.router_rule_delete("user-custom")?);
+
+        // System rule is still intact.
+        let still_there = store.router_rule_get("sys-memory")?.unwrap();
+        assert_eq!(still_there.origin, RuleOrigin::System);
 
         Ok(())
     }
