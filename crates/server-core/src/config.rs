@@ -1,6 +1,5 @@
 //! Configuration: `scomp.toml` overridden by `SCOMP_*` environment variables.
 
-use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -11,37 +10,20 @@ use serde::Deserialize;
 
 const DEFAULT_CONFIG_FILE: &str = "scomp.toml";
 const DEFAULT_DATABASE: &str = "data/scomp.db";
-const DEFAULT_HARNESS: &str = "agy";
 const DEFAULT_WORKDIR: &str = "assistant";
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_HTTP_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 const DEFAULT_ADMIN_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788);
 const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
-const BUILTIN_HARNESS_NAMES: [&str; 2] = ["omp", "agy"];
 const EXAMPLE_CONFIG: &str = include_str!("../../../scomp.example.toml");
 
-/// Resolved server configuration.
+/// Resolved cold-bootstrap server configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub database: PathBuf,
-    pub default_harness: String,
-    pub harnesses: BTreeMap<String, HarnessConfig>,
     pub assistant: AssistantConfig,
     pub http: HttpConfig,
     pub admin: AdminConfig,
-}
-
-/// How to start one ACP harness.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessConfig {
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,31 +46,21 @@ pub struct AdminConfig {
     pub password_hash: Option<String>,
 }
 
-/// One defined ACP harness name and its executable command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessSummary {
-    pub name: String,
-    pub command: String,
-}
-
 /// Snapshot of values used when initializing or updating a config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitSummary {
     pub exists: bool,
     pub database: String,
-    pub default_harness: String,
     pub permission_default: PermissionDefault,
     pub http_bind: SocketAddr,
     pub admin_bind: SocketAddr,
     pub has_password: bool,
-    pub harnesses: Vec<HarnessSummary>,
 }
 
 /// Fields updated in-place by [`apply_init`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InitUpdate {
     pub database: Option<String>,
-    pub default_harness: Option<String>,
     pub permission_default: Option<PermissionDefault>,
     pub http_bind: Option<SocketAddr>,
     pub admin_bind: Option<SocketAddr>,
@@ -117,8 +89,6 @@ pub enum ConfigError {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     database: Option<PathBuf>,
-    default_harness: Option<String>,
-    harnesses: Option<BTreeMap<String, HarnessConfig>>,
     #[serde(default)]
     assistant: RawAssistant,
     #[serde(default)]
@@ -203,23 +173,6 @@ fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
-fn builtin_harnesses() -> BTreeMap<String, HarnessConfig> {
-    BUILTIN_HARNESS_NAMES
-        .into_iter()
-        .map(|name| {
-            (
-                name.to_owned(),
-                HarnessConfig {
-                    command: name.to_owned(),
-                    args: vec!["acp".to_owned()],
-                    env: BTreeMap::new(),
-                    model: None,
-                },
-            )
-        })
-        .collect()
-}
-
 fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -289,33 +242,8 @@ fn parse_raw(
             .filter(|hash| !hash.is_empty()),
     };
 
-    let default_harness = env("SCOMP_DEFAULT_HARNESS")
-        .or(raw.default_harness)
-        .unwrap_or_else(|| DEFAULT_HARNESS.to_owned());
-    let harnesses = raw.harnesses.unwrap_or_else(builtin_harnesses);
-    for (name, harness) in &harnesses {
-        if harness
-            .model
-            .as_deref()
-            .is_some_and(|model| model.trim().is_empty())
-        {
-            return Err(invalid(
-                &format!("harnesses.{name}.model"),
-                "must not be empty",
-            ));
-        }
-    }
-    if !harnesses.contains_key(&default_harness) {
-        return Err(invalid(
-            "default_harness",
-            format!("harness \"{default_harness}\" is not defined in [harnesses]"),
-        ));
-    }
-
     Ok(Config {
         database,
-        default_harness,
-        harnesses,
         assistant: AssistantConfig {
             workdir,
             turn_timeout_secs,
@@ -362,28 +290,6 @@ pub fn load(path: Option<&Path>, env: EnvLookup<'_>) -> Result<Config, ConfigErr
     parse(&text, base_dir, &cwd, env)
 }
 
-fn harness_names(table: &toml::Table) -> Vec<String> {
-    match table.get("harnesses").and_then(toml::Value::as_table) {
-        Some(harnesses) => harnesses.keys().cloned().collect(),
-        None => BUILTIN_HARNESS_NAMES
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    }
-}
-
-fn ordered_harnesses(names: Vec<String>, config: &Config) -> Vec<HarnessSummary> {
-    names
-        .into_iter()
-        .filter_map(|name| {
-            config.harnesses.get(&name).map(|harness| HarnessSummary {
-                name,
-                command: harness.command.clone(),
-            })
-        })
-        .collect()
-}
-
 fn summarize_text(exists: bool, text: &str, base_dir: &Path) -> Result<InitSummary, ConfigError> {
     let table: toml::Table =
         toml::from_str(text).map_err(|error| ConfigError::Toml(error.to_string()))?;
@@ -392,21 +298,17 @@ fn summarize_text(exists: bool, text: &str, base_dir: &Path) -> Result<InitSumma
         .and_then(toml::Value::as_str)
         .unwrap_or(DEFAULT_DATABASE)
         .to_owned();
-    let names = harness_names(&table);
     let raw: RawConfig = toml::Value::Table(table)
         .try_into()
         .map_err(|error: toml::de::Error| ConfigError::Toml(error.to_string()))?;
     let config = parse_raw(raw, base_dir, base_dir, &no_env)?;
-    let harnesses = ordered_harnesses(names, &config);
     Ok(InitSummary {
         exists,
         database,
-        default_harness: config.default_harness,
         permission_default: config.assistant.permission_default,
         http_bind: config.http.bind,
         admin_bind: config.admin.bind,
         has_password: config.admin.password_hash.is_some(),
-        harnesses,
     })
 }
 
@@ -446,9 +348,6 @@ fn apply_init_to_text(
             return Err(invalid("database", "must not be empty"));
         }
         changed |= set_string(&mut table, "database", database);
-    }
-    if let Some(harness) = &update.default_harness {
-        changed |= set_string(&mut table, "default_harness", harness);
     }
     if let Some(permission_default) = update.permission_default {
         let assistant = ensure_subtable(&mut table, "assistant")?;
@@ -539,7 +438,6 @@ mod tests {
     fn defaults_without_file() -> TestResult {
         let config = parse_with("", &no_env)?;
         assert_eq!(config.database, Path::new("/base/data/scomp.db"));
-        assert_eq!(config.default_harness, "agy");
         assert_eq!(config.assistant.workdir, Path::new("/base/assistant"));
         assert_eq!(config.assistant.turn_timeout_secs, 600);
         assert_eq!(
@@ -551,9 +449,6 @@ mod tests {
         assert!(config.http.allowed_origins.is_empty());
         assert_eq!(config.admin.bind, SocketAddr::from(([127, 0, 0, 1], 8788)));
         assert_eq!(config.admin.password_hash, None);
-        assert_eq!(config.harnesses.len(), 2);
-        assert_eq!(config.harnesses["omp"].command, "omp");
-        assert_eq!(config.harnesses["agy"].args, ["acp"]);
         Ok(())
     }
 
@@ -597,31 +492,10 @@ mod tests {
     }
 
     #[test]
-    fn harness_table_replaces_defaults() -> TestResult {
-        let config = parse_with(
-            "default_harness = \"mine\"\n[harnesses.mine]\ncommand = \"my-agent\"\n",
-            &no_env,
-        )?;
-        assert_eq!(config.harnesses.len(), 1);
-        assert_eq!(config.harnesses["mine"].command, "my-agent");
-        assert!(config.harnesses["mine"].args.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn unknown_key_is_rejected() {
         assert!(matches!(
             parse_with("bogus = 1\n", &no_env),
             Err(ConfigError::Toml(_))
-        ));
-    }
-
-    #[test]
-    fn missing_default_harness_is_rejected() {
-        let result = parse_with("default_harness = \"nope\"\n", &no_env);
-        assert!(matches!(
-            result,
-            Err(ConfigError::Invalid { ref name, .. }) if name == "default_harness"
         ));
     }
 
@@ -635,7 +509,6 @@ mod tests {
     #[test]
     fn example_file_parses() -> TestResult {
         let config = parse_with(EXAMPLE_CONFIG, &no_env)?;
-        assert_eq!(config.default_harness, "agy");
         assert_eq!(
             config.assistant.permission_default,
             PermissionDefault::Reject
@@ -663,24 +536,10 @@ mod tests {
         let summary = summarize_text(false, "", Path::new(BASE))?;
         assert!(!summary.exists);
         assert_eq!(summary.database, "data/scomp.db");
-        assert_eq!(summary.default_harness, "agy");
         assert_eq!(summary.permission_default, PermissionDefault::Reject);
         assert_eq!(summary.http_bind, SocketAddr::from(([127, 0, 0, 1], 8787)));
         assert_eq!(summary.admin_bind, SocketAddr::from(([127, 0, 0, 1], 8788)));
         assert!(!summary.has_password);
-        assert_eq!(
-            summary.harnesses,
-            vec![
-                HarnessSummary {
-                    name: "omp".to_owned(),
-                    command: "omp".to_owned(),
-                },
-                HarnessSummary {
-                    name: "agy".to_owned(),
-                    command: "agy".to_owned(),
-                },
-            ]
-        );
         Ok(())
     }
 
@@ -690,7 +549,6 @@ mod tests {
             None,
             Path::new(BASE),
             &InitUpdate {
-                default_harness: Some("omp".to_owned()),
                 http_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9001))),
                 admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9002))),
                 password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$salt$hash".to_owned()),
@@ -700,18 +558,15 @@ mod tests {
         .ok_or("expected new file contents")?;
 
         let parsed = parse_with(&created, &no_env)?;
-        assert_eq!(parsed.default_harness, "omp");
         assert_eq!(parsed.http.bind, SocketAddr::from(([127, 0, 0, 1], 9001)));
         assert_eq!(parsed.admin.bind, SocketAddr::from(([127, 0, 0, 1], 9002)));
         assert_eq!(
             parsed.admin.password_hash.as_deref(),
             Some("$argon2id$v=19$m=19456,t=2,p=1$salt$hash")
         );
-        assert_eq!(parsed.harnesses.len(), 2);
 
         let custom = "\
 database = \"custom/scomp.db\"
-default_harness = \"claude\"
 
 [assistant]
 workdir = \"custom-assistant\"
@@ -726,32 +581,18 @@ allowed_origins = [\"https://app.example\"]
 [admin]
 bind = \"127.0.0.1:8788\"
 password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
-
-[harnesses.claude]
-command = \"claude-acp\"
-args = [\"--acp\"]
-env = { FOO = \"bar\" }
 ";
         let summary = summarize_text(true, custom, Path::new(BASE))?;
         assert!(summary.exists);
         assert_eq!(summary.database, "custom/scomp.db");
-        assert_eq!(summary.default_harness, "claude");
         assert_eq!(summary.permission_default, PermissionDefault::Allow);
         assert!(summary.has_password);
-        assert_eq!(
-            summary.harnesses,
-            vec![HarnessSummary {
-                name: "claude".to_owned(),
-                command: "claude-acp".to_owned(),
-            }]
-        );
 
         let updated = apply_init_to_text(
             Some(custom),
             Path::new(BASE),
             &InitUpdate {
                 database: Some("custom/updated.db".to_owned()),
-                default_harness: Some("claude".to_owned()),
                 permission_default: Some(PermissionDefault::Reject),
                 http_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9999))),
                 admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 8788))),
@@ -762,7 +603,6 @@ env = { FOO = \"bar\" }
 
         let reparsed = parse_with(&updated, &no_env)?;
         assert_eq!(reparsed.database, Path::new("/base/custom/updated.db"));
-        assert_eq!(reparsed.default_harness, "claude");
         assert_eq!(
             reparsed.assistant.workdir,
             Path::new("/base/custom-assistant")
@@ -779,21 +619,17 @@ env = { FOO = \"bar\" }
             reparsed.admin.password_hash.as_deref(),
             Some("$argon2id$v=19$m=19456,t=2,p=1$existing$hash")
         );
-        assert_eq!(reparsed.harnesses["claude"].command, "claude-acp");
-        assert_eq!(reparsed.harnesses["claude"].args, ["--acp"]);
-        assert_eq!(reparsed.harnesses["claude"].env["FOO"], "bar");
         Ok(())
     }
 
     #[test]
     fn apply_init_unchanged_skips_rewrite_and_rejects_invalid_updates() -> TestResult {
-        let custom = "default_harness = \"omp\"\n[http]\nbind = \"127.0.0.1:8787\"\n[admin]\nbind = \"127.0.0.1:8788\"\n";
+        let custom = "[http]\nbind = \"127.0.0.1:8787\"\n[admin]\nbind = \"127.0.0.1:8788\"\n";
         let unchanged = apply_init_to_text(
             Some(custom),
             Path::new(BASE),
             &InitUpdate {
                 database: None,
-                default_harness: Some("omp".to_owned()),
                 permission_default: None,
                 http_bind: Some(SocketAddr::from(([127, 0, 0, 1], 8787))),
                 admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 8788))),
@@ -801,19 +637,6 @@ env = { FOO = \"bar\" }
             },
         )?;
         assert_eq!(unchanged, None);
-
-        let bad_harness = apply_init_to_text(
-            Some(custom),
-            Path::new(BASE),
-            &InitUpdate {
-                default_harness: Some("unknown".to_owned()),
-                ..InitUpdate::default()
-            },
-        );
-        assert!(matches!(
-            bad_harness,
-            Err(ConfigError::Invalid { ref name, .. }) if name == "default_harness"
-        ));
 
         let bad_database = apply_init_to_text(
             Some(custom),
@@ -849,65 +672,10 @@ env = { FOO = \"bar\" }
     }
 
     #[test]
-    fn summarize_preserves_order_and_accepts_multiline_values() -> TestResult {
-        let text = "\
-database = \"dir\\nscomp.db\"
-default_harness = \"zeta\"
-
-[harnesses.zeta]
-command = \"cmd\\none\"
-
-[harnesses.alpha]
-command = \"cmd-two\"
-";
+    fn summarize_accepts_multiline_database() -> TestResult {
+        let text = "database = \"dir\\nscomp.db\"\n";
         let summary = summarize_text(true, text, Path::new(BASE))?;
         assert_eq!(summary.database, "dir\nscomp.db");
-        assert_eq!(
-            summary.harnesses,
-            vec![
-                HarnessSummary {
-                    name: "zeta".to_owned(),
-                    command: "cmd\none".to_owned(),
-                },
-                HarnessSummary {
-                    name: "alpha".to_owned(),
-                    command: "cmd-two".to_owned(),
-                },
-            ]
-        );
         Ok(())
-    }
-
-    #[test]
-    fn harness_model_is_parsed_and_optional() -> TestResult {
-        let with_model = parse_with(
-            "default_harness = \"agy\"\n[harnesses.agy]\ncommand = \"agy\"\nargs = [\"acp\"]\nmodel = \"gemini-4-hydrogen-medium\"\n",
-            &no_env,
-        )?;
-        assert_eq!(
-            with_model.harnesses["agy"].model.as_deref(),
-            Some("gemini-4-hydrogen-medium")
-        );
-
-        let without_model = parse_with(
-            "default_harness = \"agy\"\n[harnesses.agy]\ncommand = \"agy\"\nargs = [\"acp\"]\n",
-            &no_env,
-        )?;
-        assert_eq!(without_model.harnesses["agy"].model, None);
-        Ok(())
-    }
-
-    #[test]
-    fn empty_harness_model_is_rejected() {
-        for empty in ["", "   "] {
-            let text = format!(
-                "default_harness = \"agy\"\n[harnesses.agy]\ncommand = \"agy\"\nmodel = \"{empty}\"\n"
-            );
-            let result = parse_with(&text, &no_env);
-            assert!(matches!(
-                result,
-                Err(ConfigError::Invalid { ref name, .. }) if name == "harnesses.agy.model"
-            ));
-        }
     }
 }

@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_router_config.sql"),
     include_str!("../migrations/0003_router_rule_origin.sql"),
+    include_str!("../migrations/0004_seed_default_router.sql"),
 ];
 
 /// Errors raised by the storage layer.
@@ -163,7 +164,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 3);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 4);
         Ok(())
     }
 
@@ -172,7 +173,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 3);
+        assert_eq!(Store::open(&path)?.schema_version()?, 4);
         Ok(())
     }
 
@@ -217,7 +218,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 3);
+        assert_eq!(store.schema_version()?, 4);
 
         let migrated = store
             .router_rule_get("legacy-rule")?

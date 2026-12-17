@@ -124,15 +124,52 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
     let cancel = CancellationToken::new();
     let InternalMcp { url, token, task } = memory::start(store.clone(), cancel.clone()).await?;
 
-    let harness_config = &config.harnesses[&config.default_harness];
+    let router_config = store.router_config_get()?;
+    let default_harness_name =
+        router_config
+            .default_harness
+            .ok_or_else(|| ConfigError::Invalid {
+                name: "router_config.default_harness".to_owned(),
+                message: "no default harness configured in SQLite".to_owned(),
+            })?;
+    let harness_record =
+        store
+            .harness_get(&default_harness_name)?
+            .ok_or_else(|| ConfigError::Invalid {
+                name: "router_config.default_harness".to_owned(),
+                message: format!("harness \"{default_harness_name}\" not found in SQLite"),
+            })?;
+    if !harness_record.enabled {
+        return Err(ConfigError::Invalid {
+            name: "router_config.default_harness".to_owned(),
+            message: format!("harness \"{default_harness_name}\" is disabled in SQLite"),
+        }
+        .into());
+    }
+    let harness_workdir = harness_record
+        .workdir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or(workdir);
+    let harness_timeout = Duration::from_secs(
+        harness_record
+            .turn_timeout_secs
+            .unwrap_or(config.assistant.turn_timeout_secs),
+    );
+    let harness_permission = match harness_record.permission_default {
+        Some(scomp_storage::PermissionMode::Allow) => scomp_acp_bridge::PermissionDefault::Allow,
+        Some(scomp_storage::PermissionMode::Reject) => scomp_acp_bridge::PermissionDefault::Reject,
+        None => config.assistant.permission_default,
+    };
+
     let harness: Arc<dyn Harness> = Arc::new(AcpHarness::new(AcpHarnessConfig {
-        command: harness_config.command.clone(),
-        args: harness_config.args.clone(),
-        env: harness_config.env.clone(),
-        model: harness_config.model.clone(),
-        workdir,
-        turn_timeout: Duration::from_secs(config.assistant.turn_timeout_secs),
-        permission_default: config.assistant.permission_default,
+        command: harness_record.command,
+        args: harness_record.args,
+        env: harness_record.env,
+        model: None,
+        workdir: harness_workdir,
+        turn_timeout: harness_timeout,
+        permission_default: harness_permission,
         mcp_servers: vec![HttpMcpServer {
             name: mcp::MEMORY_SERVER_NAME.to_owned(),
             url,
@@ -141,7 +178,7 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
     }));
     let server = AssistantServer::new(
         Arc::clone(&harness),
-        Arc::from(config.default_harness.as_str()),
+        Arc::from(default_harness_name.as_str()),
         store.clone(),
     );
     Ok(Core {
@@ -230,7 +267,6 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct InitUpdateArgs {
     database: Option<String>,
-    default_harness: Option<String>,
     permission_default: Option<String>,
     http_bind: Option<String>,
     admin_bind: Option<String>,
@@ -286,7 +322,6 @@ fn init_flag_slot<'a>(
 ) -> Option<&'a mut Option<String>> {
     match flag {
         "--database" => Some(&mut update.database),
-        "--default-harness" => Some(&mut update.default_harness),
         "--permission-default" => Some(&mut update.permission_default),
         "--http-bind" => Some(&mut update.http_bind),
         "--admin-bind" => Some(&mut update.admin_bind),
@@ -374,22 +409,12 @@ fn write_init_summary(
     summary: &config::InitSummary,
 ) -> Result<(), RunError> {
     reject_newlines("database", &summary.database)?;
-    reject_newlines("default_harness", &summary.default_harness)?;
-    for harness in &summary.harnesses {
-        reject_newlines("harnesses", &harness.name)?;
-        reject_newlines("harnesses.command", &harness.command)?;
-    }
     writeln!(writer, "exists={}", summary.exists)?;
     writeln!(writer, "database={}", summary.database)?;
-    writeln!(writer, "default_harness={}", summary.default_harness)?;
     writeln!(writer, "permission_default={}", summary.permission_default)?;
     writeln!(writer, "http_bind={}", summary.http_bind)?;
     writeln!(writer, "admin_bind={}", summary.admin_bind)?;
     writeln!(writer, "has_password={}", summary.has_password)?;
-    for harness in &summary.harnesses {
-        writeln!(writer, "harness={}", harness.name)?;
-        writeln!(writer, "harness_cmd={}", harness.command)?;
-    }
     Ok(())
 }
 
@@ -428,7 +453,6 @@ fn build_init_update(
     };
     Ok(config::InitUpdate {
         database: args.database,
-        default_harness: args.default_harness,
         permission_default: parse_init_field(
             args.permission_default,
             "assistant.permission_default",
@@ -584,8 +608,6 @@ mod tests {
                 "init",
                 "--database",
                 "custom/scomp.db",
-                "--default-harness",
-                "agy",
                 "--permission-default",
                 "allow",
                 "--http-bind",
@@ -598,7 +620,6 @@ mod tests {
                 config: None,
                 command: Command::Init(Some(InitMode::Update(InitUpdateArgs {
                     database: Some("custom/scomp.db".to_owned()),
-                    default_harness: Some("agy".to_owned()),
                     permission_default: Some("allow".to_owned()),
                     http_bind: Some("127.0.0.1:9000".to_owned()),
                     admin_bind: Some("127.0.0.1:9001".to_owned()),
@@ -628,15 +649,13 @@ mod tests {
         assert_eq!(parse(&["serve", "--show"]), None);
         assert_eq!(parse(&["serve", "--database", "a"]), None);
         assert_eq!(parse(&["init", "--show", "--show"]), None);
-        assert_eq!(parse(&["init", "--show", "--default-harness", "omp"]), None);
-        assert_eq!(parse(&["init", "--default-harness", "omp", "--show"]), None);
         assert_eq!(parse(&["init", "--show", "--password-hash-stdin"]), None);
         assert_eq!(parse(&["init", "--password-hash-stdin", "--show"]), None);
         assert_eq!(
             parse(&["init", "--password-hash-stdin", "--password-hash-stdin"]),
             None
         );
-        assert_eq!(parse(&["init", "--default-harness"]), None);
+        assert_eq!(parse(&["init", "--database"]), None);
         assert_eq!(
             parse(&["init", "--http-bind", "a", "--http-bind", "b"]),
             None
@@ -661,15 +680,10 @@ mod tests {
         config::InitSummary {
             exists: true,
             database: "data/scomp.db".to_owned(),
-            default_harness: "omp".to_owned(),
             permission_default: scomp_acp_bridge::PermissionDefault::Allow,
             http_bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
             admin_bind: SocketAddr::from(([127, 0, 0, 1], 8788)),
             has_password: true,
-            harnesses: vec![config::HarnessSummary {
-                name: "omp".to_owned(),
-                command: "omp".to_owned(),
-            }],
         }
     }
 
@@ -683,13 +697,10 @@ mod tests {
             "\
 exists=true
 database=data/scomp.db
-default_harness=omp
 permission_default=allow
 http_bind=127.0.0.1:8787
 admin_bind=127.0.0.1:8788
 has_password=true
-harness=omp
-harness_cmd=omp
 "
         );
     }
@@ -705,35 +716,6 @@ harness_cmd=omp
                 Err(RunError::Config(ConfigError::Invalid { ref name, .. })) if name == "database"
             ));
             assert!(out.is_empty());
-
-            let mut harness = sample_summary();
-            harness.default_harness = format!("omp{sep}");
-            let mut out = Vec::new();
-            assert!(matches!(
-                write_init_summary(&mut out, &harness),
-                Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
-                    if name == "default_harness"
-            ));
-            assert!(out.is_empty());
-
-            let mut harness_name = sample_summary();
-            harness_name.harnesses[0].name = format!("my{sep}harness");
-            let mut out = Vec::new();
-            assert!(matches!(
-                write_init_summary(&mut out, &harness_name),
-                Err(RunError::Config(ConfigError::Invalid { ref name, .. })) if name == "harnesses"
-            ));
-            assert!(out.is_empty());
-
-            let mut harness_cmd = sample_summary();
-            harness_cmd.harnesses[0].command = format!("omp{sep}acp");
-            let mut out = Vec::new();
-            assert!(matches!(
-                write_init_summary(&mut out, &harness_cmd),
-                Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
-                    if name == "harnesses.command"
-            ));
-            assert!(out.is_empty());
         }
     }
 
@@ -742,7 +724,6 @@ harness_cmd=omp
         let update = build_init_update(
             InitUpdateArgs {
                 database: Some("custom/scomp.db".to_owned()),
-                default_harness: Some("agy".to_owned()),
                 permission_default: Some("allow".to_owned()),
                 http_bind: Some("127.0.0.1:9000".to_owned()),
                 admin_bind: Some("127.0.0.1:9001".to_owned()),
@@ -755,7 +736,6 @@ harness_cmd=omp
             update,
             config::InitUpdate {
                 database: Some("custom/scomp.db".to_owned()),
-                default_harness: Some("agy".to_owned()),
                 permission_default: Some(scomp_acp_bridge::PermissionDefault::Allow),
                 http_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9000))),
                 admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9001))),

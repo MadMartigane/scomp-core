@@ -53,11 +53,6 @@ impl TestEnv {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assistant")).unwrap();
         std::fs::write(dir.path().join("assistant/AGENTS.md"), "test assistant").unwrap();
-        let args = fake_args
-            .iter()
-            .map(|arg| format!("{arg:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let origins = allowed_origins
             .iter()
             .map(|origin| format!("{origin:?}"))
@@ -69,7 +64,6 @@ impl TestEnv {
         };
         let text = format!(
             r#"database = "scomp.db"
-default_harness = "fake"
 
 [assistant]
 workdir = "assistant"
@@ -83,12 +77,37 @@ allowed_origins = [{origins}]
 [admin]
 bind = "127.0.0.1:0"
 {password_line}
-[harnesses.fake]
-command = {FAKE_AGENT:?}
-args = [{args}]
 "#
         );
         std::fs::write(dir.path().join("scomp.toml"), text).unwrap();
+        let store = scomp_storage::Store::open(&dir.path().join("scomp.db")).unwrap();
+        store
+            .harness_create(
+                "fake",
+                &scomp_storage::HarnessInput {
+                    command: FAKE_AGENT.to_owned(),
+                    args: fake_args.iter().map(|arg| (*arg).to_owned()).collect(),
+                    env: std::collections::BTreeMap::new(),
+                    enabled: true,
+                    workdir: None,
+                    turn_timeout_secs: None,
+                    permission_default: None,
+                    capabilities: scomp_storage::HarnessCapabilities::default(),
+                    health_check: scomp_storage::HarnessHealthCheck::default(),
+                },
+            )
+            .unwrap();
+        let mut cfg = store.router_config_get().unwrap();
+        cfg.default_harness = Some("fake".to_owned());
+        store
+            .router_config_update(&scomp_storage::RouterConfigInput {
+                strategy: cfg.strategy,
+                default_harness: cfg.default_harness,
+                allow_conversation_reroute: cfg.allow_conversation_reroute,
+                classifier: cfg.classifier,
+                audit: cfg.audit,
+            })
+            .unwrap();
         Self { dir }
     }
 
@@ -736,10 +755,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
     let missing_out = String::from_utf8(missing.stdout).unwrap();
     assert!(missing_out.contains("exists=false\n"), "{missing_out}");
     assert!(
-        missing_out.contains("default_harness=agy\n"),
-        "{missing_out}"
-    );
-    assert!(
         missing_out.contains("has_password=false\n"),
         "{missing_out}"
     );
@@ -749,8 +764,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
             "--config",
             cfg_arg,
             "init",
-            "--default-harness",
-            "omp",
             "--http-bind",
             "127.0.0.1:9100",
             "--admin-bind",
@@ -769,7 +782,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
     assert!(shown.status.success());
     let shown_out = String::from_utf8(shown.stdout).unwrap();
     assert!(shown_out.contains("exists=true\n"), "{shown_out}");
-    assert!(shown_out.contains("default_harness=omp\n"), "{shown_out}");
     assert!(
         shown_out.contains("http_bind=127.0.0.1:9100\n"),
         "{shown_out}"
@@ -782,7 +794,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
 
     let custom_toml = "\
 database = \"custom/scomp.db\"
-default_harness = \"custom\"
 
 [assistant]
 workdir = \"custom-assistant\"
@@ -797,10 +808,6 @@ allowed_origins = [\"https://ui.local\"]
 [admin]
 bind = \"127.0.0.1:8788\"
 password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$keep$hash\"
-
-[harnesses.custom]
-command = \"my-acp-bin\"
-args = [\"--acp\"]
 ";
     std::fs::write(&cfg_path, custom_toml).unwrap();
 
@@ -816,7 +823,6 @@ args = [\"--acp\"]
 
     let loaded = config::load(Some(&cfg_path), &|_| None).unwrap();
     assert_eq!(loaded.database, dir.path().join("custom/scomp.db"));
-    assert_eq!(loaded.default_harness, "custom");
     assert_eq!(loaded.assistant.turn_timeout_secs, 42);
     assert_eq!(loaded.http.allowed_hosts, ["custom.local"]);
     assert_eq!(loaded.http.allowed_origins, ["https://ui.local"]);
@@ -828,7 +834,6 @@ args = [\"--acp\"]
         loaded.admin.password_hash.as_deref(),
         Some("$argon2id$v=19$m=19456,t=2,p=1$keep$hash")
     );
-    assert_eq!(loaded.harnesses["custom"].command, "my-acp-bin");
 
     for bad_stdin in ["", "   \n"] {
         let bad_pw = run_cli(
@@ -1134,21 +1139,8 @@ async fn admin_api_end_to_end_with_mcp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn harness_model_is_applied_via_acp_config_option() {
+async fn harness_model_defaults_when_unset() {
     within(async {
-        let env_with_model = TestEnv::new(60, "reject", &[]);
-        let mut toml = std::fs::read_to_string(env_with_model.config_path()).unwrap();
-        toml.push_str("model = \"gemini-4-hydrogen-medium\"\n");
-        std::fs::write(env_with_model.config_path(), toml).unwrap();
-
-        let running = start_serve(env_with_model.config()).await.unwrap();
-        let (_, secret) = env_with_model.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
-        let (answer, _) = answer_of(&ask(&client, "model", None).await);
-        assert_eq!(answer, "model: gemini-4-hydrogen-medium");
-        let _ = client.cancel().await;
-        running.shutdown().await;
-
         let env_default = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env_default.config()).await.unwrap();
         let (_, secret) = env_default.store().token_create("e2e").unwrap();

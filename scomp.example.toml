@@ -1,9 +1,9 @@
-# Scomp Core example configuration. Copy to scomp.toml.
+# Scomp Core minimal cold-bootstrap configuration. Copy to scomp.toml.
+# Hot runtime configuration (ACP harnesses, router policy, routing rules)
+# is stored in SQLite and managed via the Admin UI.
 
 # SQLite database file (relative to this file).
 database = "data/scomp.db"
-# Harness used for every question; must exist in [harnesses].
-default_harness = "agy"
 
 [assistant]
 # Session workdir holding AGENTS.md and .agents/ (agents and skills).
@@ -26,33 +26,3 @@ allowed_origins = []
 bind = "127.0.0.1:8788"
 # paste the output of: scomp-core hash-password
 # password_hash = ""
-
-[harnesses.omp]
-# Command started for the omp harness.
-command = "omp"
-# Arguments passed to the command.
-args = ["acp"]
-
-[harnesses.agy]
-# Command started for the Antigravity harness.
-command = "agy"
-# Arguments passed to the command.
-args = ["acp"]
-# Optional ACP model ID (from `agy models`), applied via session/set_config_option.
-# model = "gemini-4-neon-medium"
-
-# Optional per-agent Antigravity harnesses (with dedicated --agent and model):
-# [harnesses.agy-coder]
-# command = "agy"
-# args = ["acp", "--agent", "coder"]
-# model = "gemini-4-hydrogen-medium"
-#
-# [harnesses.agy-planner]
-# command = "agy"
-# args = ["acp", "--agent", "planner"]
-# model = "gemini-4-neon-medium"
-#
-# [harnesses.agy-reviewer]
-# command = "agy"
-# args = ["acp", "--agent", "reviewer"]
-# model = "claude-sonnet-5-5-medium"

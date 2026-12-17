@@ -406,10 +406,17 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
     let cookie = login(&app).await?;
     let cookie = Some(cookie.as_str());
 
-    let empty = call(&app, "GET", "/api/router/harnesses", cookie, None).await?;
-    assert_eq!(empty.status, StatusCode::OK);
-    assert_eq!(empty.cache_control.as_deref(), Some("no-store"));
-    assert_eq!(empty.body, json!([]));
+    let initial = call(&app, "GET", "/api/router/harnesses", cookie, None).await?;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(initial.cache_control.as_deref(), Some("no-store"));
+    let initial_names: Vec<&str> = initial
+        .body
+        .as_array()
+        .ok_or("expected array")?
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(initial_names, vec!["agy", "omp"]);
 
     let invalid_name = call(
         &app,
@@ -1018,7 +1025,14 @@ async fn harness_env_redaction_and_write_only_preservation()
 
     let listed = call(&app, "GET", "/api/router/harnesses", cookie, None).await?;
     assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.body[0]["env"], expected_initial_redacted);
+    let sec_entry = listed
+        .body
+        .as_array()
+        .ok_or("expected array")?
+        .iter()
+        .find(|item| item["name"] == "sec-harness")
+        .ok_or("expected sec-harness in list")?;
+    assert_eq!(sec_entry["env"], expected_initial_redacted);
     assert!(!listed.body.to_string().contains("sk-live-secret"));
 
     // Omitting "env" on a full PUT preserves all existing secrets without wiping them.
@@ -1453,7 +1467,10 @@ async fn router_rules_list_ordering_404_and_validation() -> Result<(), Box<dyn s
         .iter()
         .filter_map(|item| item["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["rule-top", "rule-a", "rule-b"]);
+    assert_eq!(
+        ids,
+        vec!["system-ask-agent", "rule-top", "rule-a", "rule-b"]
+    );
 
     // 404 on GET / PUT / DELETE for missing rule ID
     let missing_get = call(&app, "GET", "/api/router/rules/missing-rule", cookie, None).await?;
@@ -1607,11 +1624,13 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     let list = call(&app, "GET", "/api/router/rules", Some(&cookie), None).await?;
     assert_eq!(list.status, StatusCode::OK);
     let rules = list.body.as_array().ok_or("expected array")?;
-    assert_eq!(rules.len(), 2);
+    assert_eq!(rules.len(), 3);
     assert_eq!(rules[0]["id"], "sys-proc");
     assert_eq!(rules[0]["origin"], "system");
-    assert_eq!(rules[1]["id"], "user-proc");
-    assert_eq!(rules[1]["origin"], "user");
+    assert_eq!(rules[1]["id"], "system-ask-agent");
+    assert_eq!(rules[1]["origin"], "system");
+    assert_eq!(rules[2]["id"], "user-proc");
+    assert_eq!(rules[2]["origin"], "user");
 
     let get_sys = call(
         &app,

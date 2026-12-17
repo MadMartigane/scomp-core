@@ -532,6 +532,11 @@ async fn cli_ask_http_stdio_and_error_exit() -> TestResult {
     let config_path = dir.path().join("scomp.toml");
     let toml_text = render_sandbox_toml(&fake_agent_bin, &SandboxOptions::default())?;
     std::fs::write(&config_path, toml_text)?;
+    scomp_mcp_workbench::sandbox::seed_sandbox_harness(
+        &dir.path().join("scomp.db"),
+        &fake_agent_bin,
+        &SandboxOptions::default(),
+    )?;
     let config_arg = config_path.to_string_lossy().into_owned();
 
     let stdio_output = run_workbench_cli(

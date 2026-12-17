@@ -433,6 +433,7 @@ impl SandboxManager {
         let config_path = dir.path().join(SANDBOX_CONFIG_NAME);
         let db_path = dir.path().join(SANDBOX_DB_NAME);
         std::fs::write(&config_path, toml_text)?;
+        seed_sandbox_harness(&db_path, fake_agent_bin, &options)?;
 
         let config = config::load(Some(&config_path), &|_| None).map_err(map_config_err)?;
         let running = serve(config).await.map_err(map_run_err)?;
@@ -571,9 +572,9 @@ impl SandboxManager {
     }
 }
 
-/// Renders a `scomp.toml` configuration file for the managed `fake-acp-agent` sandbox.
+/// Renders a minimal cold-bootstrap `scomp.toml` configuration file for the managed sandbox.
 pub fn render_sandbox_toml(
-    fake_agent_bin: &Path,
+    _fake_agent_bin: &Path,
     options: &SandboxOptions,
 ) -> Result<String, WorkbenchError> {
     if options.turn_timeout_secs < 1 {
@@ -582,16 +583,8 @@ pub fn render_sandbox_toml(
         ));
     }
 
-    let command_literal = toml_string_literal(&fake_agent_bin.to_string_lossy())?;
-    let args_line = if options.load_only {
-        "args = [\"--load-only\"]"
-    } else {
-        "args = []"
-    };
-
     Ok(format!(
-        "database = \"{SANDBOX_DB_NAME}\"\n\
-         default_harness = \"fake\"\n\n\
+        "database = \"{SANDBOX_DB_NAME}\"\n\n\
          [assistant]\n\
          workdir = \"{SANDBOX_WORKDIR_NAME}\"\n\
          turn_timeout_secs = {timeout}\n\
@@ -599,18 +592,55 @@ pub fn render_sandbox_toml(
          [http]\n\
          bind = \"127.0.0.1:0\"\n\n\
          [admin]\n\
-         bind = \"127.0.0.1:0\"\n\n\
-         [harnesses.fake]\n\
-         command = {command_literal}\n\
-         {args_line}\n",
+         bind = \"127.0.0.1:0\"\n",
         timeout = options.turn_timeout_secs,
         permission = options.permission_default.as_str(),
     ))
 }
 
-fn toml_string_literal(value: &str) -> Result<String, WorkbenchError> {
-    serde_json::to_string(value)
-        .map_err(|err| WorkbenchError::Config(format!("failed to encode string literal: {err}")))
+pub fn seed_sandbox_harness(
+    db_path: &Path,
+    fake_agent_bin: &Path,
+    options: &SandboxOptions,
+) -> Result<(), WorkbenchError> {
+    let store = Store::open(db_path).map_err(map_store_err)?;
+    let args = if options.load_only {
+        vec!["--load-only".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let input = scomp_storage::HarnessInput {
+        command: fake_agent_bin.to_string_lossy().into_owned(),
+        args,
+        env: std::collections::BTreeMap::new(),
+        enabled: true,
+        workdir: None,
+        turn_timeout_secs: None,
+        permission_default: None,
+        capabilities: scomp_storage::HarnessCapabilities::default(),
+        health_check: scomp_storage::HarnessHealthCheck::default(),
+    };
+    if store.harness_get("fake").map_err(map_store_err)?.is_some() {
+        store
+            .harness_update("fake", &input)
+            .map_err(map_store_err)?;
+    } else {
+        store
+            .harness_create("fake", &input)
+            .map_err(map_store_err)?;
+    }
+    let mut cfg = store.router_config_get().map_err(map_store_err)?;
+    cfg.default_harness = Some("fake".to_owned());
+    store
+        .router_config_update(&scomp_storage::RouterConfigInput {
+            strategy: cfg.strategy,
+            default_harness: cfg.default_harness,
+            allow_conversation_reroute: cfg.allow_conversation_reroute,
+            classifier: cfg.classifier,
+            audit: cfg.audit,
+        })
+        .map_err(map_store_err)?;
+    Ok(())
 }
 
 /// Inspects a SQLite database file directly using [`scomp_storage::Store`].
@@ -840,11 +870,10 @@ mod tests {
         };
         let toml = render_sandbox_toml(Path::new("/tmp/bin/fake-acp-agent"), &opts)?;
         assert!(toml.contains("database = \"scomp.db\""));
-        assert!(toml.contains("default_harness = \"fake\""));
         assert!(toml.contains("turn_timeout_secs = 15"));
         assert!(toml.contains("permission_default = \"allow\""));
-        assert!(toml.contains("command = \"/tmp/bin/fake-acp-agent\""));
-        assert!(toml.contains("args = [\"--load-only\"]"));
+        assert!(!toml.contains("default_harness"));
+        assert!(!toml.contains("[harnesses"));
 
         let default_toml = render_sandbox_toml(
             Path::new("/tmp/bin/fake-acp-agent"),

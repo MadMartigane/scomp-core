@@ -1335,7 +1335,7 @@ mod tests {
         let store = Store::open_in_memory()?;
         let config = store.router_config_get()?;
         assert_eq!(config.strategy, RouterStrategy::CapabilityFirst);
-        assert_eq!(config.default_harness, None);
+        assert_eq!(config.default_harness, Some("agy".to_string()));
         assert!(!config.allow_conversation_reroute);
         assert_eq!(config.classifier, ClassifierSettings::default());
         assert_eq!(config.audit, AuditSettings::default());
@@ -1411,7 +1411,7 @@ mod tests {
         let listed = store.harness_list()?;
         assert_eq!(
             listed.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
-            vec!["alpha", "codex"]
+            vec!["agy", "alpha", "codex", "omp"]
         );
 
         // Update preserves created_at
@@ -1537,7 +1537,7 @@ mod tests {
         let listed = store.router_rule_list()?;
         assert_eq!(
             listed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["rule-top", "rule-a", "rule-b"]
+            vec!["system-ask-agent", "rule-top", "rule-a", "rule-b"]
         );
 
         assert_eq!(store.router_rule_get("rule-a")?, Some(r_a.clone()));
@@ -1737,7 +1737,7 @@ mod tests {
         // Router listing returns both system and user rules uniformly ordered by (position, id).
         let listed = store.router_rule_list()?;
         let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, vec!["sys-memory", "user-custom"]);
+        assert_eq!(ids, vec!["sys-memory", "system-ask-agent", "user-custom"]);
 
         // System rules cannot be updated or deleted.
         assert!(matches!(
