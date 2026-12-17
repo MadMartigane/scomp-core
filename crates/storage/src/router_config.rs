@@ -998,8 +998,8 @@ impl Store {
             if !input.enabled {
                 ensure_harness_unreferenced_tx(&tx, name, "disable")?;
             }
-
-[777 more lines in file. Use offset=1001 to continue.]            let resolved_env = resolve_env_update(existing_env, env_update)?;
+            let existing_env: BTreeMap<String, String> = serde_json::from_str(&existing_env_json)?;
+            let resolved_env = resolve_env_update(existing_env, env_update)?;
             let serialized = serialize_harness(input, &resolved_env)?;
             let updated = update_harness_row(&tx, name, input, &serialized)?
                 .ok_or_else(|| StoreError::NotFound("harness not found".to_owned()))?;

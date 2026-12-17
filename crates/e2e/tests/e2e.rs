@@ -998,8 +998,8 @@ async fn admin_api_end_to_end_with_mcp() {
             &http,
             Method::DELETE,
             &format!("{admin_base}/api/tokens/{token_id}"),
-
-[107 more lines in file. Use offset=1001 to continue.]            None,
+            Some(&cookie),
+            None,
         )
         .await;
         assert_eq!(delete_again.status, 404);

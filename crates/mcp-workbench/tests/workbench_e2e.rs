@@ -998,8 +998,8 @@ async fn web_tokens_stdio_scenarios_and_auto_start_serve() -> TestResult {
             .get(format!("{base}/api/status"))
             .send()
             .await?
-
-[196 more lines in file. Use offset=1001 to continue.]            .json()
+            .error_for_status()?
+            .json()
             .await?;
         assert!(
             status.sandbox.running,

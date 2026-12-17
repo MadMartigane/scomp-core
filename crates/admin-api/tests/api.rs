@@ -998,8 +998,8 @@ async fn harness_env_redaction_and_write_only_preservation()
     let expected_initial_redacted = json!({
         "API_KEY": { "set": true },
         "LOG_LEVEL": { "set": true },
-
-[647 more lines in file. Use offset=1001 to continue.]    });
+        "REMOVE_ME": { "set": true }
+    });
     assert_eq!(created.body["env"], expected_initial_redacted);
     assert!(!created.body.to_string().contains("sk-live-secret"));
 
