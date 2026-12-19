@@ -58,6 +58,20 @@ Over Streamable HTTP: endpoint `http://127.0.0.1:8787/mcp` with the header `Auth
 
 The tool input is `{question, conversation_id?}` and its output is `{answer, conversation_id}`. Pass the returned `conversation_id` back to continue the conversation.
 
+### Conversation history
+
+`GET http://127.0.0.1:8787/conversations/{id}/history` with `Authorization: Bearer <token>` replays a conversation directly via ACP `session/load` (no message history is persisted in SQLite). Responses include `Cache-Control: no-store`.
+
+- `200`: `{conversation_id, harness, session_id, items}`.
+- `401`: missing, invalid, or revoked token.
+- `404`: unknown conversation.
+- `409`: harness mismatch or busy turn.
+- `501`: harness does not advertise `loadSession`.
+- `502`: harness error.
+- `504`: timeout.
+
+Port `8788` remains admin-session-only (`scomp_admin` cookie).
+
 ## Configuration
 
 Every table and key is optional. Unknown keys are rejected. Relative paths in the file resolve against the file's directory; relative paths in variables resolve against the current directory. Variables override the file.
@@ -87,7 +101,7 @@ Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent;
 
 ## Harnesses
 
-- Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in `[harnesses.agy]` (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option`.
+- Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in the harness record in the admin UI (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option` when a session is created or resumed.
 - omp: `omp acp`.
 
 The session workdir `assistant/` is self-contained and holds `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`). If a harness ignores these paths, pass its own options through `args` in `[harnesses.<name>]`.

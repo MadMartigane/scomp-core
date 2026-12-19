@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use acp::{AcpHarness, AcpHarnessConfig, HttpMcpServer};
@@ -24,6 +24,37 @@ pub struct Turn {
     pub session_id: Option<String>,
     /// The question, sent unchanged as one text block.
     pub question: String,
+}
+
+/// Role of a replayed message item returned by [`Harness::load_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageRole {
+    User,
+    Assistant,
+    Thought,
+}
+
+/// One chronological item replayed during ACP `session/load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplayedItem {
+    Message {
+        role: MessageRole,
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        title: String,
+        status: Option<String>,
+    },
+}
+
+/// Replayed session history returned by [`Harness::load_session`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedSession {
+    pub session_id: String,
+    pub items: Vec<ReplayedItem>,
 }
 
 /// The harness answer to a [`Turn`].
@@ -105,8 +136,14 @@ pub enum HarnessError {
     Busy,
     #[error("the harness can neither resume nor load a session")]
     ResumeUnsupported,
+    #[error("the harness does not support session/load")]
+    LoadUnsupported,
     #[error("turn timed out after {0}s and was cancelled")]
     TimedOut(u64),
+    #[error("session load timed out after {0}s and the harness connection was reset")]
+    LoadTimedOut(u64),
+    #[error("session history exceeds the replay item or byte limit")]
+    ReplayTooLarge,
     #[error("the turn was cancelled by the harness")]
     Cancelled,
     #[error("the harness refused to answer")]
@@ -121,6 +158,11 @@ pub trait Harness: Send + Sync {
         turn: Turn,
         progress: UnboundedSender<Progress>,
     ) -> BoxFuture<'a, Result<TurnOutcome, HarnessError>>;
+
+    fn load_session<'a>(
+        &'a self,
+        session_id: String,
+    ) -> BoxFuture<'a, Result<LoadedSession, HarnessError>>;
 
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }

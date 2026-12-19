@@ -53,11 +53,6 @@ impl TestEnv {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assistant")).unwrap();
         std::fs::write(dir.path().join("assistant/AGENTS.md"), "test assistant").unwrap();
-        let args = fake_args
-            .iter()
-            .map(|arg| format!("{arg:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let origins = allowed_origins
             .iter()
             .map(|origin| format!("{origin:?}"))
@@ -69,7 +64,6 @@ impl TestEnv {
         };
         let text = format!(
             r#"database = "scomp.db"
-default_harness = "fake"
 
 [assistant]
 workdir = "assistant"
@@ -83,12 +77,38 @@ allowed_origins = [{origins}]
 [admin]
 bind = "127.0.0.1:0"
 {password_line}
-[harnesses.fake]
-command = {FAKE_AGENT:?}
-args = [{args}]
 "#
         );
         std::fs::write(dir.path().join("scomp.toml"), text).unwrap();
+        let store = scomp_storage::Store::open(&dir.path().join("scomp.db")).unwrap();
+        store
+            .harness_create(
+                "fake",
+                &scomp_storage::HarnessInput {
+                    command: FAKE_AGENT.to_owned(),
+                    args: fake_args.iter().map(|arg| (*arg).to_owned()).collect(),
+                    env: std::collections::BTreeMap::new(),
+                    model: None,
+                    enabled: true,
+                    workdir: None,
+                    turn_timeout_secs: None,
+                    permission_default: None,
+                    capabilities: scomp_storage::HarnessCapabilities::default(),
+                    health_check: scomp_storage::HarnessHealthCheck::default(),
+                },
+            )
+            .unwrap();
+        let mut cfg = store.router_config_get().unwrap();
+        cfg.default_harness = Some("fake".to_owned());
+        store
+            .router_config_update(&scomp_storage::RouterConfigInput {
+                strategy: cfg.strategy,
+                default_harness: cfg.default_harness,
+                allow_conversation_reroute: cfg.allow_conversation_reroute,
+                classifier: cfg.classifier,
+                audit: cfg.audit,
+            })
+            .unwrap();
         Self { dir }
     }
 
@@ -736,10 +756,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
     let missing_out = String::from_utf8(missing.stdout).unwrap();
     assert!(missing_out.contains("exists=false\n"), "{missing_out}");
     assert!(
-        missing_out.contains("default_harness=agy\n"),
-        "{missing_out}"
-    );
-    assert!(
         missing_out.contains("has_password=false\n"),
         "{missing_out}"
     );
@@ -749,8 +765,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
             "--config",
             cfg_arg,
             "init",
-            "--default-harness",
-            "omp",
             "--http-bind",
             "127.0.0.1:9100",
             "--admin-bind",
@@ -769,7 +783,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
     assert!(shown.status.success());
     let shown_out = String::from_utf8(shown.stdout).unwrap();
     assert!(shown_out.contains("exists=true\n"), "{shown_out}");
-    assert!(shown_out.contains("default_harness=omp\n"), "{shown_out}");
     assert!(
         shown_out.contains("http_bind=127.0.0.1:9100\n"),
         "{shown_out}"
@@ -782,7 +795,6 @@ fn cli_init_inspects_creates_and_preserves_custom_config() {
 
     let custom_toml = "\
 database = \"custom/scomp.db\"
-default_harness = \"custom\"
 
 [assistant]
 workdir = \"custom-assistant\"
@@ -797,10 +809,6 @@ allowed_origins = [\"https://ui.local\"]
 [admin]
 bind = \"127.0.0.1:8788\"
 password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$keep$hash\"
-
-[harnesses.custom]
-command = \"my-acp-bin\"
-args = [\"--acp\"]
 ";
     std::fs::write(&cfg_path, custom_toml).unwrap();
 
@@ -816,7 +824,6 @@ args = [\"--acp\"]
 
     let loaded = config::load(Some(&cfg_path), &|_| None).unwrap();
     assert_eq!(loaded.database, dir.path().join("custom/scomp.db"));
-    assert_eq!(loaded.default_harness, "custom");
     assert_eq!(loaded.assistant.turn_timeout_secs, 42);
     assert_eq!(loaded.http.allowed_hosts, ["custom.local"]);
     assert_eq!(loaded.http.allowed_origins, ["https://ui.local"]);
@@ -828,7 +835,6 @@ args = [\"--acp\"]
         loaded.admin.password_hash.as_deref(),
         Some("$argon2id$v=19$m=19456,t=2,p=1$keep$hash")
     );
-    assert_eq!(loaded.harnesses["custom"].command, "my-acp-bin");
 
     for bad_stdin in ["", "   \n"] {
         let bad_pw = run_cli(
@@ -893,6 +899,7 @@ async fn empty_question_refusal_and_concurrent_busy_errors() {
 struct AdminReply {
     status: u16,
     set_cookie: Option<String>,
+    cache_control: Option<String>,
     body: serde_json::Value,
 }
 
@@ -916,11 +923,16 @@ async fn admin_call(
         .headers()
         .get("set-cookie")
         .map(|value| value.to_str().unwrap().to_owned());
+    let cache_control = response
+        .headers()
+        .get("cache-control")
+        .map(|value| value.to_str().unwrap().to_owned());
     let bytes = response.bytes().await.unwrap();
     let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     AdminReply {
         status,
         set_cookie,
+        cache_control,
         body,
     }
 }
@@ -1134,21 +1146,8 @@ async fn admin_api_end_to_end_with_mcp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn harness_model_is_applied_via_acp_config_option() {
+async fn harness_model_defaults_when_unset() {
     within(async {
-        let env_with_model = TestEnv::new(60, "reject", &[]);
-        let mut toml = std::fs::read_to_string(env_with_model.config_path()).unwrap();
-        toml.push_str("model = \"gemini-4-hydrogen-medium\"\n");
-        std::fs::write(env_with_model.config_path(), toml).unwrap();
-
-        let running = start_serve(env_with_model.config()).await.unwrap();
-        let (_, secret) = env_with_model.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
-        let (answer, _) = answer_of(&ask(&client, "model", None).await);
-        assert_eq!(answer, "model: gemini-4-hydrogen-medium");
-        let _ = client.cancel().await;
-        running.shutdown().await;
-
         let env_default = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env_default.config()).await.unwrap();
         let (_, secret) = env_default.store().token_create("e2e").unwrap();
@@ -1156,6 +1155,516 @@ async fn harness_model_is_applied_via_acp_config_option() {
         let (answer, _) = answer_of(&ask(&client, "model", None).await);
         assert_eq!(answer, "model: default-model");
         let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_model_is_read_from_sqlite() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let store = env.store();
+        let record = store.harness_get("fake").unwrap().unwrap();
+        store
+            .harness_update(
+                "fake",
+                &scomp_storage::HarnessInput {
+                    command: record.command,
+                    model: Some("configured-model".to_owned()),
+                    args: record.args,
+                    env: record.env,
+                    enabled: record.enabled,
+                    workdir: record.workdir,
+                    turn_timeout_secs: record.turn_timeout_secs,
+                    permission_default: record.permission_default,
+                    capabilities: record.capabilities,
+                    health_check: record.health_check,
+                },
+            )
+            .unwrap();
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = store.token_create("e2e-model").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (answer, _) = answer_of(&ask(&client, "model", None).await);
+        assert_eq!(answer, "model: configured-model");
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_load_session_replays_turns_and_rejects_no_load() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, MessageRole, PermissionDefault,
+        ReplayedItem, Turn,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let make_harness = |args: &[&str]| {
+            AcpHarness::new(AcpHarnessConfig {
+                command: FAKE_AGENT.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                env: std::collections::BTreeMap::new(),
+                workdir: dir.path().to_path_buf(),
+                turn_timeout: Duration::from_secs(30),
+                permission_default: PermissionDefault::Reject,
+                mcp_servers: Vec::new(),
+                model: None,
+            })
+        };
+
+        let harness = make_harness(&[]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome1 = harness
+            .ask(
+                Turn {
+                    session_id: None,
+                    question: "hello".to_owned(),
+                },
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome1.answer, "echo: hello");
+
+        let outcome2 = harness
+            .ask(
+                Turn {
+                    session_id: Some(outcome1.session_id.clone()),
+                    question: "second".to_owned(),
+                },
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome2.answer, "echo: second");
+
+        let loaded = harness
+            .load_session(outcome1.session_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(loaded.session_id, outcome1.session_id);
+        assert_eq!(
+            loaded.items,
+            vec![
+                ReplayedItem::Message {
+                    role: MessageRole::User,
+                    text: "hello".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Assistant,
+                    text: "echo: hello".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::User,
+                    text: "second".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Assistant,
+                    text: "echo: second".to_owned(),
+                },
+            ]
+        );
+        harness.shutdown().await;
+
+        let no_load = make_harness(&["--no-load"]);
+        let outcome = no_load
+            .ask(
+                Turn {
+                    session_id: None,
+                    question: "hello".to_owned(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        let err = no_load.load_session(outcome.session_id).await.unwrap_err();
+        assert!(
+            matches!(err, HarnessError::LoadUnsupported),
+            "expected HarnessError::LoadUnsupported, got {err:?}"
+        );
+        no_load.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_load_session_rejects_concurrent_cold_ask() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault, Turn,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let harness = AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: vec![
+                "--load-only".to_owned(),
+                "--load-delay-ms".to_owned(),
+                "100".to_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_timeout: Duration::from_secs(5),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ask_result, load_result) = tokio::join!(
+            harness.ask(
+                Turn {
+                    session_id: Some("cold-session".to_owned()),
+                    question: "hello".to_owned(),
+                },
+                tx,
+            ),
+            async {
+                tokio::task::yield_now().await;
+                harness.load_session("cold-session".to_owned()).await
+            }
+        );
+
+        let outcome = ask_result.unwrap();
+        assert_eq!(outcome.answer, "echo: hello");
+        assert!(matches!(load_result, Err(HarnessError::Busy)));
+        harness.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_load_timeout_resets_connection_without_cancelling() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let cancel_log = dir.path().join("cancel.log");
+        let harness = AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: vec![
+                "--load-hang".to_owned(),
+                "--cancel-log".to_owned(),
+                cancel_log.to_string_lossy().into_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_timeout: Duration::from_secs(1),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        });
+
+        let error = harness.load_session("hang".to_owned()).await.unwrap_err();
+        assert!(matches!(error, HarnessError::LoadTimedOut(1)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!cancel_log.exists());
+
+        let loaded = harness.load_session("other".to_owned()).await.unwrap();
+        assert_eq!(loaded.session_id, "other");
+        assert!(loaded.items.is_empty());
+        harness.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_conversation_history_replays_and_returns_501_when_unsupported() {
+    within(async {
+        let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
+        assert!(hash_out.status.success());
+        let hash = String::from_utf8(hash_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let http = reqwest::Client::new();
+
+        // Default fake-acp-agent supports session/load replay.
+        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+        let admin_base = format!("http://{}", running.admin_addr);
+        let (_, secret) = env.store().token_create("e2e-history").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let (ans1, conv_id) = answer_of(&ask(&client, "hello", None).await);
+        assert_eq!(ans1, "echo: hello");
+        let (ans2, conv_id2) = answer_of(&ask(&client, "second", Some(&conv_id)).await);
+        assert_eq!(ans2, "echo: second");
+        assert_eq!(conv_id2, conv_id);
+        let _ = client.cancel().await;
+
+        let login = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/login"),
+            None,
+            Some(serde_json::json!({ "password": "admin-pass" })),
+        )
+        .await;
+        assert_eq!(login.status, 204);
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let history = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/api/conversations/{conv_id}/history"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(history.status, 200);
+        assert_eq!(history.cache_control.as_deref(), Some("no-store"));
+        assert_eq!(history.body["conversation_id"], conv_id);
+        assert_eq!(history.body["harness"], "fake");
+        assert_eq!(
+            history.body["items"],
+            serde_json::json!([
+                { "kind": "message", "role": "user", "text": "hello" },
+                { "kind": "message", "role": "assistant", "text": "echo: hello" },
+                { "kind": "message", "role": "user", "text": "second" },
+                { "kind": "message", "role": "assistant", "text": "echo: second" },
+            ])
+        );
+        running.shutdown().await;
+
+        // --no-load advertises loadSession: false and must return 501 Not Implemented.
+        let env = TestEnv::with_options(60, "reject", &["--no-load"], &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+        let admin_base = format!("http://{}", running.admin_addr);
+        let (_, secret) = env.store().token_create("e2e-no-load").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let (ans, conv_id) = answer_of(&ask(&client, "hello", None).await);
+        assert_eq!(ans, "echo: hello");
+        let _ = client.cancel().await;
+
+        let login = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/login"),
+            None,
+            Some(serde_json::json!({ "password": "admin-pass" })),
+        )
+        .await;
+        assert_eq!(login.status, 204);
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let history = admin_call(
+            &http,
+            Method::GET,
+            &format!("{admin_base}/api/conversations/{conv_id}/history"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(history.status, 501);
+        assert!(
+            history.body["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("does not support session/load")),
+            "unexpected 501 error body: {}",
+            history.body
+        );
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
+    within(async {
+        let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
+        assert!(hash_out.status.success());
+        let hash = String::from_utf8(hash_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let http = reqwest::Client::new();
+
+        // Default fake-acp-agent supports session/load replay.
+        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+        let mcp_base = format!("http://{}", running.mcp_addr);
+        let admin_base = format!("http://{}", running.admin_addr);
+        let (_, secret_valid) = env.store().token_create("e2e-mcp-history-valid").unwrap();
+        let (revoked_tok, secret_revoked) =
+            env.store().token_create("e2e-mcp-history-revoked").unwrap();
+        assert!(env.store().token_revoke(revoked_tok.id).unwrap());
+
+        let client = http_client(&running, &secret_valid, &ProgressCounter::default()).await;
+        let (ans1, conv_id) = answer_of(&ask(&client, "hello", None).await);
+        assert_eq!(ans1, "echo: hello");
+        let (ans2, conv_id2) = answer_of(&ask(&client, "second", Some(&conv_id)).await);
+        assert_eq!(ans2, "echo: second");
+        assert_eq!(conv_id2, conv_id);
+        let _ = client.cancel().await;
+
+        let history_url = format!("{mcp_base}/conversations/{conv_id}/history");
+
+        // Missing, invalid, and revoked Bearer tokens must return 401 with WWW-Authenticate: Bearer.
+        let missing = http.get(&history_url).send().await.unwrap();
+        assert_eq!(missing.status(), 401);
+        assert_eq!(
+            missing
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        let invalid = http
+            .get(&history_url)
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 401);
+        assert_eq!(
+            invalid
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        let revoked = http
+            .get(&history_url)
+            .bearer_auth(&secret_revoked)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), 401);
+        assert_eq!(
+            revoked
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        // Valid Bearer token returns 200, Cache-Control: no-store, and chronological replayed items.
+        let ok = http
+            .get(&history_url)
+            .bearer_auth(&secret_valid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(
+            ok.headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(body["conversation_id"], conv_id);
+        assert_eq!(body["harness"], "fake");
+        assert_eq!(
+            body["items"],
+            serde_json::json!([
+                { "kind": "message", "role": "user", "text": "hello" },
+                { "kind": "message", "role": "assistant", "text": "echo: hello" },
+                { "kind": "message", "role": "user", "text": "second" },
+                { "kind": "message", "role": "assistant", "text": "echo: second" },
+            ])
+        );
+
+        // Unknown conversation -> 404 with Cache-Control: no-store.
+        let not_found = http
+            .get(format!("{mcp_base}/conversations/does-not-exist/history"))
+            .bearer_auth(&secret_valid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), 404);
+        assert_eq!(
+            not_found
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // Harness mismatch -> 409 with Cache-Control: no-store.
+        env.store()
+            .conversation_insert("other-conv", "other-harness", "sess-x")
+            .unwrap();
+        let mismatch = http
+            .get(format!("{mcp_base}/conversations/other-conv/history"))
+            .bearer_auth(&secret_valid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), 409);
+        assert_eq!(
+            mismatch
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // Port 8788 isolation: admin API must reject Bearer token without admin session cookie.
+        let admin_res = http
+            .get(format!("{admin_base}/api/conversations/{conv_id}/history"))
+            .bearer_auth(&secret_valid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_res.status(), 401);
+
+        running.shutdown().await;
+
+        // --no-load advertises loadSession: false and must return 501 Not Implemented.
+        let env = TestEnv::with_options(60, "reject", &["--no-load"], &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+        let mcp_base = format!("http://{}", running.mcp_addr);
+        let (_, secret_valid) = env.store().token_create("e2e-mcp-no-load").unwrap();
+        let client = http_client(&running, &secret_valid, &ProgressCounter::default()).await;
+
+        let (ans, conv_id) = answer_of(&ask(&client, "hello", None).await);
+        assert_eq!(ans, "echo: hello");
+        let _ = client.cancel().await;
+
+        let no_load = http
+            .get(format!("{mcp_base}/conversations/{conv_id}/history"))
+            .bearer_auth(&secret_valid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_load.status(), 501);
+        assert_eq!(
+            no_load
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body: serde_json::Value = no_load.json().await.unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("does not support session/load")),
+            "unexpected 501 error body: {body}"
+        );
+
         running.shutdown().await;
     })
     .await;

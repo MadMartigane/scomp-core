@@ -170,6 +170,18 @@ async fn web_playground_sandbox_lifecycle_ask_progress_and_inspect() -> TestResu
                     body.contains("MCP Client Simulator"),
                     "GET / missing 'MCP Client Simulator'"
                 );
+                for forbidden in ["scomp-core State", "tab-memory", "tab-tokens"] {
+                    assert!(
+                        !body.contains(forbidden),
+                        "GET / must not contain legacy marker '{forbidden}'"
+                    );
+                }
+                for required in ["chat-thread", "Conversations"] {
+                    assert!(
+                        body.contains(required),
+                        "GET / missing required marker '{required}'"
+                    );
+                }
             }
         }
 
@@ -295,6 +307,85 @@ async fn web_playground_sandbox_lifecycle_ask_progress_and_inspect() -> TestResu
         assert!(
             has_conversation,
             "expected {conversation_id} in conversations: {inspect_json}"
+        );
+
+        // Load conversation history via ACP session/load replay before restart.
+        let expected_items = [
+            serde_json::json!({
+                "kind": "message",
+                "role": "user",
+                "text": "memory-roundtrip",
+            }),
+            serde_json::json!({
+                "kind": "message",
+                "role": "assistant",
+                "text": "memory: fake-value",
+            }),
+        ];
+        let history_resp: serde_json::Value = client
+            .post(format!("{base}/api/conversations/history"))
+            .json(&scomp_mcp_workbench::model::ConversationHistoryRequest {
+                target: TargetMode::Sandbox,
+                conversation_id: conversation_id.clone(),
+                mcp_url: None,
+                bearer_token: None,
+                config_path: None,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(history_resp["conversation_id"], conversation_id);
+        let items = history_resp["items"]
+            .as_array()
+            .ok_or("history response missing items array")?;
+        assert_eq!(
+            items.as_slice(),
+            &expected_items,
+            "unexpected replayed items: {history_resp}"
+        );
+
+        // Verify External ("Real Server") mode loads history via Bearer token with no admin password.
+        let ext_history_resp: serde_json::Value = client
+            .post(format!("{base}/api/conversations/history"))
+            .json(&scomp_mcp_workbench::model::ConversationHistoryRequest {
+                target: TargetMode::External,
+                conversation_id: conversation_id.clone(),
+                mcp_url: Some(mcp_url.clone()),
+                bearer_token: Some(default_token.clone()),
+                config_path: None,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(ext_history_resp["conversation_id"], conversation_id);
+        let ext_items = ext_history_resp["items"]
+            .as_array()
+            .ok_or("external history response missing items array")?;
+        assert_eq!(
+            ext_items.as_slice(),
+            &expected_items,
+            "unexpected external replayed items: {ext_history_resp}"
+        );
+
+        let ext_unauth_resp = client
+            .post(format!("{base}/api/conversations/history"))
+            .json(&scomp_mcp_workbench::model::ConversationHistoryRequest {
+                target: TargetMode::External,
+                conversation_id: conversation_id.clone(),
+                mcp_url: Some(mcp_url.clone()),
+                bearer_token: Some("invalid-token".to_owned()),
+                config_path: None,
+            })
+            .send()
+            .await?;
+        assert_eq!(
+            ext_unauth_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for invalid bearer token on external history request"
         );
 
         // Probe auth / Origin / Host enforcement.
@@ -530,8 +621,13 @@ async fn cli_ask_http_stdio_and_error_exit() -> TestResult {
     std::fs::create_dir_all(&workdir)?;
     std::fs::write(workdir.join("AGENTS.md"), "# Test Assistant\n")?;
     let config_path = dir.path().join("scomp.toml");
-    let toml_text = render_sandbox_toml(&fake_agent_bin, &SandboxOptions::default())?;
+    let toml_text = render_sandbox_toml(&SandboxOptions::default())?;
     std::fs::write(&config_path, toml_text)?;
+    scomp_mcp_workbench::sandbox::seed_sandbox_harness(
+        &dir.path().join("scomp.db"),
+        &fake_agent_bin,
+        &SandboxOptions::default(),
+    )?;
     let config_arg = config_path.to_string_lossy().into_owned();
 
     let stdio_output = run_workbench_cli(
@@ -560,6 +656,28 @@ async fn cli_ask_http_stdio_and_error_exit() -> TestResult {
             .is_some_and(|id| id.len() == 32),
         "expected 32-hex conversation_id in {stdio_json}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandbox_restart_persists_load_only_options() -> TestResult {
+    let (fake_agent_bin, _) = ensure_test_binaries()?;
+    let manager = SandboxManager::new();
+    manager
+        .start(&fake_agent_bin, SandboxOptions::default())
+        .await?;
+    let options = SandboxOptions {
+        load_only: true,
+        ..SandboxOptions::default()
+    };
+    let status = manager.restart(Some(options.clone())).await?;
+    assert_eq!(status.options, Some(options));
+
+    let db_path = manager.db_path().await.ok_or("missing sandbox database")?;
+    let store = scomp_storage::Store::open(&db_path)?;
+    let harness = store.harness_get("fake")?.ok_or("missing fake harness")?;
+    assert_eq!(harness.args, vec!["--load-only"]);
+    manager.stop().await;
     Ok(())
 }
 
