@@ -61,8 +61,12 @@ dist:
 # Run lint, UI guardrails, and tests quickly
 check: lint check-ui test
 
-# Run all CI checks locally (lint + check-ui + test + dist)
-ci: lint check-ui test dist
+# Run all CI checks locally (lint + check-ui + deny + test + dist)
+ci: lint check-ui deny test dist
+
+# Check dependency advisories, licenses, bans, and sources
+deny:
+    cargo deny --locked check
 
 # Build the scomp-core and fake-acp-agent binaries required by the MCP Client Simulator
 [private]

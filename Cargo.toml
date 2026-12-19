@@ -41,6 +41,10 @@ wasm-bindgen-cli-support = "=0.2.130"
 wasm-bindgen-futures = "0.4.80"
 web-sys = "0.3.107"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
@@ -48,6 +52,9 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+await_holding_lock = "deny"
+mem_forget = "deny"
+disallowed_methods = "deny"
 
 [profile.release]
 lto = true

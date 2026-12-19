@@ -6,8 +6,8 @@ All repository artifacts MUST be written in **English**, regardless of chat lang
 
 ## Workspace Rust Standards
 
-- **Edition & Safety**: Rust `edition = "2024"`, `#![forbid(unsafe_code)]`.
-- **Clippy Lints**: `Cargo.toml` denies `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, and `dbg_macro` outside `#[cfg(test)]`. Use `.get()`/`.zip()` and propagate `Result` cleanly.
+- **Edition & Safety**: Rust `edition = "2024"`; `[workspace.lints.rust]` sets `unsafe_code = "forbid"` (native and `wasm32`) and `unused_must_use = "deny"`.
+- **Clippy Lints**: `[workspace.lints.clippy]` in `Cargo.toml` denies `unwrap_used`, `expect_used`, and `panic` (allowed in tests via `clippy.toml`), plus `todo`, `unimplemented`, `dbg_macro`, `await_holding_lock`, and `mem_forget`. Use `.get()`/`.zip()` and propagate `Result` cleanly.
 - **Formatting & Lockfile**: Pass `cargo fmt --all --check`, use `--locked` for `cargo clippy` and `cargo test`, and avoid unnecessary crate dependencies.
 
 ## Domain Rules Index
@@ -21,4 +21,8 @@ All repository artifacts MUST be written in **English**, regardless of chat lang
 
 - `just check-ui` — runs `cargo xtask check-ui` (CSS tokens, WCAG AA contrast, accessibility, DOM/CSP hygiene, doc parity)
 - `just check` — runs `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo xtask check-ui`, and `cargo test --locked --workspace`
-- `just ci` — adds `cargo xtask dist` (WASM build and embedded binary packaging)
+- `just ci` — adds `cargo deny --locked check` and `cargo xtask dist` (WASM build and embedded binary packaging)
+- `just deny` — runs `cargo deny --locked check` (dependency advisories, licenses, bans, sources)
+- `./scripts/verify.sh fast` / `full` — harness-agnostic verification entrypoint for any agent hook or local shell
+- Optional Git hook: `git config core.hooksPath .githooks` (runs `scripts/verify.sh fast` on `pre-commit`)
+- `rust-analyzer` — `rust-toolchain.toml` pins `rust-analyzer` on `1.100.1` (MCP server wiring is deferred until a canonical upstream package/version is standardized)
