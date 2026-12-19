@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install binaryen
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Verify tag matches workspace version
+        run: |
+          version="$(cargo xtask version)"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+          echo "SCOMP_VERSION=${version}" >> "${GITHUB_ENV}"
+      - name: Dist
+        run: cargo xtask dist
+      - name: Smoke check binary version
+        run: |
+          output="$(target/dist/scomp-core --version)"
+          echo "${output}"
+          test "${output}" = "scomp-core ${GITHUB_REF_NAME#v}"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp target/dist/scomp-core target/dist/scomp-core-x86_64-unknown-linux-gnu
+          # SemVer pre-release: a hyphen before any '+' build metadata marks a pre-release.
+          version_core="${SCOMP_VERSION%%+*}"
+          prerelease_args=()
+          if [[ "${version_core}" == *-* ]]; then
+            prerelease_args=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" target/dist/scomp-core-x86_64-unknown-linux-gnu \
+            --verify-tag \
+            --generate-notes \
+            --title "scomp-core ${GITHUB_REF_NAME}" \
+            "${prerelease_args[@]}"

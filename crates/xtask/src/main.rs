@@ -1,6 +1,7 @@
 //! Build tooling: `cargo xtask dist` produces the single `scomp-core` binary with the admin UI embedded.
 #![forbid(unsafe_code)]
 
+mod bump;
 mod ui_guard;
 
 use std::env;
@@ -8,13 +9,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use wasm_bindgen_cli_support::Bindgen;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "usage: cargo xtask <dist|ui|check-ui>";
+const USAGE: &str = "usage: cargo xtask <dist|ui|check-ui|bump|version>";
 const UI_PACKAGE: &str = "scomp-admin-ui";
 const UI_WASM_NAME: &str = "scomp_admin_ui";
 pub(crate) const UI_STATIC_FILES: [&str; 5] = [
@@ -41,6 +42,8 @@ fn main() -> ExitCode {
         [cmd] if cmd == "dist" => dist(),
         [cmd] if cmd == "ui" => ui(),
         [cmd] if cmd == "check-ui" => check_ui(),
+        [cmd] if cmd == "version" => version(),
+        [cmd, target] if cmd == "bump" => bump(target),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -69,6 +72,59 @@ fn check_ui() -> Result<()> {
     println!(
         "xtask: check-ui passed ({} static files verified)",
         UI_STATIC_FILES.len()
+    );
+    Ok(())
+}
+
+fn version() -> Result<()> {
+    let root = workspace_root()?;
+    let current = bump::read_workspace_version(&root)?;
+    println!("{current}");
+    Ok(())
+}
+
+fn bump(target: &str) -> Result<()> {
+    let root = workspace_root()?;
+    let manifest_path = root.join("Cargo.toml");
+    let lock_path = root.join("Cargo.lock");
+    // All validation happens before the first write: parse the manifest, resolve the
+    // target, and produce the rewritten content while the tree is still untouched.
+    let content = bump::read_manifest_content(&root)?;
+    let current = bump::parse_workspace_version(&content)?;
+    let target = bump::BumpTarget::parse(target)?;
+    let next = bump::next_version(&current, target)?;
+    let rewritten = bump::rewrite_workspace_version(&content, &next)?;
+
+    // Snapshot the lockfile so a failed regeneration can roll both files back.
+    let lock_snapshot = fs::read(&lock_path).ok();
+
+    step(&format!("bump workspace version {current} -> {next}"));
+    fs::write(&manifest_path, rewritten)?;
+
+    step("regenerate Cargo.lock via cargo metadata");
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let mut metadata = Command::new(cargo);
+    metadata
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(&root)
+        .stdout(Stdio::null());
+    if let Err(error) = run_checked(&mut metadata) {
+        // Best-effort rollback: a failed bump must leave the tree untouched.
+        let _ = fs::write(&manifest_path, &content);
+        match lock_snapshot {
+            Some(snapshot) => {
+                let _ = fs::write(&lock_path, snapshot);
+            }
+            None => {
+                let _ = fs::remove_file(&lock_path);
+            }
+        }
+        return Err(error);
+    }
+
+    println!("xtask: bumped workspace version {current} -> {next}");
+    println!(
+        "xtask: next steps: update CHANGELOG.md, commit the change, run `git tag v{next}`, then push"
     );
     Ok(())
 }

@@ -58,6 +58,14 @@ ui:
 dist:
     cargo xtask dist
 
+# Print the current workspace version
+version:
+    cargo xtask version
+
+# Bump the workspace version (major|minor|patch|X.Y.Z) and regenerate Cargo.lock
+bump TARGET:
+    cargo xtask bump {{TARGET}}
+
 # Run lint, UI guardrails, and tests quickly
 check: lint check-ui test
 
