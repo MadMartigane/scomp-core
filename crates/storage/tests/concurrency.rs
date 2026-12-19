@@ -52,6 +52,7 @@ fn test_harness_input() -> HarnessInput {
         command: "codex-acp".to_owned(),
         args: Vec::new(),
         env: Default::default(),
+        model: None,
         enabled: true,
         workdir: None,
         turn_timeout_secs: None,

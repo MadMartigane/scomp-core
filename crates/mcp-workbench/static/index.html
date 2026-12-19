@@ -156,75 +156,95 @@
         </div>
 
         <div class="playground-grid">
-          <!-- Left: Request Builder -->
-          <div class="playground-col">
-            <div class="field-row">
-              <label class="field field--grow">
-                <span class="field-label">conversation_id</span>
-                <input id="conversation-id" class="input" type="text" placeholder="Empty starts a new conversation">
-              </label>
-              <div class="field-btn-align">
-                <button id="new-conv-btn" type="button" class="btn btn--ghost btn--sm">New Conversation</button>
+          <!-- Left: Compact Conversations Sidebar -->
+          <aside class="conv-sidebar" aria-labelledby="conversations-heading">
+            <div class="conv-sidebar-head">
+              <div class="conv-sidebar-title-row">
+                <h3 id="conversations-heading" class="subpanel-title">Conversations</h3>
+                <span id="count-conversations" class="pill pill--muted">0</span>
+              </div>
+              <div class="btn-row btn-row--wrap">
+                <button id="new-conv-btn" type="button" class="btn btn--primary btn--xs">New Conversation</button>
+                <button id="inspect-refresh-btn" type="button" class="btn btn--secondary btn--xs">Refresh</button>
               </div>
             </div>
-
-            <div class="field">
-              <span class="field-label">Quick-Fill Prompts (fake-acp-agent &amp; MCP)</span>
-              <div id="prompt-chips" class="chip-row">
-                <button type="button" class="chip" data-prompt="hello">hello</button>
-                <button type="button" class="chip" data-prompt="history">history</button>
-                <button type="button" class="chip" data-prompt="session">session</button>
-                <button type="button" class="chip" data-prompt="memory-roundtrip">memory-roundtrip</button>
-                <button type="button" class="chip" data-prompt="memory-lifecycle">memory-lifecycle</button>
-                <button type="button" class="chip" data-prompt="permission">permission</button>
-                <button type="button" class="chip" data-prompt="refuse">refuse</button>
-                <button type="button" class="chip" data-prompt="slow-busy">slow-busy</button>
-                <button type="button" class="chip" data-prompt="release-slow">release-slow</button>
-                <button type="button" class="chip" data-prompt="sleep">sleep</button>
-              </div>
+            <span id="inspect-source" class="meta-text">Not loaded</span>
+            <div id="inspect-error" class="alert alert--error" role="alert" hidden></div>
+            <div id="conv-list" class="conv-list">
+              <div class="empty-state">Click Refresh to load conversations.</div>
             </div>
+          </aside>
 
-            <label class="field">
-              <span class="field-label">Question</span>
-              <textarea id="question-input" class="input textarea" rows="4" placeholder="Enter question or fake-acp-agent trigger..."></textarea>
-            </label>
-
-            <div class="btn-row btn-row--wrap">
-              <button id="send-ask-btn" type="button" class="btn btn--primary">Send ask_assistant</button>
-              <button id="list-tools-btn" type="button" class="btn btn--secondary">List Tools</button>
-              <button id="cancel-btn" type="button" class="btn btn--danger" disabled>Cancel In-Flight</button>
-              <button id="probe-auth-btn" type="button" class="btn btn--ghost">HTTP Auth &amp; Origin Probe</button>
-            </div>
-          </div>
-
-          <!-- Right: Live Progress & Structured Response -->
-          <div class="playground-col">
-            <div class="subpanel">
-              <div class="subpanel-header">
-                <span class="subpanel-title">SSE Progress Stream (<code>/api/events</code>)</span>
-                <button id="clear-progress-btn" type="button" class="btn btn--ghost btn--xs">Clear Log</button>
-              </div>
-              <div id="progress-log" class="progress-log" aria-live="polite">
-                <div class="empty-state">Waiting for notifications/progress events...</div>
-              </div>
-            </div>
-
-            <div class="subpanel">
-              <div class="subpanel-header">
-                <span class="subpanel-title">Response Viewer</span>
-                <span id="response-meta" class="meta-text">No request sent yet</span>
-              </div>
-              <div id="response-error" class="alert alert--error" role="alert" hidden></div>
-              <div id="response-summary" class="response-summary" hidden>
-                <div class="response-kv">
-                  <span class="kv-label">conversation_id</span>
-                  <code id="resp-conv-id" class="kv-code">—</code>
+          <!-- Right: Chronological Chat Thread & Composer -->
+          <div class="chat-pane">
+            <div class="chat-header">
+              <div class="chat-header-id">
+                <label class="field field--grow">
+                  <span class="field-label">conversation_id</span>
+                  <input id="conversation-id" class="input" type="text" placeholder="New conversation">
+                </label>
+                <div class="field-btn-align">
+                  <button id="load-history-btn" type="button" class="btn btn--secondary btn--sm" disabled>Load History</button>
                 </div>
-                <div class="response-answer" id="resp-answer"></div>
               </div>
-              <details id="response-raw-details" class="raw-details">
+              <span id="response-meta" class="meta-text">No request sent yet</span>
+            </div>
+
+            <div id="response-error" class="alert alert--error" role="alert" hidden></div>
+
+            <div id="chat-thread" class="chat-thread" role="log" aria-live="polite">
+              <div class="empty-state">Start a new conversation or select one from the list to load its history via ACP session/load.</div>
+            </div>
+
+            <div class="chat-composer">
+              <div class="field">
+                <span class="field-label">Quick-Fill Prompts (fake-acp-agent &amp; MCP)</span>
+                <div id="prompt-chips" class="chip-row">
+                  <button type="button" class="chip" data-prompt="hello">hello</button>
+                  <button type="button" class="chip" data-prompt="history">history</button>
+                  <button type="button" class="chip" data-prompt="session">session</button>
+                  <button type="button" class="chip" data-prompt="memory-roundtrip">memory-roundtrip</button>
+                  <button type="button" class="chip" data-prompt="memory-lifecycle">memory-lifecycle</button>
+                  <button type="button" class="chip" data-prompt="permission">permission</button>
+                  <button type="button" class="chip" data-prompt="refuse">refuse</button>
+                  <button type="button" class="chip" data-prompt="slow-busy">slow-busy</button>
+                  <button type="button" class="chip" data-prompt="release-slow">release-slow</button>
+                  <button type="button" class="chip" data-prompt="sleep">sleep</button>
+                </div>
+              </div>
+
+              <label class="field">
+                <span class="field-label">Question</span>
+                <textarea id="question-input" class="input textarea" rows="3" placeholder="Enter question or fake-acp-agent trigger..."></textarea>
+              </label>
+
+              <div class="btn-row btn-row--wrap">
+                <button id="send-ask-btn" type="button" class="btn btn--primary">Send ask_assistant</button>
+                <button id="cancel-btn" type="button" class="btn btn--danger" disabled>Cancel In-Flight</button>
+                <button id="list-tools-btn" type="button" class="btn btn--secondary">List Tools</button>
+                <button id="probe-auth-btn" type="button" class="btn btn--ghost">HTTP Auth &amp; Origin Probe</button>
+              </div>
+            </div>
+
+            <div class="details-stack">
+              <details class="details-panel">
+                <summary>SSE Progress Stream (<code>/api/events</code>)</summary>
+                <div class="details-panel-body">
+                  <div class="subpanel-header">
+                    <span class="meta-text">Live notifications/progress feed</span>
+                    <button id="clear-progress-btn" type="button" class="btn btn--ghost btn--xs">Clear Log</button>
+                  </div>
+                  <div id="progress-log" class="progress-log" aria-live="polite">
+                    <div class="empty-state">Waiting for notifications/progress events...</div>
+                  </div>
+                </div>
+              </details>
+
+              <details id="response-raw-details" class="details-panel raw-details">
                 <summary>Raw JSON</summary>
-                <pre id="response-raw" class="code-block">{}</pre>
+                <div class="details-panel-body">
+                  <pre id="response-raw" class="code-block">{}</pre>
+                </div>
               </details>
             </div>
           </div>
@@ -246,86 +266,6 @@
             </div>
           </div>
           <div id="scenarios-list" class="scenarios-list"></div>
-        </div>
-
-        <div class="verification-block">
-          <div class="subsection-header">
-            <h3 class="subsection-title">scomp-core State</h3>
-            <div class="btn-row">
-              <span id="inspect-source" class="meta-text">Not loaded</span>
-              <button id="inspect-refresh-btn" type="button" class="btn btn--secondary btn--sm">Refresh</button>
-            </div>
-          </div>
-
-          <div id="inspect-error" class="alert alert--error" role="alert" hidden></div>
-
-          <div class="tab-bar" role="tablist" aria-label="scomp-core State Tabs">
-            <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="memory" id="tab-memory">
-              scomp-memory <span id="count-memory" class="tab-count">0</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="conversations" id="tab-conversations">
-              Conversations <span id="count-conversations" class="tab-count">0</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tokens" id="tab-tokens">
-              Tokens <span id="count-tokens" class="tab-count">0</span>
-            </button>
-          </div>
-
-          <div id="panel-memory" class="tab-panel" role="tabpanel" aria-labelledby="tab-memory">
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Sector</th>
-                    <th>Key</th>
-                    <th>Content</th>
-                    <th>Updated</th>
-                  </tr>
-                </thead>
-                <tbody id="tbody-memory">
-                  <tr><td colspan="4" class="empty-cell">Click Refresh to load scomp-memory.</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div id="panel-conversations" class="tab-panel" role="tabpanel" aria-labelledby="tab-conversations" hidden>
-            <p class="hint-text">Click any conversation row to populate <code>conversation_id</code> in the simulator.</p>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>conversation_id</th>
-                    <th>Harness</th>
-                    <th>session_id</th>
-                    <th>Updated</th>
-                  </tr>
-                </thead>
-                <tbody id="tbody-conversations">
-                  <tr><td colspan="4" class="empty-cell">Click Refresh to load conversations.</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div id="panel-tokens" class="tab-panel" role="tabpanel" aria-labelledby="tab-tokens" hidden>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Name</th>
-                    <th>Status</th>
-                    <th>Created</th>
-                    <th>Last Used</th>
-                  </tr>
-                </thead>
-                <tbody id="tbody-tokens">
-                  <tr><td colspan="5" class="empty-cell">Click Refresh to load API tokens.</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
         </div>
       </section>
     </main>

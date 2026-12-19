@@ -1,6 +1,7 @@
 //! Deterministic ACP v1 agent used by the end-to-end tests.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
@@ -24,7 +25,7 @@ use tokio::sync::Notify;
 
 struct FakeSession {
     mcp_servers: Vec<McpServer>,
-    prompts: Vec<String>,
+    turns: Vec<(String, String)>,
     model: String,
     resumed: bool,
     cancelled: u32,
@@ -35,7 +36,7 @@ impl FakeSession {
     fn new(mcp_servers: Vec<McpServer>, resumed: bool) -> Self {
         Self {
             mcp_servers,
-            prompts: Vec::new(),
+            turns: Vec::new(),
             model: "default-model".to_owned(),
             resumed,
             cancelled: 0,
@@ -230,7 +231,11 @@ async fn run_prompt(
             .get(&key)
             .ok_or_else(agent_client_protocol::Error::invalid_params)?;
         (
-            session.prompts.clone(),
+            session
+                .turns
+                .iter()
+                .map(|(question, _)| question.clone())
+                .collect::<Vec<_>>(),
             session.resumed,
             session.cancelled,
             Arc::clone(&session.cancel),
@@ -252,7 +257,9 @@ async fn run_prompt(
         "slow-busy" => {
             send_chunk(&connection, &session_id, "slow-busy: ")?;
             slow_release.notified().await;
-            "done".to_owned()
+            send_chunk(&connection, &session_id, "done")?;
+            record(&sessions, &key, &question, "slow-busy: done")?;
+            return Ok(StopReason::EndTurn);
         }
         "release-slow" => {
             slow_release.notify_one();
@@ -287,25 +294,40 @@ async fn run_prompt(
         other => {
             send_chunk(&connection, &session_id, "echo: ")?;
             send_chunk(&connection, &session_id, other)?;
-            record(&sessions, &key, &question)?;
+            let assistant = format!("echo: {other}");
+            record(&sessions, &key, &question, &assistant)?;
             return Ok(StopReason::EndTurn);
         }
     };
     send_chunk(&connection, &session_id, &answer)?;
-    record(&sessions, &key, &question)?;
+    record(&sessions, &key, &question, &answer)?;
     Ok(StopReason::EndTurn)
 }
 
-fn record(sessions: &Sessions, key: &str, question: &str) -> Result<()> {
+fn record(sessions: &Sessions, key: &str, question: &str, assistant: &str) -> Result<()> {
     if let Some(session) = lock(sessions)?.get_mut(key) {
-        session.prompts.push(question.to_owned());
+        session
+            .turns
+            .push((question.to_owned(), assistant.to_owned()));
     }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let load_only = std::env::args().any(|arg| arg == "--load-only");
+    let args: Vec<String> = std::env::args().collect();
+    let load_only = args.iter().any(|arg| arg == "--load-only");
+    let no_load = args.iter().any(|arg| arg == "--no-load");
+    let load_hang = args.iter().any(|arg| arg == "--load-hang");
+    let load_delay_ms = args
+        .windows(2)
+        .find(|pair| pair[0] == "--load-delay-ms")
+        .and_then(|pair| pair[1].parse::<u64>().ok())
+        .unwrap_or(0);
+    let cancel_log = args
+        .windows(2)
+        .find(|pair| pair[0] == "--cancel-log")
+        .map(|pair| PathBuf::from(&pair[1]));
     let sessions: Sessions = Arc::default();
     let slow_release = Arc::new(Notify::new());
     let counter = Arc::new(Mutex::new(0_u32));
@@ -322,7 +344,7 @@ async fn main() -> Result<()> {
         .name("fake-acp-agent")
         .on_receive_request(
             async move |request: InitializeRequest, responder, _connection| {
-                let session_capabilities = if load_only {
+                let session_capabilities = if load_only || no_load {
                     SessionCapabilities::new()
                 } else {
                     SessionCapabilities::new().resume(SessionResumeCapabilities::new())
@@ -331,7 +353,7 @@ async fn main() -> Result<()> {
                     InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(
                             AgentCapabilities::new()
-                                .load_session(true)
+                                .load_session(!no_load)
                                 .mcp_capabilities(McpCapabilities::new().http(true))
                                 .session_capabilities(session_capabilities),
                         )
@@ -359,7 +381,7 @@ async fn main() -> Result<()> {
         )
         .on_receive_request(
             async move |request: ResumeSessionRequest, responder, _connection| {
-                if load_only {
+                if load_only || no_load {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::method_not_found());
                 }
@@ -371,10 +393,48 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: LoadSessionRequest, responder, _connection| {
-                let session = FakeSession::new(request.mcp_servers, true);
-                let options = model_config_options(&session.model);
-                lock(&load_sessions)?.insert(request.session_id.to_string(), session);
+            async move |request: LoadSessionRequest,
+                        responder,
+                        connection: ConnectionTo<Client>| {
+                if no_load {
+                    return responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found());
+                }
+                if load_hang && request.session_id.0.as_ref() == "hang" {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+                let (turns_to_replay, options) = {
+                    let mut guard = lock(&load_sessions)?;
+                    let session = match guard.entry(request.session_id.to_string()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            let existing = entry.into_mut();
+                            existing.mcp_servers = request.mcp_servers;
+                            existing.resumed = true;
+                            existing
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(FakeSession::new(request.mcp_servers, true))
+                        }
+                    };
+                    (session.turns.clone(), model_config_options(&session.model))
+                };
+                for (user_text, assistant_text) in turns_to_replay {
+                    connection.send_notification(SessionNotification::new(
+                        request.session_id.clone(),
+                        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(
+                            user_text.as_str(),
+                        ))),
+                    ))?;
+                    connection.send_notification(SessionNotification::new(
+                        request.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(
+                            assistant_text.as_str(),
+                        ))),
+                    ))?;
+                }
+                if load_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(load_delay_ms)).await;
+                }
                 responder.respond(LoadSessionResponse::new().config_options(options))
             },
             agent_client_protocol::on_receive_request!(),
@@ -401,6 +461,10 @@ async fn main() -> Result<()> {
         )
         .on_receive_notification(
             async move |notification: CancelNotification, _connection| {
+                if let Some(path) = cancel_log.as_deref() {
+                    std::fs::write(path, b"cancel\n")
+                        .map_err(|_| agent_client_protocol::Error::internal_error())?;
+                }
                 if let Some(session) =
                     lock(&cancel_sessions)?.get(&notification.session_id.to_string())
                 {

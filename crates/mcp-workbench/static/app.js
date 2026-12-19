@@ -1,6 +1,6 @@
-import { bindInspectorEvents, refreshInspect } from "./inspector.js";
+import { bindInspectorEvents, refreshInspect, registerInspectorCallbacks } from "./inspector.js";
 import { bindScenarioEvents, renderScenarios } from "./scenarios.js";
-import { appendProgressEvent, bindSimulatorEvents } from "./simulator.js";
+import { appendProgressEvent, bindSimulatorEvents, loadConversationHistory } from "./simulator.js";
 import {
   bindTransportEvents,
   connectSse,
@@ -19,6 +19,9 @@ async function init() {
   registerTransportCallbacks({
     onTargetChange: renderScenarios,
     onInspectNeeded: refreshInspect
+  });
+  registerInspectorCallbacks({
+    onConversationSelected: loadConversationHistory
   });
   bindTransportEvents();
   bindSimulatorEvents();

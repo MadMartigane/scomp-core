@@ -15,7 +15,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 
 use crate::{
-    append, call, clear_error, element, element_with_class, form_field, input, report, section,
+    append, append_field_header, call, clear_error, element, element_with_class, form_field, input,
+    report, section,
 };
 
 /// Mounts the three router configuration panels onto `parent` and triggers initial data loads.
@@ -48,6 +49,7 @@ async fn load_harnesses_then_policy(
     harnesses_view: &harnesses::HarnessesView,
     policy_view: &policy::PolicyView,
 ) -> Result<(), JsValue> {
+    harnesses::load_harness_options(harnesses_view).await?;
     harnesses::load_harnesses(harnesses_view).await?;
     policy::load_policy(policy_view).await
 }
@@ -108,8 +110,9 @@ pub(super) fn typed_input_field(
     kind: &str,
     label_text: &str,
     required: bool,
+    help_text: &str,
 ) -> Result<(Element, HtmlInputElement), JsValue> {
-    let (wrapper, field_el) = form_field(id, kind, label_text, required)?;
+    let (wrapper, field_el) = form_field(id, kind, label_text, required, Some(help_text))?;
     let input_el = dom_cast::<HtmlInputElement>(field_el, "input")?;
     Ok((wrapper, input_el))
 }
@@ -117,14 +120,13 @@ pub(super) fn typed_input_field(
 pub(super) fn typed_textarea_field(
     id: &str,
     label_text: &str,
+    help_text: &str,
 ) -> Result<(Element, HtmlTextAreaElement), JsValue> {
     let wrapper = element_with_class("div", "field", None)?;
-    let label = element_with_class("label", "field-label", Some(label_text))?;
-    label.set_attribute("for", id)?;
+    append_field_header(&wrapper, id, label_text, true, Some(help_text))?;
     let area_el = element_with_class("textarea", "textarea", None)?;
     area_el.set_id(id);
     let area = dom_cast::<HtmlTextAreaElement>(area_el, "textarea")?;
-    append(&wrapper, &label)?;
     append(&wrapper, &area)?;
     Ok((wrapper, area))
 }
@@ -149,14 +151,13 @@ pub(super) fn wrap_select_field(
     label_text: &str,
     select: &HtmlSelectElement,
     required: bool,
+    help_text: &str,
 ) -> Result<Element, JsValue> {
     let wrapper = element_with_class("div", "field", None)?;
-    let label = element_with_class("label", "field-label", Some(label_text))?;
-    label.set_attribute("for", id)?;
+    append_field_header(&wrapper, id, label_text, true, Some(help_text))?;
     if required {
         select.set_attribute("required", "")?;
     }
-    append(&wrapper, &label)?;
     append(&wrapper, select)?;
     Ok(wrapper)
 }
@@ -166,22 +167,37 @@ pub(super) fn typed_labeled_select(
     label_text: &str,
     options: &[(&str, &str)],
     required: bool,
+    help_text: &str,
 ) -> Result<(Element, HtmlSelectElement), JsValue> {
     let select = typed_select_element(id, options)?;
-    let wrapper = wrap_select_field(id, label_text, &select, required)?;
+    let wrapper = wrap_select_field(id, label_text, &select, required, help_text)?;
     Ok((wrapper, select))
 }
 
 pub(super) fn permission_select(
     id: &str,
     label_text: &str,
+    help_text: &str,
 ) -> Result<(Element, HtmlSelectElement), JsValue> {
     typed_labeled_select(
         id,
         label_text,
         &[("", "Inherit"), ("reject", "reject"), ("allow", "allow")],
         false,
+        help_text,
     )
+}
+
+pub(super) fn wrap_group_field(
+    id: &str,
+    label_text: &str,
+    control: &Element,
+    help_text: &str,
+) -> Result<Element, JsValue> {
+    let wrapper = element_with_class("div", "field", None)?;
+    append_field_header(&wrapper, id, label_text, false, Some(help_text))?;
+    append(&wrapper, control)?;
+    Ok(wrapper)
 }
 
 pub(super) fn typed_checkbox_field(

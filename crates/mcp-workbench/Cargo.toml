@@ -15,6 +15,7 @@ name = "scomp-mcp-workbench"
 path = "src/main.rs"
 
 [dependencies]
+scomp-acp-bridge = { workspace = true }
 scomp-core = { workspace = true }
 scomp-storage = { workspace = true }
 axum = { workspace = true }
