@@ -11,7 +11,9 @@ export const state = {
   scenarioRunMode: "idle",
   runningScenarioId: null,
   externalDefaultsApplied: false,
-  progressCount: 0
+  progressCount: 0,
+  activeConversationId: null,
+  messages: []
 };
 
 export const el = {
@@ -54,7 +56,9 @@ export const el = {
   tokRevokeBtn: document.getElementById("tok-revoke-btn"),
 
   conversationId: document.getElementById("conversation-id"),
+  loadHistoryBtn: document.getElementById("load-history-btn"),
   newConvBtn: document.getElementById("new-conv-btn"),
+  chatThread: document.getElementById("chat-thread"),
   promptChips: document.getElementById("prompt-chips"),
   questionInput: document.getElementById("question-input"),
   sendAskBtn: document.getElementById("send-ask-btn"),
@@ -67,9 +71,7 @@ export const el = {
 
   responseMeta: document.getElementById("response-meta"),
   responseError: document.getElementById("response-error"),
-  responseSummary: document.getElementById("response-summary"),
-  respConvId: document.getElementById("resp-conv-id"),
-  respAnswer: document.getElementById("resp-answer"),
+  responseRawDetails: document.getElementById("response-raw-details"),
   responseRaw: document.getElementById("response-raw"),
 
   scenariosSummaryPill: document.getElementById("scenarios-summary-pill"),
@@ -79,18 +81,8 @@ export const el = {
   inspectSource: document.getElementById("inspect-source"),
   inspectRefreshBtn: document.getElementById("inspect-refresh-btn"),
   inspectError: document.getElementById("inspect-error"),
-  tabButtons: Array.from(document.querySelectorAll(".tab-btn")),
-  tabPanels: {
-    memory: document.getElementById("panel-memory"),
-    conversations: document.getElementById("panel-conversations"),
-    tokens: document.getElementById("panel-tokens")
-  },
-  countMemory: document.getElementById("count-memory"),
   countConversations: document.getElementById("count-conversations"),
-  countTokens: document.getElementById("count-tokens"),
-  tbodyMemory: document.getElementById("tbody-memory"),
-  tbodyConversations: document.getElementById("tbody-conversations"),
-  tbodyTokens: document.getElementById("tbody-tokens")
+  convList: document.getElementById("conv-list")
 };
 
 let callbacks = {

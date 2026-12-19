@@ -18,7 +18,7 @@ use crate::routes::ApiError;
 
 const IDENTIFIER_MAX_BYTES: usize = 64;
 const COMMAND_MAX_CHARS: usize = 256;
-const WORKDIR_MAX_CHARS: usize = 4096;
+const MODEL_MAX_CHARS: usize = 256;
 const ARGS_MAX_COUNT: usize = 64;
 const ARG_MAX_CHARS: usize = 1024;
 const ENV_MAX_COUNT: usize = 64;
@@ -50,6 +50,7 @@ enum EnvEntryInput {
 struct HarnessResponse {
     name: String,
     command: String,
+    model: Option<String>,
     args: Vec<String>,
     env: BTreeMap<String, RedactedEnvMarker>,
     enabled: bool,
@@ -72,6 +73,7 @@ impl From<HarnessRecord> for HarnessResponse {
         Self {
             name: record.name,
             command: record.command,
+            model: record.model,
             args: record.args,
             env,
             enabled: record.enabled,
@@ -91,6 +93,8 @@ impl From<HarnessRecord> for HarnessResponse {
 struct CreateHarnessRequest {
     name: String,
     command: String,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -113,6 +117,8 @@ struct CreateHarnessRequest {
 #[serde(deny_unknown_fields)]
 struct UpdateHarnessRequest {
     command: String,
+    #[serde(default)]
+    model: Option<String>,
     args: Vec<String>,
     #[serde(default)]
     env: Option<BTreeMap<String, EnvEntryInput>>,
@@ -206,7 +212,20 @@ fn validate_command(raw: &str) -> Result<String, ApiError> {
     if !(1..=COMMAND_MAX_CHARS).contains(&trimmed.chars().count()) {
         return Err(ApiError::bad_request("command must be 1 to 256 characters"));
     }
+    if !crate::SUPPORTED_HARNESS_COMMANDS.contains(&trimmed) {
+        return Err(ApiError::bad_request(format!(
+            "command must be one of: {}",
+            crate::SUPPORTED_HARNESS_COMMANDS.join(", ")
+        )));
+    }
     Ok(trimmed.to_owned())
+}
+
+fn validate_command_update(raw: &str, existing: &str) -> Result<String, ApiError> {
+    if raw == existing {
+        return Ok(existing.to_owned());
+    }
+    validate_command(raw)
 }
 
 fn normalize_optional_string(raw: Option<String>) -> Option<String> {
@@ -220,17 +239,26 @@ fn normalize_optional_string(raw: Option<String>) -> Option<String> {
     })
 }
 
-fn validate_workdir(raw: Option<String>) -> Result<Option<String>, ApiError> {
-    let workdir = normalize_optional_string(raw);
-    if let Some(ref dir) = workdir {
-        reject_nul(dir, "workdir")?;
-        if dir.chars().count() > WORKDIR_MAX_CHARS {
+fn validate_model(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let model = normalize_optional_string(raw);
+    if let Some(value) = model.as_deref() {
+        reject_nul(value, "model")?;
+        if value.chars().count() > MODEL_MAX_CHARS {
             return Err(ApiError::bad_request(format!(
-                "workdir must be at most {WORKDIR_MAX_CHARS} characters"
+                "model must be at most {MODEL_MAX_CHARS} characters"
             )));
         }
     }
-    Ok(workdir)
+    Ok(model)
+}
+
+fn validate_workdir(
+    base_workdir: &std::path::Path,
+    raw: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    let (normalized, _) = crate::resolve_jailed_workdir(base_workdir, raw.as_deref())
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(normalized)
 }
 
 fn normalize_list_entry(raw: &str, field: &str, max_chars: usize) -> Result<String, ApiError> {
@@ -412,6 +440,7 @@ fn validate_positive_opt_u32(value: Option<u32>, field: &str) -> Result<Option<u
 
 struct HarnessFields {
     command: String,
+    model: Option<String>,
     args: Vec<String>,
     enabled: bool,
     workdir: Option<String>,
@@ -422,12 +451,14 @@ struct HarnessFields {
 }
 
 fn build_harness_input(
+    base_workdir: &std::path::Path,
     fields: HarnessFields,
     env: BTreeMap<String, String>,
 ) -> Result<HarnessInput, ApiError> {
-    let command = validate_command(&fields.command)?;
+    let command = fields.command;
+    let model = validate_model(fields.model)?;
     let args = normalize_args(fields.args)?;
-    let workdir = validate_workdir(fields.workdir)?;
+    let workdir = validate_workdir(base_workdir, fields.workdir)?;
     let turn_timeout_secs =
         validate_positive_opt_u64(fields.turn_timeout_secs, "turn_timeout_secs")?;
     let domains = normalize_string_list(fields.capabilities.domains, "capabilities.domains")?;
@@ -452,6 +483,7 @@ fn build_harness_input(
 
     Ok(HarnessInput {
         command,
+        model,
         args,
         env,
         enabled: fields.enabled,
@@ -651,6 +683,21 @@ fn build_rule_input(req: UpdateRuleRequest) -> Result<RouterRuleInput, ApiError>
     })
 }
 
+#[derive(serde::Serialize)]
+struct HarnessOptionsResponse {
+    allowed_commands: Vec<&'static str>,
+    base_workdir: String,
+    default_workdir: &'static str,
+}
+
+async fn harness_options(State(state): State<AdminState>) -> Json<HarnessOptionsResponse> {
+    Json(HarnessOptionsResponse {
+        allowed_commands: crate::SUPPORTED_HARNESS_COMMANDS.to_vec(),
+        base_workdir: state.base_workdir.display().to_string(),
+        default_workdir: crate::DEFAULT_HARNESS_WORKDIR,
+    })
+}
+
 async fn list_harnesses(
     State(state): State<AdminState>,
 ) -> Result<Json<Vec<HarnessResponse>>, ApiError> {
@@ -668,10 +715,16 @@ async fn create_harness(
     Json(body): Json<CreateHarnessRequest>,
 ) -> Result<(StatusCode, Json<HarnessResponse>), ApiError> {
     let name = validate_identifier(&body.name, "name")?;
+    if name == "options" {
+        return Err(ApiError::bad_request("name 'options' is reserved"));
+    }
     let env = validate_env(body.env)?;
+    let command = validate_command(&body.command)?;
     let input = build_harness_input(
+        &state.base_workdir,
         HarnessFields {
-            command: body.command,
+            command,
+            model: body.model,
             args: body.args,
             enabled: body.enabled,
             workdir: body.workdir,
@@ -703,9 +756,16 @@ async fn update_harness(
     Json(body): Json<UpdateHarnessRequest>,
 ) -> Result<Json<HarnessResponse>, ApiError> {
     let env_update = validate_env_update(body.env)?;
+    let existing = state
+        .store
+        .harness_get(&name)?
+        .ok_or_else(harness_not_found)?;
+    let command = validate_command_update(&body.command, &existing.command)?;
     let input = build_harness_input(
+        &state.base_workdir,
         HarnessFields {
-            command: body.command,
+            command,
+            model: body.model,
             args: body.args,
             enabled: body.enabled,
             workdir: body.workdir,
@@ -834,6 +894,7 @@ pub(crate) fn routes() -> Router<AdminState> {
             "/api/router/harnesses",
             get(list_harnesses).post(create_harness),
         )
+        .route("/api/router/harnesses/options", get(harness_options))
         .route(
             "/api/router/harnesses/{name}",
             get(get_harness).put(update_harness).delete(delete_harness),

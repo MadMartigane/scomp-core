@@ -10,8 +10,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 
 use crate::{
-    TableRow, append, button, call, clear_error, element, element_with_class, field, fill_table,
-    on, on_click, report, submit_button, text_cell,
+    TableRow, append, button, call, clear_error, document, element, element_with_class, field,
+    fill_table, on, on_click, report, submit_button, text_cell,
 };
 
 use super::parsers::{
@@ -21,15 +21,32 @@ use super::parsers::{
 };
 use super::{
     clear_status, fieldset, permission_select, run_row_action, set_status, status_banner,
-    typed_checkbox_field, typed_input_field, typed_textarea_field,
+    typed_checkbox_field, typed_input_field, typed_labeled_select, typed_textarea_field,
+    wrap_group_field,
 };
+
+#[derive(Debug, Clone)]
+struct HarnessOptions {
+    allowed_commands: Vec<String>,
+    default_workdir: String,
+}
+
+impl Default for HarnessOptions {
+    fn default() -> Self {
+        Self {
+            allowed_commands: Vec::new(),
+            default_workdir: ".".to_owned(),
+        }
+    }
+}
 
 pub(super) type HarnessSyncFn = Rc<dyn Fn(&[String]) -> Result<(), JsValue>>;
 
 #[derive(Clone)]
 struct HarnessForm {
     name: HtmlInputElement,
-    command: HtmlInputElement,
+    command: HtmlSelectElement,
+    model: HtmlInputElement,
     enabled: HtmlInputElement,
     workdir: HtmlInputElement,
     timeout: HtmlInputElement,
@@ -52,6 +69,7 @@ impl HarnessForm {
         HarnessFormValues {
             name: self.name.value(),
             command: self.command.value(),
+            model: self.model.value(),
             enabled: self.enabled.checked(),
             workdir: self.workdir.value(),
             turn_timeout: self.timeout.value(),
@@ -78,6 +96,7 @@ pub(super) struct HarnessesView {
     status: Element,
     editing: Rc<RefCell<Option<String>>>,
     masked_env_keys: Rc<RefCell<BTreeSet<String>>>,
+    options: Rc<RefCell<HarnessOptions>>,
     sync_harnesses: HarnessSyncFn,
 }
 
@@ -86,6 +105,7 @@ pub(super) struct HarnessesView {
 pub(crate) struct HarnessFormValues {
     pub(crate) name: String,
     pub(crate) command: String,
+    pub(crate) model: String,
     pub(crate) enabled: bool,
     pub(crate) workdir: String,
     pub(crate) turn_timeout: String,
@@ -110,6 +130,10 @@ pub(crate) fn build_harness_payload(
     is_create: bool,
     masked_env_keys: &BTreeSet<String>,
 ) -> Result<Value, String> {
+    let command = values.command.trim();
+    if command.is_empty() {
+        return Err("Command is required.".to_owned());
+    }
     let workdir = opt_trimmed(&values.workdir);
     let turn_timeout_secs = parse_optional_uint::<u64>(&values.turn_timeout, "Turn timeout")?;
     let permission_default = opt_trimmed(&values.permission_default);
@@ -144,7 +168,8 @@ pub(crate) fn build_harness_payload(
             Value::String(values.name.trim().to_owned()),
         );
     }
-    payload.insert("command".to_owned(), Value::String(values.command.clone()));
+    payload.insert("command".to_owned(), Value::String(command.to_owned()));
+    payload.insert("model".to_owned(), json!(opt_trimmed(&values.model)));
     payload.insert("args".to_owned(), json!(args));
     payload.insert("env".to_owned(), Value::Object(env_payload));
     payload.insert("enabled".to_owned(), Value::Bool(values.enabled));
@@ -183,31 +208,67 @@ pub(super) fn mount_into(
     let table = element_with_class("div", "table-wrap", None)?;
 
     let core_grid = element_with_class("div", "form-grid", None)?;
-    let (name_field, name_input) = typed_input_field("harness-name", "text", "Name", true)?;
+    let (name_field, name_input) = typed_input_field(
+        "harness-name",
+        "text",
+        "Name",
+        true,
+        "Unique identifier for this ACP harness, referenced by router policy and routing rules (cannot be renamed after creation).",
+    )?;
     name_input.set_attribute("maxlength", "64")?;
     name_input.set_attribute("placeholder", "e.g. claude-code")?;
-    let (cmd_field, cmd_input) = typed_input_field("harness-command", "text", "Command", true)?;
-    cmd_input.set_attribute("maxlength", "256")?;
-    cmd_input.set_attribute("placeholder", "e.g. claude-code-acp")?;
-
-    let enabled_wrap = element_with_class("div", "field", None)?;
-    append(
-        &enabled_wrap,
-        &element_with_class("span", "field-label", Some("Status"))?,
+    let (cmd_field, cmd_select) = typed_labeled_select(
+        "harness-command",
+        "Command",
+        &[],
+        true,
+        "Supported ACP harness executable to spawn (loaded from server allowlist).",
     )?;
+
+    let (model_field, model_input) = typed_input_field(
+        "harness-model",
+        "text",
+        "Model",
+        false,
+        "Optional ACP model ID applied when a session is created or resumed; leave blank to use the harness default.",
+    )?;
+    model_input.set_attribute("maxlength", "256")?;
+
     let (enabled_checkbox, enabled_input) =
         typed_checkbox_field("harness-enabled", "Enabled", true)?;
-    append(&enabled_wrap, &enabled_checkbox)?;
+    let enabled_wrap = wrap_group_field(
+        "harness-enabled",
+        "Status",
+        &enabled_checkbox,
+        "Controls whether this harness can receive routed traffic and appear as a selectable target in policy and rules.",
+    )?;
 
-    let (workdir_field, workdir_input) =
-        typed_input_field("harness-workdir", "text", "Workdir", false)?;
-    let (timeout_field, timeout_input) =
-        typed_input_field("harness-timeout", "number", "Turn timeout (s)", false)?;
+    let (workdir_field, workdir_input) = typed_input_field(
+        "harness-workdir",
+        "text",
+        "Workdir",
+        false,
+        "Relative subpath under the server's configured assistant workdir; '.' uses the base directory.",
+    )?;
+    workdir_input.set_value(".");
+    workdir_input.set_attribute("placeholder", ".")?;
+    let (timeout_field, timeout_input) = typed_input_field(
+        "harness-timeout",
+        "number",
+        "Turn timeout (s)",
+        false,
+        "Optional maximum duration in seconds for a single ACP turn before timing out; leave blank to use the server default.",
+    )?;
     timeout_input.set_attribute("min", "1")?;
-    let (perm_field, perm_select) = permission_select("harness-permission", "Permission default")?;
+    let (perm_field, perm_select) = permission_select(
+        "harness-permission",
+        "Permission default",
+        "Default decision for ACP tool permission requests from this harness: Inherit defers to server policy, reject denies, allow approves.",
+    )?;
 
     append(&core_grid, &name_field)?;
     append(&core_grid, &cmd_field)?;
+    append(&core_grid, &model_field)?;
     append(&core_grid, &enabled_wrap)?;
     append(&core_grid, &workdir_field)?;
     append(&core_grid, &timeout_field)?;
@@ -215,11 +276,16 @@ pub(super) fn mount_into(
     append(&form_el, &core_grid)?;
 
     let proc_grid = element_with_class("div", "form-grid", None)?;
-    let (args_field, args_area) = typed_textarea_field("harness-args", "Arguments (one per line)")?;
+    let (args_field, args_area) = typed_textarea_field(
+        "harness-args",
+        "Arguments (one per line)",
+        "Command-line arguments passed to the harness executable, entered one argument per line in order.",
+    )?;
     args_area.set_attribute("placeholder", "--stdio")?;
     let (env_field, env_area) = typed_textarea_field(
         "harness-env",
         "Environment (KEY=VALUE per line; existing values masked)",
+        "Environment variables injected into the harness process as KEY=VALUE lines; keep masked placeholders unchanged to preserve existing secrets.",
     )?;
     env_area.set_attribute("placeholder", "RUST_LOG=info")?;
     append(&proc_grid, &args_field)?;
@@ -232,23 +298,36 @@ pub(super) fn mount_into(
         "text",
         "Domains (comma-separated)",
         false,
+        "Comma-separated problem domains this harness handles (for example, code, review), used during capability-first matching.",
     )?;
-    let (tags_field, tags_input) =
-        typed_input_field("harness-cap-tags", "text", "Tags (comma-separated)", false)?;
+    let (tags_field, tags_input) = typed_input_field(
+        "harness-cap-tags",
+        "text",
+        "Tags (comma-separated)",
+        false,
+        "Comma-separated capability tags describing harness strengths (for example, fast, local) for capability-first selection.",
+    )?;
     let (langs_field, langs_input) = typed_input_field(
         "harness-cap-languages",
         "text",
         "Languages (comma-separated)",
         false,
+        "Comma-separated programming or natural languages supported by this harness (for example, rust, ts) for capability matching.",
     )?;
-    let (prio_field, prio_input) =
-        typed_input_field("harness-cap-priority", "number", "Priority", false)?;
+    let (prio_field, prio_input) = typed_input_field(
+        "harness-cap-priority",
+        "number",
+        "Priority",
+        false,
+        "Signed integer ranking used to break ties between equally capable harnesses (higher values are preferred; defaults to 0).",
+    )?;
     prio_input.set_attribute("value", "0")?;
     let (max_sess_field, max_sess_input) = typed_input_field(
         "harness-cap-max-sessions",
         "number",
         "Max concurrent sessions",
         false,
+        "Optional upper limit on simultaneous active ACP sessions for this harness; leave blank for unlimited sessions.",
     )?;
     max_sess_input.set_attribute("min", "1")?;
     append(&cap_grid, &domains_field)?;
@@ -259,16 +338,31 @@ pub(super) fn mount_into(
     append(&form_el, &cap_fieldset)?;
 
     let (hc_fieldset, hc_grid) = fieldset("Health check")?;
-    let (hc_int_field, hc_int_input) =
-        typed_input_field("harness-hc-interval", "number", "Interval (s)", true)?;
+    let (hc_int_field, hc_int_input) = typed_input_field(
+        "harness-hc-interval",
+        "number",
+        "Interval (s)",
+        true,
+        "How often, in seconds, the router probes this harness to verify it is healthy.",
+    )?;
     hc_int_input.set_attribute("min", "1")?;
     hc_int_input.set_attribute("value", "30")?;
-    let (hc_thr_field, hc_thr_input) =
-        typed_input_field("harness-hc-threshold", "number", "Failure threshold", true)?;
+    let (hc_thr_field, hc_thr_input) = typed_input_field(
+        "harness-hc-threshold",
+        "number",
+        "Failure threshold",
+        true,
+        "Number of consecutive health-check failures required before marking the harness unhealthy and avoiding it.",
+    )?;
     hc_thr_input.set_attribute("min", "1")?;
     hc_thr_input.set_attribute("value", "3")?;
-    let (hc_cool_field, hc_cool_input) =
-        typed_input_field("harness-hc-cooldown", "number", "Cooldown (s)", true)?;
+    let (hc_cool_field, hc_cool_input) = typed_input_field(
+        "harness-hc-cooldown",
+        "number",
+        "Cooldown (s)",
+        true,
+        "Seconds to wait after a harness is marked unhealthy before allowing traffic or recovery probes again.",
+    )?;
     hc_cool_input.set_attribute("min", "1")?;
     hc_cool_input.set_attribute("value", "60")?;
     append(&hc_grid, &hc_int_field)?;
@@ -286,7 +380,8 @@ pub(super) fn mount_into(
     let view = HarnessesView {
         form: HarnessForm {
             name: name_input,
-            command: cmd_input,
+            command: cmd_select,
+            model: model_input,
             enabled: enabled_input,
             workdir: workdir_input,
             timeout: timeout_input,
@@ -307,6 +402,7 @@ pub(super) fn mount_into(
         status: status.clone(),
         editing: Rc::new(RefCell::new(None)),
         masked_env_keys: Rc::new(RefCell::new(BTreeSet::new())),
+        options: Rc::new(RefCell::new(HarnessOptions::default())),
         sync_harnesses,
     };
 
@@ -330,15 +426,35 @@ pub(super) fn mount_into(
     Ok(view)
 }
 
+fn remove_legacy_command_option() {
+    if let Some(option) = document()
+        .ok()
+        .and_then(|document| document.get_element_by_id("harness-command-legacy"))
+    {
+        option.remove();
+    }
+}
+
 fn reset_harness_form(view: &HarnessesView) {
+    remove_legacy_command_option();
+    let options = view.options.borrow();
+    let default_cmd = options
+        .allowed_commands
+        .first()
+        .map(String::as_str)
+        .unwrap_or("");
+    let default_workdir = options.default_workdir.as_str();
+
     *view.editing.borrow_mut() = None;
     view.masked_env_keys.borrow_mut().clear();
     view.form.submit.set_text_content(Some("Add harness"));
     view.form.name.set_disabled(false);
     view.form.name.set_value("");
-    view.form.command.set_value("");
+    view.form.command.set_value(default_cmd);
+    view.form.command.set_disabled(false);
+    view.form.model.set_value("");
     view.form.enabled.set_checked(true);
-    view.form.workdir.set_value("");
+    view.form.workdir.set_value(default_workdir);
     view.form.timeout.set_value("");
     view.form.permission.set_value("");
     view.form.args.set_value("");
@@ -353,17 +469,44 @@ fn reset_harness_form(view: &HarnessesView) {
     view.form.hc_cooldown.set_value("60");
 }
 
-fn populate_harness_form(view: &HarnessesView, item: &Value) {
+fn populate_harness_form(view: &HarnessesView, item: &Value) -> Result<(), JsValue> {
+    remove_legacy_command_option();
+    let options = view.options.borrow();
     let name = field(item, "name");
     *view.editing.borrow_mut() = Some(name.clone());
     view.form.submit.set_text_content(Some("Save harness"));
     view.form.name.set_value(&name);
     view.form.name.set_disabled(true);
-    view.form.command.set_value(&field(item, "command"));
+
+    let cmd = field(item, "command");
+    if options
+        .allowed_commands
+        .iter()
+        .any(|allowed| allowed == &cmd)
+    {
+        view.form.command.set_value(&cmd);
+        view.form.command.set_disabled(false);
+    } else {
+        let option = element("option", Some(&format!("{cmd} (legacy, read-only)")))?;
+        option.set_attribute("id", "harness-command-legacy")?;
+        option.set_attribute("value", &cmd)?;
+        append(&view.form.command, &option)?;
+        view.form.command.set_value(&cmd);
+        view.form.command.set_disabled(true);
+    }
+
+    view.form.model.set_value(&field(item, "model"));
     view.form
         .enabled
         .set_checked(item["enabled"].as_bool().unwrap_or(true));
-    view.form.workdir.set_value(&field(item, "workdir"));
+
+    let workdir_raw = field(item, "workdir");
+    let workdir_val = if workdir_raw.is_empty() {
+        options.default_workdir.as_str()
+    } else {
+        workdir_raw.as_str()
+    };
+    view.form.workdir.set_value(workdir_val);
     view.form
         .timeout
         .set_value(&field(item, "turn_timeout_secs"));
@@ -403,6 +546,7 @@ fn populate_harness_form(view: &HarnessesView, item: &Value) {
         .set_value(&field(hc, "failure_threshold"));
     view.form.hc_cooldown.set_value(&field(hc, "cooldown_secs"));
     clear_status(&view.status);
+    Ok(())
 }
 
 async fn submit_harness_form(view: &HarnessesView) -> Result<(), JsValue> {
@@ -438,6 +582,57 @@ async fn submit_harness_form(view: &HarnessesView) -> Result<(), JsValue> {
     reset_harness_form(view);
     set_status(&view.status, &status_msg);
     load_harnesses(view).await
+}
+
+/// Fetches allowed harness commands and jailed workdir metadata from the backend.
+pub(super) async fn load_harness_options(view: &HarnessesView) -> Result<(), JsValue> {
+    let Some(reply) = call("GET", "/api/router/harnesses/options", None).await? else {
+        return Ok(());
+    };
+    let allowed_commands = json_string_array(&reply.body["allowed_commands"]);
+    let base_workdir = field(&reply.body, "base_workdir");
+    let default_raw = field(&reply.body, "default_workdir");
+    let default_workdir = if default_raw.is_empty() {
+        ".".to_owned()
+    } else {
+        default_raw
+    };
+
+    let current_cmd = view.form.command.value();
+    view.form.command.set_text_content(None);
+    for cmd in &allowed_commands {
+        let opt = element("option", Some(cmd))?;
+        opt.set_attribute("value", cmd)?;
+        append(&view.form.command, &opt)?;
+    }
+    if !current_cmd.is_empty() && allowed_commands.iter().any(|c| c == &current_cmd) {
+        view.form.command.set_value(&current_cmd);
+    } else if let Some(first) = allowed_commands.first() {
+        view.form.command.set_value(first);
+    }
+
+    if !base_workdir.is_empty() {
+        if let Some(help_el) = document()?.get_element_by_id("harness-workdir-help") {
+            help_el.set_text_content(Some(&format!(
+                "Relative subpath under {base_workdir}; '{default_workdir}' uses the base directory. Absolute paths and '..' are rejected."
+            )));
+        }
+        view.form.workdir.set_attribute(
+            "placeholder",
+            &format!("{default_workdir} (under {base_workdir})"),
+        )?;
+    }
+
+    if view.editing.borrow().is_none() {
+        view.form.workdir.set_value(&default_workdir);
+    }
+
+    *view.options.borrow_mut() = HarnessOptions {
+        allowed_commands,
+        default_workdir,
+    };
+
+    Ok(())
 }
 
 /// Fetches harnesses, updates dependent panel `<select>` options, and renders the table.
@@ -508,7 +703,7 @@ fn harness_row(view: &HarnessesView, item: &Value) -> Result<TableRow, JsValue> 
     let edit_view = view.clone();
     let edit_item = item.clone();
     on_click(&edit_btn, move || {
-        populate_harness_form(&edit_view, &edit_item);
+        report(populate_harness_form(&edit_view, &edit_item));
     })?;
     append(&actions, &edit_btn)?;
 
@@ -591,9 +786,10 @@ mod tests {
     fn sample_values() -> HarnessFormValues {
         HarnessFormValues {
             name: " claude-code ".to_owned(),
-            command: "claude".to_owned(),
+            command: "agy".to_owned(),
+            model: " gemini-test ".to_owned(),
             enabled: true,
-            workdir: " /workspace ".to_owned(),
+            workdir: " agent-a ".to_owned(),
             turn_timeout: "120".to_owned(),
             permission_default: "reject".to_owned(),
             args: "--stdio\n--verbose".to_owned(),
@@ -618,14 +814,15 @@ mod tests {
             payload,
             json!({
                 "name": "claude-code",
-                "command": "claude",
+                "command": "agy",
+                "model": "gemini-test",
                 "args": ["--stdio", "--verbose"],
                 "env": {
                     "API_KEY": "sk-secret",
                     "RUST_LOG": "info"
                 },
                 "enabled": true,
-                "workdir": "/workspace",
+                "workdir": "agent-a",
                 "turn_timeout_secs": 120,
                 "permission_default": "reject",
                 "capabilities": {
@@ -696,5 +893,30 @@ mod tests {
         let mut bad_env = sample_values();
         bad_env.env = "NOT_A_PAIR".to_owned();
         assert!(build_harness_payload(&bad_env, true, &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn build_harness_payload_handles_select_commands_dot_workdir_and_empty_command() {
+        for cmd in ["agy", "omp"] {
+            let mut values = sample_values();
+            values.command = format!(" {cmd} ");
+            values.workdir = ".".to_owned();
+            let payload =
+                build_harness_payload(&values, true, &BTreeSet::new()).expect("valid payload");
+            assert_eq!(payload["command"], cmd);
+            assert_eq!(payload["workdir"], ".");
+        }
+
+        let mut blank_workdir = sample_values();
+        blank_workdir.workdir = "   ".to_owned();
+        let payload =
+            build_harness_payload(&blank_workdir, true, &BTreeSet::new()).expect("valid payload");
+        assert_eq!(payload["workdir"], Value::Null);
+
+        let mut empty_cmd = sample_values();
+        empty_cmd.command = "   ".to_owned();
+        let err = build_harness_payload(&empty_cmd, true, &BTreeSet::new())
+            .expect_err("empty command should fail");
+        assert_eq!(err, "Command is required.");
     }
 }

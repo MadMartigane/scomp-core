@@ -86,6 +86,36 @@ pub(super) fn check_style_css(root: &Path, violations: &mut Vec<String>) {
                 .to_owned(),
         );
     }
+
+    check_field_help_touch_target(&css, violations);
+}
+
+fn check_field_help_touch_target(css: &str, violations: &mut Vec<String>) {
+    let Some(selector) = css.find(".field-help-toggle") else {
+        violations
+            .push("crates/admin-ui/static/style.css is missing .field-help-toggle".to_owned());
+        return;
+    };
+    let Some(open) = css[selector..].find('{').map(|offset| selector + offset) else {
+        violations.push(
+            "crates/admin-ui/static/style.css has an invalid .field-help-toggle rule".to_owned(),
+        );
+        return;
+    };
+    let Some(end) = find_matching_brace(css, open) else {
+        violations.push(
+            "crates/admin-ui/static/style.css has an unbalanced .field-help-toggle rule".to_owned(),
+        );
+        return;
+    };
+    let rule = &css[open..end];
+    for property in ["min-width", "min-height"] {
+        if !rule.contains(&format!("{property}: 44px")) {
+            violations.push(format!(
+                "crates/admin-ui/static/style.css .field-help-toggle must define {property}: 44px"
+            ));
+        }
+    }
 }
 
 /// Scans past a quoted literal starting at `start` (`"` or `'`), honoring `\` escapes.

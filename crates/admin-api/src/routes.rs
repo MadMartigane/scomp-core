@@ -4,14 +4,16 @@ use std::borrow::Cow;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, HeaderValue};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
 
-use crate::{AdminState, auth};
+use crate::{
+    AdminState, auth,
+    history::{self, HistoryState},
+};
 
 const TOKEN_NAME_MAX_CHARS: usize = 64;
 
@@ -159,16 +161,14 @@ async fn list_conversations(
     Ok(Json(state.store.conversation_list()?))
 }
 
-async fn no_store(request: axum::extract::Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
 /// All `/api/*` routes; everything except login requires a session.
 pub(crate) fn api(state: AdminState) -> Router {
+    let history = Router::new()
+        .nest("/api", history::router(HistoryState::from_admin(&state)))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_session,
+        ));
     let protected = Router::new()
         .route("/api/logout", post(auth::logout))
         .route("/api/session", get(auth::session))
@@ -186,6 +186,7 @@ pub(crate) fn api(state: AdminState) -> Router {
     Router::new()
         .route("/api/login", post(auth::login))
         .merge(protected)
-        .layer(middleware::from_fn(no_store))
         .with_state(state)
+        .merge(history)
+        .layer(middleware::from_fn(history::no_store))
 }

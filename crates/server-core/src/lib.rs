@@ -2,27 +2,33 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod http_security;
 mod mcp;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::middleware;
 use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use scomp_acp_bridge::{AcpHarness, AcpHarnessConfig, Harness, HttpMcpServer};
-use scomp_admin_api::{AdminError, AdminState};
+use scomp_admin_api::{
+    AdminError, AdminState,
+    history::{self, HistoryState},
+};
 use scomp_storage::{Store, StoreError};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use config::{Config, ConfigError};
+use http_security::{HttpSecurity, validate_host_and_origin};
 use mcp::assistant::AssistantServer;
 use mcp::auth::require_api_token;
 use mcp::memory::{self, InternalMcp};
@@ -101,10 +107,23 @@ async fn await_task(task: ServerTask) {
 /// Everything both transports share: store, harness, internal MCP server.
 struct Core {
     store: Store,
+    base_workdir: PathBuf,
+    harness_name: Arc<str>,
     harness: Arc<dyn Harness>,
     server: AssistantServer,
     internal_task: ServerTask,
     cancel: CancellationToken,
+}
+
+fn resolve_harness_workdir(base_workdir: &Path, raw: Option<&str>) -> Result<PathBuf, RunError> {
+    let (_, resolved) =
+        scomp_storage::resolve_jailed_workdir(base_workdir, raw).map_err(|err| {
+            ConfigError::Invalid {
+                name: "harness.workdir".to_owned(),
+                message: err.to_string(),
+            }
+        })?;
+    Ok(resolved)
 }
 
 async fn setup(config: &Config) -> Result<Core, RunError> {
@@ -121,36 +140,80 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         tracing::warn!("{} has no {AGENTS_FILE}", workdir.display());
     }
 
+    let router_config = store.router_config_get()?;
+    let default_harness_name =
+        router_config
+            .default_harness
+            .ok_or_else(|| ConfigError::Invalid {
+                name: "router_config.default_harness".to_owned(),
+                message: "no default harness configured in SQLite".to_owned(),
+            })?;
+    let harness_record =
+        store
+            .harness_get(&default_harness_name)?
+            .ok_or_else(|| ConfigError::Invalid {
+                name: "router_config.default_harness".to_owned(),
+                message: format!("harness \"{default_harness_name}\" not found in SQLite"),
+            })?;
+    if !harness_record.enabled {
+        return Err(ConfigError::Invalid {
+            name: "router_config.default_harness".to_owned(),
+            message: format!("harness \"{default_harness_name}\" is disabled in SQLite"),
+        }
+        .into());
+    }
+    let harness_workdir = resolve_harness_workdir(&workdir, harness_record.workdir.as_deref())?;
+    let harness_timeout = Duration::from_secs(
+        harness_record
+            .turn_timeout_secs
+            .unwrap_or(config.assistant.turn_timeout_secs),
+    );
+    let harness_permission = match harness_record.permission_default {
+        Some(scomp_storage::PermissionMode::Allow) => scomp_acp_bridge::PermissionDefault::Allow,
+        Some(scomp_storage::PermissionMode::Reject) => scomp_acp_bridge::PermissionDefault::Reject,
+        None => config.assistant.permission_default,
+    };
+
     let cancel = CancellationToken::new();
     let InternalMcp { url, token, task } = memory::start(store.clone(), cancel.clone()).await?;
-
-    let harness_config = &config.harnesses[&config.default_harness];
     let harness: Arc<dyn Harness> = Arc::new(AcpHarness::new(AcpHarnessConfig {
-        command: harness_config.command.clone(),
-        args: harness_config.args.clone(),
-        env: harness_config.env.clone(),
-        model: harness_config.model.clone(),
-        workdir,
-        turn_timeout: Duration::from_secs(config.assistant.turn_timeout_secs),
-        permission_default: config.assistant.permission_default,
+        command: harness_record.command,
+        args: harness_record.args,
+        env: harness_record.env,
+        model: harness_record.model,
+        workdir: harness_workdir,
+        turn_timeout: harness_timeout,
+        permission_default: harness_permission,
         mcp_servers: vec![HttpMcpServer {
             name: mcp::MEMORY_SERVER_NAME.to_owned(),
             url,
             headers: vec![("Authorization".to_owned(), format!("Bearer {token}"))],
         }],
     }));
+    let harness_name: Arc<str> = Arc::from(default_harness_name.as_str());
     let server = AssistantServer::new(
         Arc::clone(&harness),
-        Arc::from(config.default_harness.as_str()),
+        Arc::clone(&harness_name),
         store.clone(),
     );
     Ok(Core {
         store,
+        base_workdir: workdir,
+        harness_name,
         harness,
         server,
         internal_task: task,
         cancel,
     })
+}
+
+fn history_router(state: HistoryState, security: HttpSecurity) -> Router {
+    history::router(state)
+        .layer(middleware::from_fn(history::no_store))
+        .layer(middleware::from_fn_with_state(
+            security,
+            validate_host_and_origin,
+        ))
 }
 
 fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
@@ -165,6 +228,8 @@ fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken
 pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let core = setup(&config).await?;
     let Config { http, admin, .. } = config;
+    let history_security =
+        HttpSecurity::new(http.allowed_hosts.clone(), http.allowed_origins.clone());
 
     let server = core.server;
     let service = StreamableHttpService::new(
@@ -177,17 +242,23 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
             .enforce_origin_validation()
             .with_cancellation_token(core.cancel.child_token()),
     );
-    let mcp_router =
-        Router::new()
-            .route_service("/mcp", service)
-            .layer(axum::middleware::from_fn_with_state(
-                core.store.clone(),
-                require_api_token,
-            ));
+    let mcp_store = core.store.clone();
+    let history_state = HistoryState::new(
+        core.store.clone(),
+        Arc::clone(&core.harness_name),
+        Arc::clone(&core.harness),
+    );
+    let mcp_router = Router::new()
+        .route_service("/mcp", service)
+        .merge(history_router(history_state, history_security))
+        .layer(middleware::from_fn_with_state(mcp_store, require_api_token));
     let mcp_listener = TcpListener::bind(http.bind).await?;
     let mcp_addr = mcp_listener.local_addr()?;
 
-    let admin_router = scomp_admin_api::router(AdminState::new(core.store, admin.password_hash)?);
+    let admin_router = scomp_admin_api::router(
+        AdminState::new(core.store, admin.password_hash, core.base_workdir)?
+            .with_harness(core.harness_name, Arc::clone(&core.harness)),
+    );
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
 
@@ -230,7 +301,6 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct InitUpdateArgs {
     database: Option<String>,
-    default_harness: Option<String>,
     permission_default: Option<String>,
     http_bind: Option<String>,
     admin_bind: Option<String>,
@@ -286,7 +356,6 @@ fn init_flag_slot<'a>(
 ) -> Option<&'a mut Option<String>> {
     match flag {
         "--database" => Some(&mut update.database),
-        "--default-harness" => Some(&mut update.default_harness),
         "--permission-default" => Some(&mut update.permission_default),
         "--http-bind" => Some(&mut update.http_bind),
         "--admin-bind" => Some(&mut update.admin_bind),
@@ -374,22 +443,12 @@ fn write_init_summary(
     summary: &config::InitSummary,
 ) -> Result<(), RunError> {
     reject_newlines("database", &summary.database)?;
-    reject_newlines("default_harness", &summary.default_harness)?;
-    for harness in &summary.harnesses {
-        reject_newlines("harnesses", &harness.name)?;
-        reject_newlines("harnesses.command", &harness.command)?;
-    }
     writeln!(writer, "exists={}", summary.exists)?;
     writeln!(writer, "database={}", summary.database)?;
-    writeln!(writer, "default_harness={}", summary.default_harness)?;
     writeln!(writer, "permission_default={}", summary.permission_default)?;
     writeln!(writer, "http_bind={}", summary.http_bind)?;
     writeln!(writer, "admin_bind={}", summary.admin_bind)?;
     writeln!(writer, "has_password={}", summary.has_password)?;
-    for harness in &summary.harnesses {
-        writeln!(writer, "harness={}", harness.name)?;
-        writeln!(writer, "harness_cmd={}", harness.command)?;
-    }
     Ok(())
 }
 
@@ -428,7 +487,6 @@ fn build_init_update(
     };
     Ok(config::InitUpdate {
         database: args.database,
-        default_harness: args.default_harness,
         permission_default: parse_init_field(
             args.permission_default,
             "assistant.permission_default",
@@ -523,6 +581,10 @@ pub fn main_entry() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+    use axum::http::header::CACHE_CONTROL;
+    use axum::response::Response;
+    use scomp_acp_bridge::{HarnessError, ReplayedItem};
 
     fn parse(args: &[&str]) -> Option<Invocation> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -584,8 +646,6 @@ mod tests {
                 "init",
                 "--database",
                 "custom/scomp.db",
-                "--default-harness",
-                "agy",
                 "--permission-default",
                 "allow",
                 "--http-bind",
@@ -598,7 +658,6 @@ mod tests {
                 config: None,
                 command: Command::Init(Some(InitMode::Update(InitUpdateArgs {
                     database: Some("custom/scomp.db".to_owned()),
-                    default_harness: Some("agy".to_owned()),
                     permission_default: Some("allow".to_owned()),
                     http_bind: Some("127.0.0.1:9000".to_owned()),
                     admin_bind: Some("127.0.0.1:9001".to_owned()),
@@ -628,15 +687,13 @@ mod tests {
         assert_eq!(parse(&["serve", "--show"]), None);
         assert_eq!(parse(&["serve", "--database", "a"]), None);
         assert_eq!(parse(&["init", "--show", "--show"]), None);
-        assert_eq!(parse(&["init", "--show", "--default-harness", "omp"]), None);
-        assert_eq!(parse(&["init", "--default-harness", "omp", "--show"]), None);
         assert_eq!(parse(&["init", "--show", "--password-hash-stdin"]), None);
         assert_eq!(parse(&["init", "--password-hash-stdin", "--show"]), None);
         assert_eq!(
             parse(&["init", "--password-hash-stdin", "--password-hash-stdin"]),
             None
         );
-        assert_eq!(parse(&["init", "--default-harness"]), None);
+        assert_eq!(parse(&["init", "--database"]), None);
         assert_eq!(
             parse(&["init", "--http-bind", "a", "--http-bind", "b"]),
             None
@@ -661,15 +718,10 @@ mod tests {
         config::InitSummary {
             exists: true,
             database: "data/scomp.db".to_owned(),
-            default_harness: "omp".to_owned(),
             permission_default: scomp_acp_bridge::PermissionDefault::Allow,
             http_bind: SocketAddr::from(([127, 0, 0, 1], 8787)),
             admin_bind: SocketAddr::from(([127, 0, 0, 1], 8788)),
             has_password: true,
-            harnesses: vec![config::HarnessSummary {
-                name: "omp".to_owned(),
-                command: "omp".to_owned(),
-            }],
         }
     }
 
@@ -683,13 +735,10 @@ mod tests {
             "\
 exists=true
 database=data/scomp.db
-default_harness=omp
 permission_default=allow
 http_bind=127.0.0.1:8787
 admin_bind=127.0.0.1:8788
 has_password=true
-harness=omp
-harness_cmd=omp
 "
         );
     }
@@ -705,35 +754,6 @@ harness_cmd=omp
                 Err(RunError::Config(ConfigError::Invalid { ref name, .. })) if name == "database"
             ));
             assert!(out.is_empty());
-
-            let mut harness = sample_summary();
-            harness.default_harness = format!("omp{sep}");
-            let mut out = Vec::new();
-            assert!(matches!(
-                write_init_summary(&mut out, &harness),
-                Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
-                    if name == "default_harness"
-            ));
-            assert!(out.is_empty());
-
-            let mut harness_name = sample_summary();
-            harness_name.harnesses[0].name = format!("my{sep}harness");
-            let mut out = Vec::new();
-            assert!(matches!(
-                write_init_summary(&mut out, &harness_name),
-                Err(RunError::Config(ConfigError::Invalid { ref name, .. })) if name == "harnesses"
-            ));
-            assert!(out.is_empty());
-
-            let mut harness_cmd = sample_summary();
-            harness_cmd.harnesses[0].command = format!("omp{sep}acp");
-            let mut out = Vec::new();
-            assert!(matches!(
-                write_init_summary(&mut out, &harness_cmd),
-                Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
-                    if name == "harnesses.command"
-            ));
-            assert!(out.is_empty());
         }
     }
 
@@ -742,7 +762,6 @@ harness_cmd=omp
         let update = build_init_update(
             InitUpdateArgs {
                 database: Some("custom/scomp.db".to_owned()),
-                default_harness: Some("agy".to_owned()),
                 permission_default: Some("allow".to_owned()),
                 http_bind: Some("127.0.0.1:9000".to_owned()),
                 admin_bind: Some("127.0.0.1:9001".to_owned()),
@@ -755,7 +774,6 @@ harness_cmd=omp
             update,
             config::InitUpdate {
                 database: Some("custom/scomp.db".to_owned()),
-                default_harness: Some("agy".to_owned()),
                 permission_default: Some(scomp_acp_bridge::PermissionDefault::Allow),
                 http_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9000))),
                 admin_bind: Some(SocketAddr::from(([127, 0, 0, 1], 9001))),
@@ -817,6 +835,488 @@ harness_cmd=omp
                 Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
                     if name == "admin.password_hash"
             ));
+        }
+    }
+
+    #[test]
+    fn resolve_harness_workdir_enforces_jail() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(base.join("sub/agent")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canonical_base = base.canonicalize().unwrap();
+
+        assert_eq!(
+            resolve_harness_workdir(&base, None).unwrap(),
+            canonical_base
+        );
+        assert_eq!(
+            resolve_harness_workdir(&base, Some(".")).unwrap(),
+            canonical_base
+        );
+        assert_eq!(
+            resolve_harness_workdir(&base, Some("sub/agent")).unwrap(),
+            canonical_base.join("sub/agent")
+        );
+
+        for invalid in ["/etc", "../outside"] {
+            assert!(matches!(
+                resolve_harness_workdir(&base, Some(invalid)),
+                Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
+                    if name == "harness.workdir"
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            let link = base.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            for escape in ["escape_link", "escape_link/nonexistent"] {
+                assert!(matches!(
+                    resolve_harness_workdir(&base, Some(escape)),
+                    Err(RunError::Config(ConfigError::Invalid { ref name, .. }))
+                        if name == "harness.workdir"
+                ));
+            }
+        }
+    }
+
+    fn setup_test_config(dir: &tempfile::TempDir) -> Config {
+        let workdir = dir.path().join("assistant");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join(AGENTS_FILE), "test assistant").unwrap();
+        Config {
+            database: dir.path().join("scomp.db"),
+            assistant: config::AssistantConfig {
+                workdir,
+                turn_timeout_secs: 60,
+                permission_default: scomp_acp_bridge::PermissionDefault::Reject,
+            },
+            http: config::HttpConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                allowed_hosts: vec!["localhost".to_owned()],
+                allowed_origins: Vec::new(),
+            },
+            admin: config::AdminConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                password_hash: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_invalid_sqlite_harness_before_starting_internal_memory() {
+        let missing_default_dir = tempfile::tempdir().unwrap();
+        let missing_default = setup_test_config(&missing_default_dir);
+        let store = Store::open(&missing_default.database).unwrap();
+        let current = store.router_config_get().unwrap();
+        store
+            .router_config_update(&scomp_storage::RouterConfigInput {
+                strategy: current.strategy,
+                default_harness: None,
+                allow_conversation_reroute: current.allow_conversation_reroute,
+                classifier: current.classifier,
+                audit: current.audit,
+            })
+            .unwrap();
+        drop(store);
+        assert!(matches!(
+            setup(&missing_default).await,
+            Err(RunError::Config(ConfigError::Invalid { ref name, ref message }))
+                if name == "router_config.default_harness" && message.contains("no default harness")
+        ));
+
+        let unknown_dir = tempfile::tempdir().unwrap();
+        let unknown = setup_test_config(&unknown_dir);
+        drop(Store::open(&unknown.database).unwrap());
+        let connection = rusqlite::Connection::open(&unknown.database).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE router_config SET default_harness = 'missing' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            setup(&unknown).await,
+            Err(RunError::Config(ConfigError::Invalid { ref name, ref message }))
+                if name == "router_config.default_harness" && message.contains("not found")
+        ));
+
+        let disabled_dir = tempfile::tempdir().unwrap();
+        let disabled = setup_test_config(&disabled_dir);
+        drop(Store::open(&disabled.database).unwrap());
+        let connection = rusqlite::Connection::open(&disabled.database).unwrap();
+        connection
+            .execute(
+                "UPDATE acp_harnesses SET enabled = 0 WHERE name = 'agy'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            setup(&disabled).await,
+            Err(RunError::Config(ConfigError::Invalid { ref name, ref message }))
+                if name == "router_config.default_harness" && message.contains("disabled")
+        ));
+    }
+
+    enum StubLoadResult {
+        Ok(scomp_acp_bridge::LoadedSession),
+        LoadUnsupported,
+        Busy,
+        TimedOut(u64),
+        LoadTimedOut(u64),
+        Protocol(String),
+        Spawn(String),
+        ReplayTooLarge,
+    }
+
+    struct StubHarness(StubLoadResult);
+
+    impl StubHarness {
+        fn with_result(result: StubLoadResult) -> Self {
+            Self(result)
+        }
+    }
+
+    impl Harness for StubHarness {
+        fn ask<'a>(
+            &'a self,
+            _turn: scomp_acp_bridge::Turn,
+            _progress: tokio::sync::mpsc::UnboundedSender<scomp_acp_bridge::Progress>,
+        ) -> scomp_acp_bridge::BoxFuture<'a, Result<scomp_acp_bridge::TurnOutcome, HarnessError>>
+        {
+            Box::pin(async { Err(HarnessError::Refused) })
+        }
+
+        fn load_session<'a>(
+            &'a self,
+            _session_id: String,
+        ) -> scomp_acp_bridge::BoxFuture<'a, Result<scomp_acp_bridge::LoadedSession, HarnessError>>
+        {
+            let outcome = match &self.0 {
+                StubLoadResult::Ok(session) => Ok(session.clone()),
+                StubLoadResult::LoadUnsupported => Err(HarnessError::LoadUnsupported),
+                StubLoadResult::Busy => Err(HarnessError::Busy),
+                StubLoadResult::TimedOut(secs) => Err(HarnessError::TimedOut(*secs)),
+                StubLoadResult::LoadTimedOut(secs) => Err(HarnessError::LoadTimedOut(*secs)),
+                StubLoadResult::Protocol(msg) => Err(HarnessError::Protocol(msg.clone())),
+                StubLoadResult::Spawn(reason) => Err(HarnessError::Spawn {
+                    command: "fake".to_owned(),
+                    reason: reason.clone(),
+                }),
+                StubLoadResult::ReplayTooLarge => Err(HarnessError::ReplayTooLarge),
+            };
+            Box::pin(async move { outcome })
+        }
+
+        fn shutdown(&self) -> scomp_acp_bridge::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn test_history_app(store: &Store, harness_name: &str, harness: Arc<dyn Harness>) -> Router {
+        test_history_app_with_security(
+            store,
+            harness_name,
+            harness,
+            vec!["localhost".to_owned()],
+            Vec::new(),
+        )
+    }
+
+    fn test_history_app_with_security(
+        store: &Store,
+        harness_name: &str,
+        harness: Arc<dyn Harness>,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+    ) -> Router {
+        let state = HistoryState::new(store.clone(), Arc::from(harness_name), harness);
+        history_router(state, HttpSecurity::new(allowed_hosts, allowed_origins)).layer(
+            middleware::from_fn_with_state(store.clone(), require_api_token),
+        )
+    }
+
+    async fn send_history_get(app: &Router, conversation_id: &str, auth: Option<&str>) -> Response {
+        send_history_request(app, conversation_id, auth, Some("localhost"), None).await
+    }
+
+    async fn send_history_request(
+        app: &Router,
+        conversation_id: &str,
+        auth: Option<&str>,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Response {
+        use tower::ServiceExt;
+
+        let mut builder =
+            axum::http::Request::builder().uri(format!("/conversations/{conversation_id}/history"));
+        if let Some(host) = host {
+            builder = builder.header(axum::http::header::HOST, host);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header(axum::http::header::ORIGIN, origin);
+        }
+        if let Some(auth) = auth {
+            builder = builder.header(axum::http::header::AUTHORIZATION, auth);
+        }
+        app.clone()
+            .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn assert_no_store(response: &Response) {
+        assert_eq!(
+            response
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    #[tokio::test]
+    async fn history_route_enforces_bearer_auth() {
+        let store = Store::open_in_memory().unwrap();
+        let (created, token) = store.token_create("history-test").unwrap();
+        store
+            .conversation_insert("conv-1", "fake", "sess-1")
+            .unwrap();
+        let app = test_history_app(
+            &store,
+            "fake",
+            Arc::new(StubHarness::with_result(StubLoadResult::Ok(
+                scomp_acp_bridge::LoadedSession {
+                    session_id: "sess-1".to_owned(),
+                    items: vec![],
+                },
+            ))),
+        );
+
+        let auth_header = format!("Bearer {token}");
+        for auth in [None, Some("Bearer invalid")] {
+            let resp = send_history_get(&app, "conv-1", auth).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer")
+            );
+        }
+
+        let ok = send_history_get(&app, "conv-1", Some(&auth_header)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_no_store(&ok);
+
+        assert!(store.token_revoke(created.id).unwrap());
+        let revoked = send_history_get(&app, "conv-1", Some(&auth_header)).await;
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            revoked
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+    }
+
+    #[tokio::test]
+    async fn history_route_returns_exact_json_and_no_store() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, token) = store.token_create("history-ok").unwrap();
+        store
+            .conversation_insert("conv-1", "fake", "sess-1")
+            .unwrap();
+        let items = vec![
+            ReplayedItem::Message {
+                role: scomp_acp_bridge::MessageRole::User,
+                text: "hello".to_owned(),
+            },
+            ReplayedItem::Message {
+                role: scomp_acp_bridge::MessageRole::Assistant,
+                text: "world".to_owned(),
+            },
+        ];
+        let app = test_history_app(
+            &store,
+            "fake",
+            Arc::new(StubHarness::with_result(StubLoadResult::Ok(
+                scomp_acp_bridge::LoadedSession {
+                    session_id: "sess-1".to_owned(),
+                    items,
+                },
+            ))),
+        );
+
+        let resp = send_history_get(&app, "conv-1", Some(&format!("Bearer {token}"))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_no_store(&resp);
+        let body = response_json(resp).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "conversation_id": "conv-1",
+                "harness": "fake",
+                "session_id": "sess-1",
+                "items": [
+                    { "kind": "message", "role": "user", "text": "hello" },
+                    { "kind": "message", "role": "assistant", "text": "world" }
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn history_route_returns_404_and_409_for_unknown_or_mismatch() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, token) = store.token_create("history-lookup").unwrap();
+        store
+            .conversation_insert("conv-other", "other", "sess-2")
+            .unwrap();
+        let app = test_history_app(
+            &store,
+            "fake",
+            Arc::new(StubHarness::with_result(StubLoadResult::Ok(
+                scomp_acp_bridge::LoadedSession {
+                    session_id: "sess-2".to_owned(),
+                    items: vec![],
+                },
+            ))),
+        );
+        let auth = format!("Bearer {token}");
+
+        let missing = send_history_get(&app, "missing", Some(&auth)).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_no_store(&missing);
+        assert_eq!(
+            response_json(missing).await,
+            serde_json::json!({ "error": "conversation not found" })
+        );
+
+        let mismatch = send_history_get(&app, "conv-other", Some(&auth)).await;
+        assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+        assert_no_store(&mismatch);
+        let body = response_json(mismatch).await;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("belongs to harness other, but the active harness is fake")
+        );
+    }
+
+    #[tokio::test]
+    async fn history_route_enforces_host_and_origin() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, token) = store.token_create("history-security").unwrap();
+        store
+            .conversation_insert("conv-1", "fake", "sess-1")
+            .unwrap();
+        let app = test_history_app_with_security(
+            &store,
+            "fake",
+            Arc::new(StubHarness::with_result(StubLoadResult::Ok(
+                scomp_acp_bridge::LoadedSession {
+                    session_id: "sess-1".to_owned(),
+                    items: Vec::new(),
+                },
+            ))),
+            vec!["localhost".to_owned()],
+            vec!["https://app.example".to_owned()],
+        );
+        let auth = format!("Bearer {token}");
+
+        for (host, origin, expected) in [
+            (Some("evil.example"), None, StatusCode::FORBIDDEN),
+            (None, None, StatusCode::BAD_REQUEST),
+            (
+                Some("localhost"),
+                Some("https://evil.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("localhost"),
+                Some("https://app.example"),
+                StatusCode::OK,
+            ),
+            (Some("localhost"), None, StatusCode::OK),
+        ] {
+            let response = send_history_request(&app, "conv-1", Some(&auth), host, origin).await;
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn history_route_maps_harness_errors_with_no_store() {
+        let cases = [
+            (
+                StubLoadResult::LoadUnsupported,
+                StatusCode::NOT_IMPLEMENTED,
+                HarnessError::LoadUnsupported.to_string(),
+            ),
+            (
+                StubLoadResult::Busy,
+                StatusCode::CONFLICT,
+                HarnessError::Busy.to_string(),
+            ),
+            (
+                StubLoadResult::TimedOut(12),
+                StatusCode::GATEWAY_TIMEOUT,
+                HarnessError::TimedOut(12).to_string(),
+            ),
+            (
+                StubLoadResult::LoadTimedOut(12),
+                StatusCode::GATEWAY_TIMEOUT,
+                HarnessError::LoadTimedOut(12).to_string(),
+            ),
+            (
+                StubLoadResult::Protocol("boom".to_owned()),
+                StatusCode::BAD_GATEWAY,
+                "harness session loading failed".to_owned(),
+            ),
+            (
+                StubLoadResult::Spawn("secret spawn detail".to_owned()),
+                StatusCode::BAD_GATEWAY,
+                "harness session loading failed".to_owned(),
+            ),
+            (
+                StubLoadResult::ReplayTooLarge,
+                StatusCode::BAD_GATEWAY,
+                HarnessError::ReplayTooLarge.to_string(),
+            ),
+        ];
+
+        for (result, expected_status, expected_message) in cases {
+            let store = Store::open_in_memory().unwrap();
+            let (_, token) = store.token_create("history-err").unwrap();
+            store
+                .conversation_insert("conv-1", "fake", "sess-1")
+                .unwrap();
+            let app = test_history_app(&store, "fake", Arc::new(StubHarness::with_result(result)));
+
+            let resp = send_history_get(&app, "conv-1", Some(&format!("Bearer {token}"))).await;
+            assert_eq!(resp.status(), expected_status);
+            assert_no_store(&resp);
+            assert_eq!(
+                response_json(resp).await,
+                serde_json::json!({ "error": expected_message })
+            );
         }
     }
 }
