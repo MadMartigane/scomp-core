@@ -41,7 +41,7 @@ fn authority(host: &str, port: Option<u16>) -> Authority {
 
 fn parse_allowed_authority(raw: &str) -> Option<Authority> {
     let raw = raw.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.contains('@') {
         return None;
     }
     if let Ok(parsed) = axum::http::uri::Authority::try_from(raw) {
@@ -59,6 +59,11 @@ fn parse_host(uri: &Uri, headers: &HeaderMap) -> Result<Authority, Response> {
             )
                 .into_response()
         })?;
+        if host.contains('@') {
+            return Err(
+                (StatusCode::BAD_REQUEST, "Bad Request: Invalid Host header").into_response(),
+            );
+        }
         let parsed = axum::http::uri::Authority::try_from(host).map_err(|_| {
             (StatusCode::BAD_REQUEST, "Bad Request: Invalid Host header").into_response()
         })?;
@@ -67,6 +72,9 @@ fn parse_host(uri: &Uri, headers: &HeaderMap) -> Result<Authority, Response> {
     let parsed = uri.authority().ok_or_else(|| {
         (StatusCode::BAD_REQUEST, "Bad Request: missing Host header").into_response()
     })?;
+    if parsed.as_str().contains('@') {
+        return Err((StatusCode::BAD_REQUEST, "Bad Request: Invalid Host header").into_response());
+    }
     Ok(authority(parsed.host(), parsed.port_u16()))
 }
 
@@ -98,6 +106,10 @@ fn parse_origin(raw: &str) -> Option<Origin> {
     if raw.eq_ignore_ascii_case("null") {
         return Some(Origin::Null);
     }
+    let (_, rest) = raw.split_once("://")?;
+    if rest.contains(['/', '?', '#', '@']) {
+        return None;
+    }
     let uri = Uri::try_from(raw).ok()?;
     Some(Origin::Tuple {
         scheme: uri.scheme_str()?.to_ascii_lowercase(),
@@ -106,25 +118,25 @@ fn parse_origin(raw: &str) -> Option<Origin> {
     })
 }
 
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AllowedPort {
     Any,
-    Unspecified,
     Exact(u16),
 }
 
 impl AllowedPort {
     fn matches(self, scheme: &str, port: Option<u16>) -> bool {
         match self {
-            Self::Any | Self::Unspecified => true,
-            Self::Exact(expected) => {
-                let actual = port.or(match scheme {
-                    "http" => Some(80),
-                    "https" => Some(443),
-                    _ => None,
-                });
-                actual == Some(expected)
-            }
+            Self::Any => true,
+            Self::Exact(expected) => port.or_else(|| default_port(scheme)) == Some(expected),
         }
     }
 }
@@ -157,11 +169,14 @@ fn parse_allowed_origin(raw: &str) -> Option<AllowedOrigin> {
     }
     match parse_origin(raw)? {
         Origin::Null => Some(AllowedOrigin::Null),
-        Origin::Tuple { scheme, host, port } => Some(AllowedOrigin::Tuple {
-            scheme,
-            host,
-            port: port.map_or(AllowedPort::Unspecified, AllowedPort::Exact),
-        }),
+        Origin::Tuple { scheme, host, port } => {
+            let port = port.or_else(|| default_port(&scheme))?;
+            Some(AllowedOrigin::Tuple {
+                scheme,
+                host,
+                port: AllowedPort::Exact(port),
+            })
+        }
     }
 }
 
@@ -266,5 +281,41 @@ mod tests {
             &parse_origin("https://app.example:444").unwrap(),
             &allowed
         ));
+    }
+
+    #[test]
+    fn origin_without_explicit_port_rejects_non_default_port() {
+        let allowed = vec!["https://app.example".to_owned()];
+        assert!(origin_is_allowed(
+            &parse_origin("https://app.example").unwrap(),
+            &allowed
+        ));
+        assert!(origin_is_allowed(
+            &parse_origin("https://app.example:443").unwrap(),
+            &allowed
+        ));
+        assert!(!origin_is_allowed(
+            &parse_origin("https://app.example:9999").unwrap(),
+            &allowed
+        ));
+    }
+
+    #[test]
+    fn rejects_userinfo_and_extra_origin_components() {
+        assert_eq!(parse_allowed_authority("user@example.com"), None);
+        let uri = Uri::from_static("/mcp");
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "user@example.com".parse().unwrap());
+        assert!(parse_host(&uri, &headers).is_err());
+
+        for bad in [
+            "https://user@app.example",
+            "https://app.example/",
+            "https://app.example/path",
+            "https://app.example?q=1",
+            "https://app.example#frag",
+        ] {
+            assert_eq!(parse_origin(bad), None, "expected {bad} to be rejected");
+        }
     }
 }

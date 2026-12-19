@@ -1,17 +1,17 @@
-use std::borrow::Cow;
-use std::sync::Arc;
-
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRef, Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderValue};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use scomp_acp_bridge::{Harness, HarnessError, ReplayedItem};
 use scomp_storage::Store;
 
 use crate::AdminState;
+use crate::routes::ApiError;
+
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct HistoryState {
@@ -27,8 +27,10 @@ impl HistoryState {
             harness: Some((harness_name, harness)),
         }
     }
+}
 
-    pub(crate) fn from_admin(state: &AdminState) -> Self {
+impl FromRef<AdminState> for HistoryState {
+    fn from_ref(state: &AdminState) -> Self {
         Self {
             store: state.store.clone(),
             harness: state.harness.clone(),
@@ -44,31 +46,7 @@ struct ConversationHistoryResponse {
     items: Vec<ReplayedItem>,
 }
 
-pub struct HistoryError {
-    status: StatusCode,
-    message: Cow<'static, str>,
-}
-
-impl HistoryError {
-    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-}
-
-impl IntoResponse for HistoryError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(serde_json::json!({ "error": self.message })),
-        )
-            .into_response()
-    }
-}
-
-fn harness_history_error(error: HarnessError) -> HistoryError {
+fn harness_history_error(error: HarnessError) -> ApiError {
     let status = match &error {
         HarnessError::LoadUnsupported => StatusCode::NOT_IMPLEMENTED,
         HarnessError::Busy => StatusCode::CONFLICT,
@@ -80,10 +58,10 @@ fn harness_history_error(error: HarnessError) -> HistoryError {
         | HarnessError::Busy
         | HarnessError::TimedOut(_)
         | HarnessError::LoadTimedOut(_)
-        | HarnessError::ReplayTooLarge => HistoryError::new(status, error.to_string()),
+        | HarnessError::ReplayTooLarge => ApiError::new(status, error.to_string()),
         _ => {
             tracing::error!(%error, "harness session loading failed");
-            HistoryError::new(status, "harness session loading failed")
+            ApiError::new(status, "harness session loading failed")
         }
     }
 }
@@ -91,37 +69,22 @@ fn harness_history_error(error: HarnessError) -> HistoryError {
 async fn get_conversation_history(
     State(state): State<HistoryState>,
     Path(id): Path<String>,
-) -> Result<Json<ConversationHistoryResponse>, HistoryError> {
-    let conversation = match state.store.conversation_get(&id) {
-        Ok(Some(conversation)) => conversation,
-        Ok(None) => {
-            return Err(HistoryError::new(
-                StatusCode::NOT_FOUND,
-                "conversation not found",
-            ));
-        }
-        Err(error) => {
-            tracing::error!(%error, "store operation failed");
-            return Err(HistoryError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-            ));
-        }
-    };
+) -> Result<Json<ConversationHistoryResponse>, ApiError> {
+    let conversation = state
+        .store
+        .conversation_get(&id)?
+        .ok_or_else(|| ApiError::not_found("conversation not found"))?;
     let (active_name, harness) = state.harness.as_ref().ok_or_else(|| {
-        HistoryError::new(
+        ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "harness session loading is unavailable",
         )
     })?;
     if conversation.harness != active_name.as_ref() {
-        return Err(HistoryError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "conversation {id} belongs to harness {}, but the active harness is {active_name}",
-                conversation.harness
-            ),
-        ));
+        return Err(ApiError::conflict(format!(
+            "conversation {id} belongs to harness {}, but the active harness is {active_name}",
+            conversation.harness
+        )));
     }
     let loaded = harness
         .load_session(conversation.session_id.clone())
@@ -143,8 +106,14 @@ pub async fn no_store(request: Request, next: Next) -> Response {
     response
 }
 
+pub fn routes<S>() -> Router<S>
+where
+    HistoryState: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new().route("/conversations/{id}/history", get(get_conversation_history))
+}
+
 pub fn router(state: HistoryState) -> Router {
-    Router::new()
-        .route("/conversations/{id}/history", get(get_conversation_history))
-        .with_state(state)
+    routes().with_state(state)
 }

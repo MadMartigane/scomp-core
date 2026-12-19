@@ -5,7 +5,6 @@ mod conversations;
 mod memory;
 mod router_config;
 mod tokens;
-mod workdir;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,9 +22,6 @@ pub use router_config::{
     RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
 pub use tokens::ApiToken;
-pub use workdir::{
-    DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
-};
 
 /// Sector holding the memory shared by the whole assistant in V1.
 pub const GLOBAL_SECTOR: &str = "global";
