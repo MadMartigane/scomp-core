@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedSender};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
@@ -34,7 +36,13 @@ const UPDATE_CHANNEL_CAPACITY: usize = 256;
 const MAX_REPLAYED_ITEMS: usize = 10_000;
 const MAX_REPLAYED_BYTES: usize = 10 * 1024 * 1024;
 
-type Sinks = Arc<Mutex<HashMap<SessionId, Sender<SessionUpdate>>>>;
+#[derive(Clone)]
+struct SessionSink {
+    sender: Sender<SessionUpdate>,
+    overflow: Option<Arc<AtomicBool>>,
+}
+
+type Sinks = Arc<Mutex<HashMap<SessionId, SessionSink>>>;
 type Handshake = Result<(ConnectionTo<Agent>, AgentCapabilities), String>;
 
 /// An HTTP MCP server handed to the harness in `session/new`.
@@ -61,6 +69,7 @@ pub struct AcpHarnessConfig {
 }
 
 struct Live {
+    generation: u64,
     connection: ConnectionTo<Agent>,
     capabilities: AgentCapabilities,
     sessions: HashSet<SessionId>,
@@ -72,6 +81,7 @@ pub struct AcpHarness {
     config: AcpHarnessConfig,
     sinks: Sinks,
     live: AsyncMutex<Option<Live>>,
+    next_generation: AtomicU64,
     session_locks: Mutex<HashMap<SessionId, Weak<AsyncMutex<()>>>>,
 }
 
@@ -83,6 +93,7 @@ impl AcpHarness {
             config,
             sinks: Arc::default(),
             live: AsyncMutex::new(None),
+            next_generation: AtomicU64::new(1),
             session_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -125,7 +136,7 @@ impl AcpHarness {
             .name("scomp-core")
             .on_receive_notification(
                 async move |notification: SessionNotification, _cx| {
-                    route_update(&sinks, notification).await;
+                    route_update(&sinks, notification);
                     Ok(())
                 },
                 agent_client_protocol::on_receive_notification!(),
@@ -163,6 +174,7 @@ impl AcpHarness {
 
         match tokio::time::timeout(INITIALIZE_TIMEOUT, ready_rx).await {
             Ok(Ok(Ok((connection, capabilities)))) => Ok(Live {
+                generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
                 connection,
                 capabilities,
                 sessions: HashSet::new(),
@@ -188,12 +200,13 @@ impl AcpHarness {
         }
     }
 
-    /// Returns the connection, its capabilities and whether the session is
-    /// already live, starting or restarting the harness process as needed.
+    /// Returns the connection, its capabilities, whether the session is
+    /// already live, and the connection generation, starting or restarting
+    /// the harness process as needed.
     async fn connection_for(
         &self,
         session_id: Option<&SessionId>,
-    ) -> Result<(ConnectionTo<Agent>, AgentCapabilities, bool), HarnessError> {
+    ) -> Result<(ConnectionTo<Agent>, AgentCapabilities, bool, u64), HarnessError> {
         let mut guard = self.live.lock().await;
         if guard
             .as_ref()
@@ -208,7 +221,12 @@ impl AcpHarness {
             .as_ref()
             .ok_or_else(|| self.spawn_error("harness connection unavailable"))?;
         let known = session_id.is_some_and(|id| live.sessions.contains(id));
-        Ok((live.connection.clone(), live.capabilities.clone(), known))
+        Ok((
+            live.connection.clone(),
+            live.capabilities.clone(),
+            known,
+            live.generation,
+        ))
     }
 
     async fn remember_session(&self, session_id: &SessionId) {
@@ -329,7 +347,7 @@ impl AcpHarness {
             ),
             None => None,
         };
-        let (connection, capabilities, already_live) =
+        let (connection, capabilities, already_live, _generation) =
             self.connection_for(requested.as_ref()).await?;
         let session_id = self
             .open_session(&connection, &capabilities, requested, already_live)
@@ -364,6 +382,7 @@ impl AcpHarness {
                     record_update(&update, &mut answer, &progress);
                 }
                 () = &mut deadline => {
+                    turn_guard.detach_sink();
                     turn_guard.cancel();
                     let _ = tokio::time::timeout(CANCEL_GRACE, &mut prompt).await;
                     return Err(HarnessError::TimedOut(self.config.turn_timeout.as_secs()));
@@ -388,17 +407,19 @@ impl AcpHarness {
             .operation_lock(&sid)?
             .try_lock_owned()
             .map_err(|_| HarnessError::Busy)?;
-        let (connection, capabilities, _) = self.connection_for(Some(&sid)).await?;
+        let (connection, capabilities, _, generation) = self.connection_for(Some(&sid)).await?;
         if !capabilities.load_session {
             return Err(HarnessError::LoadUnsupported);
         }
 
         let (updates_tx, mut updates) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
-        let _turn_guard = TurnGuard::register_with_cancel(
+        let overflow = Arc::new(AtomicBool::new(false));
+        let mut turn_guard = TurnGuard::register_with_cancel(
             Arc::clone(&self.sinks),
             connection.clone(),
             sid.clone(),
             updates_tx,
+            Some(Arc::clone(&overflow)),
             false,
         )?;
 
@@ -413,34 +434,39 @@ impl AcpHarness {
         tokio::pin!(deadline);
 
         let mut replay = ReplayBuffer::default();
-        loop {
+        let config_options = loop {
             tokio::select! {
                 result = &mut load => {
                     match result {
-                        Ok(_) => break,
+                        Ok(response) => break response.config_options,
                         Err(error) => {
-                            self.recycle_connection().await;
+                            if connection.termination().is_some() {
+                                self.recycle_connection(generation).await;
+                            }
                             return Err(protocol_error(error));
                         }
                     }
                 }
                 Some(update) = updates.recv() => {
                     if let Err(error) = replay.record(&update) {
-                        self.recycle_connection().await;
+                        turn_guard.detach_sink();
                         return Err(error);
                     }
                 }
                 () = &mut deadline => {
-                    self.recycle_connection().await;
+                    self.recycle_connection(generation).await;
                     return Err(HarnessError::LoadTimedOut(self.config.turn_timeout.as_secs()));
                 }
             }
+        };
+        turn_guard.detach_sink();
+        if overflow.load(Ordering::Acquire) {
+            return Err(HarnessError::ReplayTooLarge);
         }
-        if let Err(error) = drain_replayed_updates(&mut updates, &mut replay) {
-            self.recycle_connection().await;
-            return Err(error);
-        }
+        drain_replayed_updates(&mut updates, &mut replay)?;
 
+        self.apply_model_option(&connection, &sid, config_options.as_deref())
+            .await?;
         self.remember_session(&sid).await;
 
         Ok(LoadedSession {
@@ -449,10 +475,18 @@ impl AcpHarness {
         })
     }
 
-    async fn recycle_connection(&self) {
-        let Some(live) = self.live.lock().await.take() else {
+    async fn recycle_connection(&self, generation: u64) {
+        let mut guard = self.live.lock().await;
+        if guard
+            .as_ref()
+            .is_none_or(|live| live.generation != generation)
+        {
+            return;
+        }
+        let Some(live) = guard.take() else {
             return;
         };
+        drop(guard);
         live.task.abort();
         let _ = live.task.await;
     }
@@ -511,14 +545,15 @@ impl TurnGuard {
         session_id: SessionId,
         sink: Sender<SessionUpdate>,
     ) -> Result<Self, HarnessError> {
-        Self::register_with_cancel(sinks, connection, session_id, sink, true)
+        Self::register_with_cancel(sinks, connection, session_id, sink, None, true)
     }
 
     fn register_with_cancel(
         sinks: Sinks,
         connection: ConnectionTo<Agent>,
         session_id: SessionId,
-        sink: Sender<SessionUpdate>,
+        sender: Sender<SessionUpdate>,
+        overflow: Option<Arc<AtomicBool>>,
         cancel_on_drop: bool,
     ) -> Result<Self, HarnessError> {
         {
@@ -528,7 +563,7 @@ impl TurnGuard {
             if registered.contains_key(&session_id) {
                 return Err(HarnessError::Busy);
             }
-            registered.insert(session_id.clone(), sink);
+            registered.insert(session_id.clone(), SessionSink { sender, overflow });
         }
         Ok(Self {
             sinks,
@@ -536,6 +571,12 @@ impl TurnGuard {
             session_id,
             needs_cancel: cancel_on_drop,
         })
+    }
+
+    fn detach_sink(&mut self) {
+        if let Ok(mut registered) = self.sinks.lock() {
+            registered.remove(&self.session_id);
+        }
     }
 
     fn completed(&mut self) {
@@ -556,9 +597,7 @@ impl TurnGuard {
 impl Drop for TurnGuard {
     fn drop(&mut self) {
         self.cancel();
-        if let Ok(mut registered) = self.sinks.lock() {
-            registered.remove(&self.session_id);
-        }
+        self.detach_sink();
     }
 }
 
@@ -574,16 +613,26 @@ fn protocol_error(error: agent_client_protocol::Error) -> HarnessError {
     HarnessError::Protocol(error.to_string())
 }
 
-/// Forwards a notification to the turn that owns its session.
-async fn route_update(sinks: &Sinks, notification: SessionNotification) {
+/// Forwards a notification to the turn that owns its session without blocking
+/// the ACP dispatch loop.
+fn route_update(sinks: &Sinks, notification: SessionNotification) {
     let sink = {
         let Ok(registered) = sinks.lock() else {
             return;
         };
         registered.get(&notification.session_id).cloned()
     };
-    if let Some(sink) = sink {
-        let _ = sink.send(notification.update).await;
+    if let Some(sink) = sink
+        && let Err(TrySendError::Full(_)) = sink.sender.try_send(notification.update)
+    {
+        if let Some(overflow) = &sink.overflow {
+            overflow.store(true, Ordering::Release);
+        } else {
+            tracing::warn!(
+                session_id = %notification.session_id,
+                "dropping ACP session update because update channel is full"
+            );
+        }
     }
 }
 

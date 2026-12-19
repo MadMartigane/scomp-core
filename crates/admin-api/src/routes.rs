@@ -10,10 +10,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
 
-use crate::{
-    AdminState, auth,
-    history::{self, HistoryState},
-};
+use crate::{AdminState, auth, history};
 
 const TOKEN_NAME_MAX_CHARS: usize = 64;
 
@@ -163,12 +160,6 @@ async fn list_conversations(
 
 /// All `/api/*` routes; everything except login requires a session.
 pub(crate) fn api(state: AdminState) -> Router {
-    let history = Router::new()
-        .nest("/api", history::router(HistoryState::from_admin(&state)))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_session,
-        ));
     let protected = Router::new()
         .route("/api/logout", post(auth::logout))
         .route("/api/session", get(auth::session))
@@ -178,6 +169,7 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/memory", get(list_memory))
         .route("/api/conversations", get(list_conversations))
+        .nest("/api", history::routes())
         .merge(crate::router_routes::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -187,6 +179,5 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/login", post(auth::login))
         .merge(protected)
         .with_state(state)
-        .merge(history)
         .layer(middleware::from_fn(history::no_store))
 }

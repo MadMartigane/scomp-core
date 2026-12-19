@@ -350,7 +350,7 @@ async fn router_routes_require_session_and_set_no_store() -> Result<(), Box<dyn 
 
     for (method, uri) in [
         ("GET", "/api/router/harnesses"),
-        ("GET", "/api/router/harnesses/options"),
+        ("GET", "/api/router/harness-options"),
         ("GET", "/api/router/config"),
         ("GET", "/api/router/rules"),
     ] {
@@ -1739,8 +1739,8 @@ async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn
     let cookie = login(&app).await?;
     let cookie = Some(cookie.as_str());
 
-    // GET /api/router/harnesses/options returns allowlist, canonical base_workdir, and default_workdir.
-    let options = call(&app, "GET", "/api/router/harnesses/options", cookie, None).await?;
+    // GET /api/router/harness-options returns allowlist, canonical base_workdir, and default_workdir.
+    let options = call(&app, "GET", "/api/router/harness-options", cookie, None).await?;
     assert_eq!(options.status, StatusCode::OK);
     assert_eq!(options.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
@@ -1796,8 +1796,8 @@ async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn
         assert!(put_err.contains("omp"), "unexpected error: {put_err}");
     }
 
-    // Reserved harness name "options" is rejected on POST.
-    let reserved = call(
+    // Harness name "options" is allowed since options moved to /api/router/harness-options.
+    let options_harness = call(
         &app,
         "POST",
         "/api/router/harnesses",
@@ -1805,7 +1805,11 @@ async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn
         Some(json!({ "name": "options", "command": "agy" })),
     )
     .await?;
-    assert_eq!(reserved.status, StatusCode::BAD_REQUEST);
+    assert_eq!(options_harness.status, StatusCode::CREATED);
+    let fetched_options_harness =
+        call(&app, "GET", "/api/router/harnesses/options", cookie, None).await?;
+    assert_eq!(fetched_options_harness.status, StatusCode::OK);
+    assert_eq!(fetched_options_harness.body["name"], "options");
 
     // Valid workdir inputs: ".", "", null -> stored as null; relative subpaths -> normalized.
     for (idx, (raw_workdir, expected)) in [
@@ -2123,6 +2127,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     )
     .await?;
     assert_eq!(mismatch.status, StatusCode::CONFLICT);
+    assert_eq!(mismatch.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         mismatch.body["error"],
         "conversation c1 belongs to harness omp, but the active harness is agy"
@@ -2140,6 +2145,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     )
     .await?;
     assert_eq!(unsupported.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(unsupported.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         unsupported.body["error"],
         "the harness does not support session/load"
@@ -2157,6 +2163,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     )
     .await?;
     assert_eq!(busy.status, StatusCode::CONFLICT);
+    assert_eq!(busy.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         busy.body["error"],
         "a turn is already running in this conversation"
@@ -2173,6 +2180,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     )
     .await?;
     assert_eq!(timeout.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(timeout.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         timeout.body["error"],
         scomp_acp_bridge::HarnessError::TimedOut(12).to_string()
@@ -2189,6 +2197,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     )
     .await?;
     assert_eq!(load_timeout.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(load_timeout.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         load_timeout.body["error"],
         scomp_acp_bridge::HarnessError::LoadTimedOut(12).to_string()
@@ -2212,6 +2221,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
         )
         .await?;
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.cache_control.as_deref(), Some("no-store"));
         assert_eq!(error.body["error"], "harness session loading failed");
         assert!(
             !error.body["error"]
@@ -2232,6 +2242,7 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     )
     .await?;
     assert_eq!(replay.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(replay.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         replay.body["error"],
         scomp_acp_bridge::HarnessError::ReplayTooLarge.to_string()

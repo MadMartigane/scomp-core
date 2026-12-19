@@ -715,9 +715,6 @@ async fn create_harness(
     Json(body): Json<CreateHarnessRequest>,
 ) -> Result<(StatusCode, Json<HarnessResponse>), ApiError> {
     let name = validate_identifier(&body.name, "name")?;
-    if name == "options" {
-        return Err(ApiError::bad_request("name 'options' is reserved"));
-    }
     let env = validate_env(body.env)?;
     let command = validate_command(&body.command)?;
     let input = build_harness_input(
@@ -894,7 +891,7 @@ pub(crate) fn routes() -> Router<AdminState> {
             "/api/router/harnesses",
             get(list_harnesses).post(create_harness),
         )
-        .route("/api/router/harnesses/options", get(harness_options))
+        .route("/api/router/harness-options", get(harness_options))
         .route(
             "/api/router/harnesses/{name}",
             get(get_harness).put(update_harness).delete(delete_harness),

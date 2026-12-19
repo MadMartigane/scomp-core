@@ -1362,7 +1362,6 @@ async fn acp_load_timeout_resets_connection_without_cancelling() {
 
         let error = harness.load_session("hang".to_owned()).await.unwrap_err();
         assert!(matches!(error, HarnessError::LoadTimedOut(1)));
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!cancel_log.exists());
 
         let loaded = harness.load_session("other".to_owned()).await.unwrap();

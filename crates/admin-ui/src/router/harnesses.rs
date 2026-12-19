@@ -586,7 +586,7 @@ async fn submit_harness_form(view: &HarnessesView) -> Result<(), JsValue> {
 
 /// Fetches allowed harness commands and jailed workdir metadata from the backend.
 pub(super) async fn load_harness_options(view: &HarnessesView) -> Result<(), JsValue> {
-    let Some(reply) = call("GET", "/api/router/harnesses/options", None).await? else {
+    let Some(reply) = call("GET", "/api/router/harness-options", None).await? else {
         return Ok(());
     };
     let allowed_commands = json_string_array(&reply.body["allowed_commands"]);

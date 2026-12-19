@@ -21,10 +21,10 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: UI guardrails
         run: cargo xtask check-ui
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Dist
         run: cargo xtask dist

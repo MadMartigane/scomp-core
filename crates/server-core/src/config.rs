@@ -218,16 +218,21 @@ fn parse_raw(
         .or(raw.assistant.permission_default)
         .unwrap_or_default();
 
+    let allowed_hosts = match raw.http.allowed_hosts {
+        Some(hosts) if hosts.is_empty() => {
+            return Err(invalid("http.allowed_hosts", "must not be empty"));
+        }
+        Some(hosts) => hosts,
+        None => DEFAULT_ALLOWED_HOSTS
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect(),
+    };
     let http = HttpConfig {
         bind: parse_env(env, "SCOMP_HTTP_BIND")?
             .or(raw.http.bind)
             .unwrap_or(DEFAULT_HTTP_BIND),
-        allowed_hosts: raw.http.allowed_hosts.unwrap_or_else(|| {
-            DEFAULT_ALLOWED_HOSTS
-                .iter()
-                .map(|host| (*host).to_owned())
-                .collect()
-        }),
+        allowed_hosts,
         allowed_origins: env("SCOMP_HTTP_ALLOWED_ORIGINS")
             .map(|value| split_list(&value))
             .or(raw.http.allowed_origins)
@@ -522,6 +527,15 @@ mod tests {
         assert!(matches!(
             result,
             Err(ConfigError::Invalid { ref name, .. }) if name == "assistant.turn_timeout_secs"
+        ));
+    }
+
+    #[test]
+    fn empty_allowed_hosts_is_rejected() {
+        let result = parse_with("[http]\nallowed_hosts = []\n", &no_env);
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "http.allowed_hosts"
         ));
     }
 

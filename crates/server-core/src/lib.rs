@@ -51,7 +51,6 @@ Commands:
 Init options:
   --show                         Print current configuration summary and exit
   --database <path>              Set database
-  --default-harness <name>       Set default_harness
   --permission-default <policy>  Set assistant.permission_default (reject|allow)
   --http-bind <addr>             Set http.bind
   --admin-bind <addr>            Set admin.bind
@@ -117,7 +116,7 @@ struct Core {
 
 fn resolve_harness_workdir(base_workdir: &Path, raw: Option<&str>) -> Result<PathBuf, RunError> {
     let (_, resolved) =
-        scomp_storage::resolve_jailed_workdir(base_workdir, raw).map_err(|err| {
+        scomp_acp_bridge::resolve_jailed_workdir(base_workdir, raw).map_err(|err| {
             ConfigError::Invalid {
                 name: "harness.workdir".to_owned(),
                 message: err.to_string(),

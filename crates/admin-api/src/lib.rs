@@ -17,7 +17,7 @@ use argon2::password_hash::PasswordHasher;
 use argon2::password_hash::phc::PasswordHash;
 use scomp_storage::Store;
 
-pub use scomp_storage::{
+pub use scomp_acp_bridge::{
     DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
 };
 

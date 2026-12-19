@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod acp;
+mod workdir;
 
 use std::fmt;
 use std::future::Future;
@@ -13,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use acp::{AcpHarness, AcpHarnessConfig, HttpMcpServer};
+pub use workdir::{
+    DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
+};
 
 /// A boxed, sendable future, so that [`Harness`] stays object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
