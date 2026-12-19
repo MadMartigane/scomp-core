@@ -1,0 +1,6 @@
+id: rust-no-dbg-macro
+language: rust
+severity: error
+message: Remove dbg!() calls; use structured tracing instead.
+rule:
+  pattern: "dbg!($$$)"

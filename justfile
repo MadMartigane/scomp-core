@@ -59,6 +59,22 @@ check: lint check-ui test
 # Run all CI checks locally (lint + check-ui + test + dist)
 ci: lint check-ui test dist
 
+# Check dependency advisories, licenses, bans, and sources
+deny:
+    cargo deny --locked check
+
+# Run structural code checks with ast-grep (skips cleanly if not installed)
+ast-grep:
+    @if command -v ast-grep >/dev/null 2>&1; then \
+        ast-grep scan; \
+    else \
+        echo "verify: warning: ast-grep is not installed; skipping structural scan (do not invoke 'sg', which is Linux setgroups)" >&2; \
+    fi
+
+# Run fast local verification checks (formatting and optional ast-grep scan)
+verify-fast:
+    ./scripts/verify.sh fast
+
 # Build the scomp-core and fake-acp-agent binaries required by the MCP Client Simulator
 [private]
 ensure-dev-bins:
