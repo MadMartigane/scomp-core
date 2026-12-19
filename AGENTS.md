@@ -21,9 +21,8 @@ All repository artifacts MUST be written in **English**, regardless of chat lang
 
 - `just check-ui` — runs `cargo xtask check-ui` (CSS tokens, WCAG AA contrast, accessibility, DOM/CSP hygiene, doc parity)
 - `just check` — runs `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo xtask check-ui`, and `cargo test --locked --workspace`
-- `just ci` — adds `cargo xtask dist` (WASM build and embedded binary packaging)
+- `just ci` — adds `cargo deny --locked check` and `cargo xtask dist` (WASM build and embedded binary packaging)
 - `just deny` — runs `cargo deny --locked check` (dependency advisories, licenses, bans, sources)
-- `just ast-grep` — runs `ast-grep scan` when installed (always invoke `ast-grep`, never `sg`, which is Linux `setgroups`)
 - `./scripts/verify.sh fast` / `full` — harness-agnostic verification entrypoint for any agent hook or local shell
 - Optional Git hook: `git config core.hooksPath .githooks` (runs `scripts/verify.sh fast` on `pre-commit`)
-- `rust-analyzer` MCP — `rust-toolchain.toml` pins `rust-analyzer` on `1.100.1`; `.mcp.json` exposes `rust-analyzer-mcp` over stdio (install `rust-analyzer-mcp` on `PATH` if absent)
+- `rust-analyzer` — `rust-toolchain.toml` pins `rust-analyzer` on `1.100.1` (MCP server wiring is deferred until a canonical upstream package/version is standardized)

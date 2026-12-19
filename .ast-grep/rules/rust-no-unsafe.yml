@@ -1,6 +1,0 @@
-id: rust-no-unsafe
-language: rust
-severity: error
-message: Avoid unsafe blocks; workspace lint policy prohibits unsafe code.
-rule:
-  pattern: "unsafe { $$$ }"

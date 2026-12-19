@@ -54,6 +54,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 await_holding_lock = "deny"
 mem_forget = "deny"
+disallowed_methods = "deny"
 
 [profile.release]
 lto = true

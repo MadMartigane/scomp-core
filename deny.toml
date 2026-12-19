@@ -1,6 +1,9 @@
 # Minimal cargo-deny policy (cargo-deny >= 0.16 / 0.20 schema).
 
 [advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 ignore = []
 
 [licenses]

@@ -27,33 +27,26 @@ case "$MODE" in
         ;;
 esac
 
-run_ast_grep() {
-    if command -v ast-grep >/dev/null 2>&1; then
-        ast-grep scan
-    else
-        echo "verify: warning: ast-grep is not installed; skipping structural scan (do not invoke 'sg', which is Linux setgroups)" >&2
-    fi
-}
-
 run_cargo_deny() {
     if command -v cargo-deny >/dev/null 2>&1; then
         cargo deny --locked check
     else
-        echo "verify: warning: cargo-deny is not installed; skipping dependency policy check" >&2
+        echo "verify: error: cargo-deny is not installed (required in full mode for dependency policy checks)" >&2
+        exit 1
     fi
 }
 
 case "$MODE" in
     fast)
         cargo fmt --all --check
-        run_ast_grep
         ;;
     full)
+        # Runs format, clippy, check-ui, test, and deny; omits `cargo xtask dist`
+        # release packaging, which `just ci` and GitHub CI run.
         cargo fmt --all --check
         cargo clippy --locked --workspace --all-targets -- -D warnings
         cargo xtask check-ui
         cargo test --locked --workspace
         run_cargo_deny
-        run_ast_grep
         ;;
 esac

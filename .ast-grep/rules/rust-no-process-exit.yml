@@ -1,6 +1,0 @@
-id: rust-no-process-exit
-language: rust
-severity: warning
-message: Avoid std::process::exit; return std::process::ExitCode from main instead.
-rule:
-  pattern: "std::process::exit($$$)"
