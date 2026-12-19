@@ -101,7 +101,7 @@ Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent;
 
 ## Harnesses
 
-- Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in `[harnesses.agy]` (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option`.
+- Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in the harness record in the admin UI (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option` when a session is created or resumed.
 - omp: `omp acp`.
 
 The session workdir `assistant/` is self-contained and holds `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`). If a harness ignores these paths, pass its own options through `args` in `[harnesses.<name>]`.

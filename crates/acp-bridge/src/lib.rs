@@ -140,6 +140,10 @@ pub enum HarnessError {
     LoadUnsupported,
     #[error("turn timed out after {0}s and was cancelled")]
     TimedOut(u64),
+    #[error("session load timed out after {0}s and the harness connection was reset")]
+    LoadTimedOut(u64),
+    #[error("session history exceeds the replay item or byte limit")]
+    ReplayTooLarge,
     #[error("the turn was cancelled by the harness")]
     Cancelled,
     #[error("the harness refused to answer")]

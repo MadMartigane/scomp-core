@@ -7,7 +7,7 @@ use crate::{Store, StoreError};
 const HARNESS_COLUMNS: &str = "name, command, args_json, env_json, enabled, workdir, \
     turn_timeout_secs, permission_default, cap_domains_json, cap_tags_json, \
     cap_languages_json, cap_priority, cap_max_concurrent_sessions, \
-    hc_interval_secs, hc_failure_threshold, hc_cooldown_secs, created_at, updated_at";
+    hc_interval_secs, hc_failure_threshold, hc_cooldown_secs, created_at, updated_at, model";
 
 const ROUTER_CONFIG_COLUMNS: &str = "strategy, default_harness, allow_conversation_reroute, \
     classifier_kind, classifier_timeout_ms, classifier_endpoint, \
@@ -239,6 +239,7 @@ pub struct HarnessInput {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub model: Option<String>,
     pub enabled: bool,
     pub workdir: Option<String>,
     pub turn_timeout_secs: Option<u64>,
@@ -258,6 +259,7 @@ pub struct HarnessRecord {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub model: Option<String>,
     pub enabled: bool,
     pub workdir: Option<String>,
     pub turn_timeout_secs: Option<u64>,
@@ -448,6 +450,7 @@ impl HarnessRecord {
         let hc_cooldown_raw: i64 = row.get(15)?;
         let created_at: String = row.get(16)?;
         let updated_at: String = row.get(17)?;
+        let model: Option<String> = row.get(18)?;
 
         Ok((|| {
             let args: Vec<String> = serde_json::from_str(&args_json)?;
@@ -476,6 +479,7 @@ impl HarnessRecord {
                 command,
                 args,
                 env,
+                model,
                 enabled,
                 workdir,
                 turn_timeout_secs,
@@ -668,7 +672,8 @@ fn update_harness_row(
                      hc_interval_secs = ?14,
                      hc_failure_threshold = ?15,
                      hc_cooldown_secs = ?16,
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                     model = ?17
                  WHERE name = ?1
                  RETURNING {HARNESS_COLUMNS}"
             ),
@@ -689,6 +694,7 @@ fn update_harness_row(
                 serialized.hc_interval_secs,
                 serialized.hc_failure_threshold,
                 serialized.hc_cooldown_secs,
+                input.model,
             ],
             HarnessRecord::from_row,
         )
@@ -921,11 +927,11 @@ impl Store {
                          turn_timeout_secs, permission_default, cap_domains_json,
                          cap_tags_json, cap_languages_json, cap_priority,
                          cap_max_concurrent_sessions, hc_interval_secs,
-                         hc_failure_threshold, hc_cooldown_secs, created_at, updated_at
+                         hc_failure_threshold, hc_cooldown_secs, created_at, updated_at, model
                      ) VALUES (
                          ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                          strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                         strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                         strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?17
                      ) RETURNING {HARNESS_COLUMNS}"
                 ),
                 params![
@@ -945,6 +951,7 @@ impl Store {
                     s.hc_interval_secs,
                     s.hc_failure_threshold,
                     s.hc_cooldown_secs,
+                    input.model,
                 ],
                 HarnessRecord::from_row,
             )
@@ -1298,6 +1305,7 @@ mod tests {
             command: "codex-acp".to_string(),
             args: vec!["--stdio".to_string()],
             env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
+            model: Some("test-model".to_string()),
             enabled: true,
             workdir: Some("/workspace".to_string()),
             turn_timeout_secs: Some(120),
@@ -1393,6 +1401,7 @@ mod tests {
             created.env.get("RUST_LOG").map(String::as_str),
             Some("info")
         );
+        assert_eq!(created.model.as_deref(), Some("test-model"));
         assert!(created.enabled);
         assert_eq!(created.workdir.as_deref(), Some("/workspace"));
         assert_eq!(created.turn_timeout_secs, Some(120));

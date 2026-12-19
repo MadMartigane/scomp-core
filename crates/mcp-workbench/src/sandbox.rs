@@ -418,7 +418,7 @@ impl SandboxManager {
         T: FnOnce(&Path) -> Result<(ApiToken, String), WorkbenchError>,
     {
         let _lifecycle = self.lifecycle.lock().await;
-        let toml_text = render_sandbox_toml(fake_agent_bin, &options)?;
+        let toml_text = render_sandbox_toml(&options)?;
 
         self.take_and_shutdown().await;
 
@@ -484,13 +484,10 @@ impl SandboxManager {
         let _lifecycle = self.lifecycle.lock().await;
         let (mut active, rendered_toml) = {
             let mut guard = self.state.lock().await;
-            let active_ref = guard
-                .as_ref()
-                .ok_or_else(|| WorkbenchError::Sandbox("sandbox is not running".to_owned()))?;
-            let rendered_toml = new_options
-                .as_ref()
-                .map(|options| render_sandbox_toml(&active_ref.fake_agent_bin, options))
-                .transpose()?;
+            if guard.as_ref().is_none() {
+                return Err(WorkbenchError::Sandbox("sandbox is not running".to_owned()));
+            }
+            let rendered_toml = new_options.as_ref().map(render_sandbox_toml).transpose()?;
             let active = guard
                 .take()
                 .ok_or_else(|| WorkbenchError::Sandbox("sandbox is not running".to_owned()))?;
@@ -503,6 +500,7 @@ impl SandboxManager {
 
         if let (Some(options), Some(toml_text)) = (new_options, rendered_toml) {
             std::fs::write(&active.config_path, &toml_text)?;
+            seed_sandbox_harness(&active.db_path, &active.fake_agent_bin, &options)?;
             active.options = options;
         }
 
@@ -573,10 +571,7 @@ impl SandboxManager {
 }
 
 /// Renders a minimal cold-bootstrap `scomp.toml` configuration file for the managed sandbox.
-pub fn render_sandbox_toml(
-    _fake_agent_bin: &Path,
-    options: &SandboxOptions,
-) -> Result<String, WorkbenchError> {
+pub fn render_sandbox_toml(options: &SandboxOptions) -> Result<String, WorkbenchError> {
     if options.turn_timeout_secs < 1 {
         return Err(WorkbenchError::InvalidInput(
             "turn_timeout_secs must be at least 1".to_owned(),
@@ -613,6 +608,7 @@ pub fn seed_sandbox_harness(
         command: fake_agent_bin.to_string_lossy().into_owned(),
         args,
         env: std::collections::BTreeMap::new(),
+        model: None,
         enabled: true,
         workdir: None,
         turn_timeout_secs: None,
@@ -957,17 +953,14 @@ mod tests {
             turn_timeout_secs: 15,
             load_only: true,
         };
-        let toml = render_sandbox_toml(Path::new("/tmp/bin/fake-acp-agent"), &opts)?;
+        let toml = render_sandbox_toml(&opts)?;
         assert!(toml.contains("database = \"scomp.db\""));
         assert!(toml.contains("turn_timeout_secs = 15"));
         assert!(toml.contains("permission_default = \"allow\""));
         assert!(!toml.contains("default_harness"));
         assert!(!toml.contains("[harnesses"));
 
-        let default_toml = render_sandbox_toml(
-            Path::new("/tmp/bin/fake-acp-agent"),
-            &SandboxOptions::default(),
-        )?;
+        let default_toml = render_sandbox_toml(&SandboxOptions::default())?;
         assert!(default_toml.contains("permission_default = \"reject\""));
         Ok(())
     }
@@ -978,7 +971,7 @@ mod tests {
             turn_timeout_secs: 0,
             ..SandboxOptions::default()
         };
-        assert!(render_sandbox_toml(Path::new("fake"), &zero_timeout).is_err());
+        assert!(render_sandbox_toml(&zero_timeout).is_err());
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::routes::ApiError;
 
 const IDENTIFIER_MAX_BYTES: usize = 64;
 const COMMAND_MAX_CHARS: usize = 256;
+const MODEL_MAX_CHARS: usize = 256;
 const ARGS_MAX_COUNT: usize = 64;
 const ARG_MAX_CHARS: usize = 1024;
 const ENV_MAX_COUNT: usize = 64;
@@ -49,6 +50,7 @@ enum EnvEntryInput {
 struct HarnessResponse {
     name: String,
     command: String,
+    model: Option<String>,
     args: Vec<String>,
     env: BTreeMap<String, RedactedEnvMarker>,
     enabled: bool,
@@ -71,6 +73,7 @@ impl From<HarnessRecord> for HarnessResponse {
         Self {
             name: record.name,
             command: record.command,
+            model: record.model,
             args: record.args,
             env,
             enabled: record.enabled,
@@ -90,6 +93,8 @@ impl From<HarnessRecord> for HarnessResponse {
 struct CreateHarnessRequest {
     name: String,
     command: String,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -112,6 +117,8 @@ struct CreateHarnessRequest {
 #[serde(deny_unknown_fields)]
 struct UpdateHarnessRequest {
     command: String,
+    #[serde(default)]
+    model: Option<String>,
     args: Vec<String>,
     #[serde(default)]
     env: Option<BTreeMap<String, EnvEntryInput>>,
@@ -214,6 +221,13 @@ fn validate_command(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_command_update(raw: &str, existing: &str) -> Result<String, ApiError> {
+    if raw == existing {
+        return Ok(existing.to_owned());
+    }
+    validate_command(raw)
+}
+
 fn normalize_optional_string(raw: Option<String>) -> Option<String> {
     raw.and_then(|value| {
         let trimmed = value.trim();
@@ -223,6 +237,19 @@ fn normalize_optional_string(raw: Option<String>) -> Option<String> {
             Some(trimmed.to_owned())
         }
     })
+}
+
+fn validate_model(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let model = normalize_optional_string(raw);
+    if let Some(value) = model.as_deref() {
+        reject_nul(value, "model")?;
+        if value.chars().count() > MODEL_MAX_CHARS {
+            return Err(ApiError::bad_request(format!(
+                "model must be at most {MODEL_MAX_CHARS} characters"
+            )));
+        }
+    }
+    Ok(model)
 }
 
 fn validate_workdir(
@@ -413,6 +440,7 @@ fn validate_positive_opt_u32(value: Option<u32>, field: &str) -> Result<Option<u
 
 struct HarnessFields {
     command: String,
+    model: Option<String>,
     args: Vec<String>,
     enabled: bool,
     workdir: Option<String>,
@@ -427,7 +455,8 @@ fn build_harness_input(
     fields: HarnessFields,
     env: BTreeMap<String, String>,
 ) -> Result<HarnessInput, ApiError> {
-    let command = validate_command(&fields.command)?;
+    let command = fields.command;
+    let model = validate_model(fields.model)?;
     let args = normalize_args(fields.args)?;
     let workdir = validate_workdir(base_workdir, fields.workdir)?;
     let turn_timeout_secs =
@@ -454,6 +483,7 @@ fn build_harness_input(
 
     Ok(HarnessInput {
         command,
+        model,
         args,
         env,
         enabled: fields.enabled,
@@ -689,10 +719,12 @@ async fn create_harness(
         return Err(ApiError::bad_request("name 'options' is reserved"));
     }
     let env = validate_env(body.env)?;
+    let command = validate_command(&body.command)?;
     let input = build_harness_input(
         &state.base_workdir,
         HarnessFields {
-            command: body.command,
+            command,
+            model: body.model,
             args: body.args,
             enabled: body.enabled,
             workdir: body.workdir,
@@ -724,10 +756,16 @@ async fn update_harness(
     Json(body): Json<UpdateHarnessRequest>,
 ) -> Result<Json<HarnessResponse>, ApiError> {
     let env_update = validate_env_update(body.env)?;
+    let existing = state
+        .store
+        .harness_get(&name)?
+        .ok_or_else(harness_not_found)?;
+    let command = validate_command_update(&body.command, &existing.command)?;
     let input = build_harness_input(
         &state.base_workdir,
         HarnessFields {
-            command: body.command,
+            command,
+            model: body.model,
             args: body.args,
             enabled: body.enabled,
             workdir: body.workdir,

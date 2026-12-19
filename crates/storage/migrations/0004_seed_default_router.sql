@@ -1,5 +1,7 @@
--- Seed default ACP harnesses, router policy default harness, and system routing rule
+-- Seed default ACP harnesses, router policy default harness, and a default routing rule
 -- so fresh instances have a working out-of-the-box configuration in SQLite.
+
+ALTER TABLE acp_harnesses ADD COLUMN model TEXT;
 
 INSERT OR IGNORE INTO acp_harnesses (
     name,
@@ -30,9 +32,17 @@ INSERT OR IGNORE INTO acp_harnesses (
     );
 
 UPDATE router_config
-SET default_harness = 'agy',
+SET default_harness = (
+        SELECT name
+        FROM acp_harnesses
+        WHERE enabled = 1
+        ORDER BY CASE name WHEN 'agy' THEN 0 WHEN 'omp' THEN 1 ELSE 2 END, name
+        LIMIT 1
+    ),
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE id = 1 AND default_harness IS NULL;
+WHERE id = 1
+  AND default_harness IS NULL
+  AND EXISTS (SELECT 1 FROM acp_harnesses WHERE enabled = 1);
 
 INSERT OR IGNORE INTO router_rules (
     id,
@@ -45,15 +55,23 @@ INSERT OR IGNORE INTO router_rules (
     origin,
     created_at,
     updated_at
-) VALUES (
+)
+SELECT
     'system-ask-agent',
     0,
     '[]',
     '["ask_agent"]',
     '[]',
-    'agy',
+    default_harness,
     '[]',
-    'system',
+    'user',
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-);
+FROM router_config
+WHERE id = 1
+  AND default_harness IS NOT NULL
+  AND EXISTS (
+      SELECT 1
+      FROM acp_harnesses
+      WHERE name = router_config.default_harness AND enabled = 1
+  );

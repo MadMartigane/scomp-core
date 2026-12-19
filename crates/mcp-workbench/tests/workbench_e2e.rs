@@ -621,7 +621,7 @@ async fn cli_ask_http_stdio_and_error_exit() -> TestResult {
     std::fs::create_dir_all(&workdir)?;
     std::fs::write(workdir.join("AGENTS.md"), "# Test Assistant\n")?;
     let config_path = dir.path().join("scomp.toml");
-    let toml_text = render_sandbox_toml(&fake_agent_bin, &SandboxOptions::default())?;
+    let toml_text = render_sandbox_toml(&SandboxOptions::default())?;
     std::fs::write(&config_path, toml_text)?;
     scomp_mcp_workbench::sandbox::seed_sandbox_harness(
         &dir.path().join("scomp.db"),
@@ -656,6 +656,28 @@ async fn cli_ask_http_stdio_and_error_exit() -> TestResult {
             .is_some_and(|id| id.len() == 32),
         "expected 32-hex conversation_id in {stdio_json}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandbox_restart_persists_load_only_options() -> TestResult {
+    let (fake_agent_bin, _) = ensure_test_binaries()?;
+    let manager = SandboxManager::new();
+    manager
+        .start(&fake_agent_bin, SandboxOptions::default())
+        .await?;
+    let options = SandboxOptions {
+        load_only: true,
+        ..SandboxOptions::default()
+    };
+    let status = manager.restart(Some(options.clone())).await?;
+    assert_eq!(status.options, Some(options));
+
+    let db_path = manager.db_path().await.ok_or("missing sandbox database")?;
+    let store = scomp_storage::Store::open(&db_path)?;
+    let harness = store.harness_get("fake")?.ok_or("missing fake harness")?;
+    assert_eq!(harness.args, vec!["--load-only"]);
+    manager.stop().await;
     Ok(())
 }
 

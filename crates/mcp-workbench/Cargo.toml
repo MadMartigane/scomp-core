@@ -16,7 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 scomp-acp-bridge = { workspace = true }
-scomp-admin-api = { workspace = true }
 scomp-core = { workspace = true }
 scomp-storage = { workspace = true }
 axum = { workspace = true }
@@ -33,6 +32,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+scomp-admin-api = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

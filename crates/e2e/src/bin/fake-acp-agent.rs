@@ -1,6 +1,7 @@
 //! Deterministic ACP v1 agent used by the end-to-end tests.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
@@ -24,7 +25,6 @@ use tokio::sync::Notify;
 
 struct FakeSession {
     mcp_servers: Vec<McpServer>,
-    prompts: Vec<String>,
     turns: Vec<(String, String)>,
     model: String,
     resumed: bool,
@@ -36,7 +36,6 @@ impl FakeSession {
     fn new(mcp_servers: Vec<McpServer>, resumed: bool) -> Self {
         Self {
             mcp_servers,
-            prompts: Vec::new(),
             turns: Vec::new(),
             model: "default-model".to_owned(),
             resumed,
@@ -232,7 +231,11 @@ async fn run_prompt(
             .get(&key)
             .ok_or_else(agent_client_protocol::Error::invalid_params)?;
         (
-            session.prompts.clone(),
+            session
+                .turns
+                .iter()
+                .map(|(question, _)| question.clone())
+                .collect::<Vec<_>>(),
             session.resumed,
             session.cancelled,
             Arc::clone(&session.cancel),
@@ -303,7 +306,6 @@ async fn run_prompt(
 
 fn record(sessions: &Sessions, key: &str, question: &str, assistant: &str) -> Result<()> {
     if let Some(session) = lock(sessions)?.get_mut(key) {
-        session.prompts.push(question.to_owned());
         session
             .turns
             .push((question.to_owned(), assistant.to_owned()));
@@ -313,8 +315,19 @@ fn record(sessions: &Sessions, key: &str, question: &str, assistant: &str) -> Re
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let load_only = std::env::args().any(|arg| arg == "--load-only");
-    let no_load = std::env::args().any(|arg| arg == "--no-load");
+    let args: Vec<String> = std::env::args().collect();
+    let load_only = args.iter().any(|arg| arg == "--load-only");
+    let no_load = args.iter().any(|arg| arg == "--no-load");
+    let load_hang = args.iter().any(|arg| arg == "--load-hang");
+    let load_delay_ms = args
+        .windows(2)
+        .find(|pair| pair[0] == "--load-delay-ms")
+        .and_then(|pair| pair[1].parse::<u64>().ok())
+        .unwrap_or(0);
+    let cancel_log = args
+        .windows(2)
+        .find(|pair| pair[0] == "--cancel-log")
+        .map(|pair| PathBuf::from(&pair[1]));
     let sessions: Sessions = Arc::default();
     let slow_release = Arc::new(Notify::new());
     let counter = Arc::new(Mutex::new(0_u32));
@@ -387,6 +400,9 @@ async fn main() -> Result<()> {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::method_not_found());
                 }
+                if load_hang && request.session_id.0.as_ref() == "hang" {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
                 let (turns_to_replay, options) = {
                     let mut guard = lock(&load_sessions)?;
                     let session = match guard.entry(request.session_id.to_string()) {
@@ -416,6 +432,9 @@ async fn main() -> Result<()> {
                         ))),
                     ))?;
                 }
+                if load_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(load_delay_ms)).await;
+                }
                 responder.respond(LoadSessionResponse::new().config_options(options))
             },
             agent_client_protocol::on_receive_request!(),
@@ -442,6 +461,10 @@ async fn main() -> Result<()> {
         )
         .on_receive_notification(
             async move |notification: CancelNotification, _connection| {
+                if let Some(path) = cancel_log.as_deref() {
+                    std::fs::write(path, b"cancel\n")
+                        .map_err(|_| agent_client_protocol::Error::internal_error())?;
+                }
                 if let Some(session) =
                     lock(&cancel_sessions)?.get(&notification.session_id.to_string())
                 {

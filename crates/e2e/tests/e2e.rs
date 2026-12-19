@@ -88,6 +88,7 @@ bind = "127.0.0.1:0"
                     command: FAKE_AGENT.to_owned(),
                     args: fake_args.iter().map(|arg| (*arg).to_owned()).collect(),
                     env: std::collections::BTreeMap::new(),
+                    model: None,
                     enabled: true,
                     workdir: None,
                     turn_timeout_secs: None,
@@ -1160,6 +1161,40 @@ async fn harness_model_defaults_when_unset() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn harness_model_is_read_from_sqlite() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let store = env.store();
+        let record = store.harness_get("fake").unwrap().unwrap();
+        store
+            .harness_update(
+                "fake",
+                &scomp_storage::HarnessInput {
+                    command: record.command,
+                    model: Some("configured-model".to_owned()),
+                    args: record.args,
+                    env: record.env,
+                    enabled: record.enabled,
+                    workdir: record.workdir,
+                    turn_timeout_secs: record.turn_timeout_secs,
+                    permission_default: record.permission_default,
+                    capabilities: record.capabilities,
+                    health_check: record.health_check,
+                },
+            )
+            .unwrap();
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = store.token_create("e2e-model").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (answer, _) = answer_of(&ask(&client, "model", None).await);
+        assert_eq!(answer, "model: configured-model");
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn acp_load_session_replays_turns_and_rejects_no_load() {
     use scomp_acp_bridge::{
         AcpHarness, AcpHarnessConfig, Harness, HarnessError, MessageRole, PermissionDefault,
@@ -1252,6 +1287,88 @@ async fn acp_load_session_replays_turns_and_rejects_no_load() {
             "expected HarnessError::LoadUnsupported, got {err:?}"
         );
         no_load.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_load_session_rejects_concurrent_cold_ask() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault, Turn,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let harness = AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: vec![
+                "--load-only".to_owned(),
+                "--load-delay-ms".to_owned(),
+                "100".to_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_timeout: Duration::from_secs(5),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ask_result, load_result) = tokio::join!(
+            harness.ask(
+                Turn {
+                    session_id: Some("cold-session".to_owned()),
+                    question: "hello".to_owned(),
+                },
+                tx,
+            ),
+            async {
+                tokio::task::yield_now().await;
+                harness.load_session("cold-session".to_owned()).await
+            }
+        );
+
+        let outcome = ask_result.unwrap();
+        assert_eq!(outcome.answer, "echo: hello");
+        assert!(matches!(load_result, Err(HarnessError::Busy)));
+        harness.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_load_timeout_resets_connection_without_cancelling() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let cancel_log = dir.path().join("cancel.log");
+        let harness = AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: vec![
+                "--load-hang".to_owned(),
+                "--cancel-log".to_owned(),
+                cancel_log.to_string_lossy().into_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_timeout: Duration::from_secs(1),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        });
+
+        let error = harness.load_session("hang".to_owned()).await.unwrap_err();
+        assert!(matches!(error, HarnessError::LoadTimedOut(1)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!cancel_log.exists());
+
+        let loaded = harness.load_session("other".to_owned()).await.unwrap();
+        assert_eq!(loaded.session_id, "other");
+        assert!(loaded.items.is_empty());
+        harness.shutdown().await;
     })
     .await;
 }

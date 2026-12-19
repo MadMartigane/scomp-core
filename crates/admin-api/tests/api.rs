@@ -366,6 +366,7 @@ async fn router_routes_require_session_and_set_no_store() -> Result<(), Box<dyn 
 fn full_harness_put(command: &str, enabled: bool, env: Value) -> Value {
     json!({
         "command": command,
+        "model": null,
         "args": [],
         "env": env,
         "enabled": enabled,
@@ -1649,7 +1650,7 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     assert_eq!(rules[0]["id"], "sys-proc");
     assert_eq!(rules[0]["origin"], "system");
     assert_eq!(rules[1]["id"], "system-ask-agent");
-    assert_eq!(rules[1]["origin"], "system");
+    assert_eq!(rules[1]["origin"], "user");
     assert_eq!(rules[2]["id"], "user-proc");
     assert_eq!(rules[2]["origin"], "user");
 
@@ -1722,42 +1723,19 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     Ok(())
 }
 
-struct TestTempDir {
-    path: PathBuf,
-}
-
-impl TestTempDir {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "scomp-admin-api-{label}-{}-{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 #[tokio::test]
 async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn std::error::Error>>
 {
-    let base_dir = TestTempDir::new("workdir-base")?;
-    let outside_dir = TestTempDir::new("workdir-outside")?;
-    std::fs::create_dir_all(base_dir.path.join("sub/agent"))?;
-    std::fs::create_dir_all(base_dir.path.join("nested"))?;
-    std::fs::write(base_dir.path.join("regular-file"), b"hello")?;
+    let base_dir = tempfile::tempdir()?;
+    let outside_dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(base_dir.path().join("sub/agent"))?;
+    std::fs::create_dir_all(base_dir.path().join("nested"))?;
+    std::fs::write(base_dir.path().join("regular-file"), b"hello")?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_dir.path, base_dir.path.join("escape_link"))?;
+    std::os::unix::fs::symlink(outside_dir.path(), base_dir.path().join("escape_link"))?;
 
-    let canonical_base = std::fs::canonicalize(&base_dir.path)?;
-    let app = app_with_workdir(&Store::open_in_memory()?, base_dir.path.clone())?;
+    let canonical_base = std::fs::canonicalize(base_dir.path())?;
+    let app = app_with_workdir(&Store::open_in_memory()?, base_dir.path().to_path_buf())?;
     let cookie = login(&app).await?;
     let cookie = Some(cookie.as_str());
 
@@ -1922,10 +1900,95 @@ async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[tokio::test]
+async fn harness_model_round_trip_and_legacy_command_preservation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    store.harness_create(
+        "legacy",
+        &scomp_storage::HarnessInput {
+            command: "/tmp/fake-acp-agent".to_owned(),
+            model: Some("legacy-model".to_owned()),
+            args: vec!["--stdio".to_owned()],
+            env: Default::default(),
+            enabled: true,
+            workdir: None,
+            turn_timeout_secs: None,
+            permission_default: None,
+            capabilities: Default::default(),
+            health_check: Default::default(),
+        },
+    )?;
+    let app = app(&store)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let mut preserve = full_harness_put("/tmp/fake-acp-agent", true, json!({}));
+    preserve["model"] = json!("legacy-model");
+    preserve["args"] = json!(["--stdio"]);
+    let preserved = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/legacy",
+        cookie,
+        Some(preserve),
+    )
+    .await?;
+    assert_eq!(preserved.status, StatusCode::OK);
+    assert_eq!(preserved.body["command"], "/tmp/fake-acp-agent");
+    assert_eq!(preserved.body["model"], "legacy-model");
+
+    let mut replace = full_harness_put("/bin/sh", true, json!({}));
+    replace["model"] = json!("legacy-model");
+    let rejected = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/legacy",
+        cookie,
+        Some(replace),
+    )
+    .await?;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+
+    let created = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "modeled",
+            "command": "agy",
+            "model": "  gemini-test  "
+        })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.body["model"], "gemini-test");
+
+    let mut cleared = full_harness_put("agy", true, json!({}));
+    cleared["model"] = Value::Null;
+    let cleared = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/modeled",
+        cookie,
+        Some(cleared),
+    )
+    .await?;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(cleared.body["model"], Value::Null);
+    Ok(())
+}
+
 enum StubLoadResult {
     Loaded(scomp_acp_bridge::LoadedSession),
     Unsupported,
     Busy,
+    TimedOut,
+    LoadTimedOut,
+    Protocol,
+    Spawn,
+    ReplayTooLarge,
 }
 
 struct StubHarness {
@@ -1957,6 +2020,20 @@ impl scomp_acp_bridge::Harness for StubHarness {
                 StubLoadResult::Loaded(loaded) => Ok(loaded),
                 StubLoadResult::Unsupported => Err(scomp_acp_bridge::HarnessError::LoadUnsupported),
                 StubLoadResult::Busy => Err(scomp_acp_bridge::HarnessError::Busy),
+                StubLoadResult::TimedOut => Err(scomp_acp_bridge::HarnessError::TimedOut(12)),
+                StubLoadResult::LoadTimedOut => {
+                    Err(scomp_acp_bridge::HarnessError::LoadTimedOut(12))
+                }
+                StubLoadResult::Protocol => Err(scomp_acp_bridge::HarnessError::Protocol(
+                    "secret protocol detail".to_owned(),
+                )),
+                StubLoadResult::Spawn => Err(scomp_acp_bridge::HarnessError::Spawn {
+                    command: "fake".to_owned(),
+                    reason: "secret spawn detail".to_owned(),
+                }),
+                StubLoadResult::ReplayTooLarge => {
+                    Err(scomp_acp_bridge::HarnessError::ReplayTooLarge)
+                }
             }
         })
     }
@@ -2083,6 +2160,81 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     assert_eq!(
         busy.body["error"],
         "a turn is already running in this conversation"
+    );
+
+    let timeout_app = app_with_harness(&store, "omp", |_| StubLoadResult::TimedOut)?;
+    let cookie = login(&timeout_app).await?;
+    let timeout = call(
+        &timeout_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(timeout.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        timeout.body["error"],
+        scomp_acp_bridge::HarnessError::TimedOut(12).to_string()
+    );
+
+    let load_timeout_app = app_with_harness(&store, "omp", |_| StubLoadResult::LoadTimedOut)?;
+    let cookie = login(&load_timeout_app).await?;
+    let load_timeout = call(
+        &load_timeout_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(load_timeout.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        load_timeout.body["error"],
+        scomp_acp_bridge::HarnessError::LoadTimedOut(12).to_string()
+    );
+
+    for result in [StubLoadResult::Protocol, StubLoadResult::Spawn] {
+        let error_app = match result {
+            StubLoadResult::Protocol => {
+                app_with_harness(&store, "omp", |_| StubLoadResult::Protocol)?
+            }
+            StubLoadResult::Spawn => app_with_harness(&store, "omp", |_| StubLoadResult::Spawn)?,
+            _ => return Err("unexpected stub result".into()),
+        };
+        let cookie = login(&error_app).await?;
+        let error = call(
+            &error_app,
+            "GET",
+            "/api/conversations/c1/history",
+            Some(&cookie),
+            None,
+        )
+        .await?;
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.body["error"], "harness session loading failed");
+        assert!(
+            !error.body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("secret")
+        );
+    }
+
+    let replay_app = app_with_harness(&store, "omp", |_| StubLoadResult::ReplayTooLarge)?;
+    let cookie = login(&replay_app).await?;
+    let replay = call(
+        &replay_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(replay.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        replay.body["error"],
+        scomp_acp_bridge::HarnessError::ReplayTooLarge.to_string()
     );
 
     // Success -> 200 OK with Cache-Control: no-store and exact payload

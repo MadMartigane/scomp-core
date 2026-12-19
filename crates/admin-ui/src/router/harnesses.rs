@@ -46,6 +46,7 @@ pub(super) type HarnessSyncFn = Rc<dyn Fn(&[String]) -> Result<(), JsValue>>;
 struct HarnessForm {
     name: HtmlInputElement,
     command: HtmlSelectElement,
+    model: HtmlInputElement,
     enabled: HtmlInputElement,
     workdir: HtmlInputElement,
     timeout: HtmlInputElement,
@@ -68,6 +69,7 @@ impl HarnessForm {
         HarnessFormValues {
             name: self.name.value(),
             command: self.command.value(),
+            model: self.model.value(),
             enabled: self.enabled.checked(),
             workdir: self.workdir.value(),
             turn_timeout: self.timeout.value(),
@@ -103,6 +105,7 @@ pub(super) struct HarnessesView {
 pub(crate) struct HarnessFormValues {
     pub(crate) name: String,
     pub(crate) command: String,
+    pub(crate) model: String,
     pub(crate) enabled: bool,
     pub(crate) workdir: String,
     pub(crate) turn_timeout: String,
@@ -166,6 +169,7 @@ pub(crate) fn build_harness_payload(
         );
     }
     payload.insert("command".to_owned(), Value::String(command.to_owned()));
+    payload.insert("model".to_owned(), json!(opt_trimmed(&values.model)));
     payload.insert("args".to_owned(), json!(args));
     payload.insert("env".to_owned(), Value::Object(env_payload));
     payload.insert("enabled".to_owned(), Value::Bool(values.enabled));
@@ -221,6 +225,15 @@ pub(super) fn mount_into(
         "Supported ACP harness executable to spawn (loaded from server allowlist).",
     )?;
 
+    let (model_field, model_input) = typed_input_field(
+        "harness-model",
+        "text",
+        "Model",
+        false,
+        "Optional ACP model ID applied when a session is created or resumed; leave blank to use the harness default.",
+    )?;
+    model_input.set_attribute("maxlength", "256")?;
+
     let (enabled_checkbox, enabled_input) =
         typed_checkbox_field("harness-enabled", "Enabled", true)?;
     let enabled_wrap = wrap_group_field(
@@ -255,6 +268,7 @@ pub(super) fn mount_into(
 
     append(&core_grid, &name_field)?;
     append(&core_grid, &cmd_field)?;
+    append(&core_grid, &model_field)?;
     append(&core_grid, &enabled_wrap)?;
     append(&core_grid, &workdir_field)?;
     append(&core_grid, &timeout_field)?;
@@ -367,6 +381,7 @@ pub(super) fn mount_into(
         form: HarnessForm {
             name: name_input,
             command: cmd_select,
+            model: model_input,
             enabled: enabled_input,
             workdir: workdir_input,
             timeout: timeout_input,
@@ -411,7 +426,17 @@ pub(super) fn mount_into(
     Ok(view)
 }
 
+fn remove_legacy_command_option() {
+    if let Some(option) = document()
+        .ok()
+        .and_then(|document| document.get_element_by_id("harness-command-legacy"))
+    {
+        option.remove();
+    }
+}
+
 fn reset_harness_form(view: &HarnessesView) {
+    remove_legacy_command_option();
     let options = view.options.borrow();
     let default_cmd = options
         .allowed_commands
@@ -426,6 +451,8 @@ fn reset_harness_form(view: &HarnessesView) {
     view.form.name.set_disabled(false);
     view.form.name.set_value("");
     view.form.command.set_value(default_cmd);
+    view.form.command.set_disabled(false);
+    view.form.model.set_value("");
     view.form.enabled.set_checked(true);
     view.form.workdir.set_value(default_workdir);
     view.form.timeout.set_value("");
@@ -442,7 +469,8 @@ fn reset_harness_form(view: &HarnessesView) {
     view.form.hc_cooldown.set_value("60");
 }
 
-fn populate_harness_form(view: &HarnessesView, item: &Value) {
+fn populate_harness_form(view: &HarnessesView, item: &Value) -> Result<(), JsValue> {
+    remove_legacy_command_option();
     let options = view.options.borrow();
     let name = field(item, "name");
     *view.editing.borrow_mut() = Some(name.clone());
@@ -457,15 +485,17 @@ fn populate_harness_form(view: &HarnessesView, item: &Value) {
         .any(|allowed| allowed == &cmd)
     {
         view.form.command.set_value(&cmd);
+        view.form.command.set_disabled(false);
     } else {
-        let fallback_cmd = options
-            .allowed_commands
-            .first()
-            .map(String::as_str)
-            .unwrap_or("");
-        view.form.command.set_value(fallback_cmd);
+        let option = element("option", Some(&format!("{cmd} (legacy, read-only)")))?;
+        option.set_attribute("id", "harness-command-legacy")?;
+        option.set_attribute("value", &cmd)?;
+        append(&view.form.command, &option)?;
+        view.form.command.set_value(&cmd);
+        view.form.command.set_disabled(true);
     }
 
+    view.form.model.set_value(&field(item, "model"));
     view.form
         .enabled
         .set_checked(item["enabled"].as_bool().unwrap_or(true));
@@ -516,6 +546,7 @@ fn populate_harness_form(view: &HarnessesView, item: &Value) {
         .set_value(&field(hc, "failure_threshold"));
     view.form.hc_cooldown.set_value(&field(hc, "cooldown_secs"));
     clear_status(&view.status);
+    Ok(())
 }
 
 async fn submit_harness_form(view: &HarnessesView) -> Result<(), JsValue> {
@@ -672,7 +703,7 @@ fn harness_row(view: &HarnessesView, item: &Value) -> Result<TableRow, JsValue> 
     let edit_view = view.clone();
     let edit_item = item.clone();
     on_click(&edit_btn, move || {
-        populate_harness_form(&edit_view, &edit_item);
+        report(populate_harness_form(&edit_view, &edit_item));
     })?;
     append(&actions, &edit_btn)?;
 
@@ -756,6 +787,7 @@ mod tests {
         HarnessFormValues {
             name: " claude-code ".to_owned(),
             command: "agy".to_owned(),
+            model: " gemini-test ".to_owned(),
             enabled: true,
             workdir: " agent-a ".to_owned(),
             turn_timeout: "120".to_owned(),
@@ -783,6 +815,7 @@ mod tests {
             json!({
                 "name": "claude-code",
                 "command": "agy",
+                "model": "gemini-test",
                 "args": ["--stdio", "--verbose"],
                 "env": {
                     "API_KEY": "sk-secret",

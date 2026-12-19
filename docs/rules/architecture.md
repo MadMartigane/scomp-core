@@ -21,3 +21,8 @@ Before adding any storage table, cache, transcript mirror, or protocol emulation
 
 - Keep changes minimal and scoped to the task.
 - Avoid speculative files, placeholder documents, unused abstractions, or redundant endpoints.
+
+## 5. Harness Workdir Resolution
+
+- Resolve the deepest existing ancestor canonically, append any non-existent suffix, and reject ancestors outside the configured assistant workdir.
+- Path validation and the later `Command::current_dir` spawn are separate operations. Deployments must not allow untrusted users to replace workdir path components or symlinks between validation and process spawn.

@@ -5,6 +5,7 @@ mod conversations;
 mod memory;
 mod router_config;
 mod tokens;
+mod workdir;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,9 @@ pub use router_config::{
     RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
 pub use tokens::ApiToken;
+pub use workdir::{
+    DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
+};
 
 /// Sector holding the memory shared by the whole assistant in V1.
 pub const GLOBAL_SECTOR: &str = "global";
@@ -245,6 +249,136 @@ mod tests {
 
         assert!(store.router_rule_delete("legacy-rule")?);
         assert!(store.router_rule_get("legacy-rule")?.is_none());
+        Ok(())
+    }
+
+    fn create_v3_database(path: &Path) -> Result<Connection, rusqlite::Error> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        for script in &MIGRATIONS[..3] {
+            conn.execute_batch(script)?;
+        }
+        conn.pragma_update(None, "user_version", 3_u32)?;
+        Ok(conn)
+    }
+
+    fn insert_v3_harness(
+        conn: &Connection,
+        name: &str,
+        command: &str,
+        args_json: &str,
+        env_json: &str,
+        enabled: bool,
+    ) -> Result<(), rusqlite::Error> {
+        conn.execute(
+            "INSERT INTO acp_harnesses (
+                 name, command, args_json, env_json, enabled, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z')",
+            rusqlite::params![name, command, args_json, env_json, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v3_to_v4_preserves_existing_router_configuration() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disabled-agy.db");
+        {
+            let conn = create_v3_database(&path)?;
+            insert_v3_harness(
+                &conn,
+                "agy",
+                "legacy-agy",
+                "[\"--legacy\"]",
+                "{\"AGY_KEY\":\"secret\"}",
+                false,
+            )?;
+            insert_v3_harness(
+                &conn,
+                "omp",
+                "legacy-omp",
+                "[\"--custom\"]",
+                "{\"OMP_KEY\":\"value\"}",
+                true,
+            )?;
+            conn.execute(
+                "INSERT INTO router_rules (
+                     id, origin, position, match_keywords_json, target_harness,
+                     fallback_harnesses_json, created_at, updated_at
+                 ) VALUES (
+                     'system-ask-agent', 'system', 7, '[\"custom\"]', 'omp',
+                     '[]', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z'
+                 )",
+                [],
+            )?;
+        }
+
+        let store = Store::open(&path)?;
+        assert_eq!(store.schema_version()?, 4);
+        assert_eq!(
+            store.router_config_get()?.default_harness.as_deref(),
+            Some("omp")
+        );
+        let agy = store.harness_get("agy")?.ok_or("expected agy")?;
+        assert!(!agy.enabled);
+        assert_eq!(agy.command, "legacy-agy");
+        assert_eq!(agy.args, vec!["--legacy"]);
+        assert_eq!(agy.env.get("AGY_KEY").map(String::as_str), Some("secret"));
+        assert_eq!(agy.model, None);
+        let omp = store.harness_get("omp")?.ok_or("expected omp")?;
+        assert_eq!(omp.command, "legacy-omp");
+        assert_eq!(omp.args, vec!["--custom"]);
+        assert_eq!(omp.env.get("OMP_KEY").map(String::as_str), Some("value"));
+        let existing_rule = store
+            .router_rule_get("system-ask-agent")?
+            .ok_or("expected existing rule")?;
+        assert_eq!(existing_rule.origin, RuleOrigin::System);
+        assert_eq!(existing_rule.position, 7);
+        assert_eq!(existing_rule.match_keywords, vec!["custom"]);
+
+        let custom_path = dir.path().join("custom-default.db");
+        {
+            let conn = create_v3_database(&custom_path)?;
+            insert_v3_harness(&conn, "custom", "custom-command", "[]", "{}", true)?;
+            conn.execute(
+                "UPDATE router_config SET default_harness = 'custom' WHERE id = 1",
+                [],
+            )?;
+        }
+        let custom_store = Store::open(&custom_path)?;
+        assert_eq!(
+            custom_store.router_config_get()?.default_harness.as_deref(),
+            Some("custom")
+        );
+        let seeded_rule = custom_store
+            .router_rule_get("system-ask-agent")?
+            .ok_or("expected seeded rule")?;
+        assert_eq!(seeded_rule.target_harness, "custom");
+        assert_eq!(seeded_rule.origin, RuleOrigin::User);
+
+        let fresh_path = dir.path().join("fresh-v3.db");
+        drop(create_v3_database(&fresh_path)?);
+        let fresh = Store::open(&fresh_path)?;
+        assert_eq!(
+            fresh.router_config_get()?.default_harness.as_deref(),
+            Some("agy")
+        );
+        let fresh_rule = fresh
+            .router_rule_get("system-ask-agent")?
+            .ok_or("expected fresh rule")?;
+        assert_eq!(fresh_rule.origin, RuleOrigin::User);
+        assert_eq!(fresh_rule.target_harness, "agy");
+        let mut config = fresh.router_config_get()?;
+        config.default_harness = Some("omp".to_owned());
+        fresh.router_config_update(&RouterConfigInput {
+            strategy: config.strategy,
+            default_harness: config.default_harness,
+            allow_conversation_reroute: config.allow_conversation_reroute,
+            classifier: config.classifier,
+            audit: config.audit,
+        })?;
+        assert!(fresh.router_rule_delete("system-ask-agent")?);
+        assert!(!fresh.harness_set_enabled("agy", false)?.enabled);
         Ok(())
     }
 

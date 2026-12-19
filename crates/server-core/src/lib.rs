@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod http_security;
 mod mcp;
 
-use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,26 +12,23 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, HeaderValue};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::Router;
+use axum::middleware;
 use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use scomp_acp_bridge::{
-    AcpHarness, AcpHarnessConfig, Harness, HarnessError, HttpMcpServer, ReplayedItem,
+use scomp_acp_bridge::{AcpHarness, AcpHarnessConfig, Harness, HttpMcpServer};
+use scomp_admin_api::{
+    AdminError, AdminState,
+    history::{self, HistoryState},
 };
-use scomp_admin_api::{AdminError, AdminState};
 use scomp_storage::{Store, StoreError};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use config::{Config, ConfigError};
+use http_security::{HttpSecurity, validate_host_and_origin};
 use mcp::assistant::AssistantServer;
 use mcp::auth::require_api_token;
 use mcp::memory::{self, InternalMcp};
@@ -120,7 +117,7 @@ struct Core {
 
 fn resolve_harness_workdir(base_workdir: &Path, raw: Option<&str>) -> Result<PathBuf, RunError> {
     let (_, resolved) =
-        scomp_admin_api::resolve_jailed_workdir(base_workdir, raw).map_err(|err| {
+        scomp_storage::resolve_jailed_workdir(base_workdir, raw).map_err(|err| {
             ConfigError::Invalid {
                 name: "harness.workdir".to_owned(),
                 message: err.to_string(),
@@ -142,9 +139,6 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
     if !workdir.join(AGENTS_FILE).exists() {
         tracing::warn!("{} has no {AGENTS_FILE}", workdir.display());
     }
-
-    let cancel = CancellationToken::new();
-    let InternalMcp { url, token, task } = memory::start(store.clone(), cancel.clone()).await?;
 
     let router_config = store.router_config_get()?;
     let default_harness_name =
@@ -180,11 +174,13 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         None => config.assistant.permission_default,
     };
 
+    let cancel = CancellationToken::new();
+    let InternalMcp { url, token, task } = memory::start(store.clone(), cancel.clone()).await?;
     let harness: Arc<dyn Harness> = Arc::new(AcpHarness::new(AcpHarnessConfig {
         command: harness_record.command,
         args: harness_record.args,
         env: harness_record.env,
-        model: None,
+        model: harness_record.model,
         workdir: harness_workdir,
         turn_timeout: harness_timeout,
         permission_default: harness_permission,
@@ -211,110 +207,13 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
     })
 }
 
-#[derive(Clone)]
-struct HistoryState {
-    store: Store,
-    harness_name: Arc<str>,
-    harness: Arc<dyn Harness>,
-}
-
-#[derive(serde::Serialize)]
-struct ConversationHistoryResponse {
-    conversation_id: String,
-    harness: String,
-    session_id: String,
-    items: Vec<ReplayedItem>,
-}
-
-struct HistoryError {
-    status: StatusCode,
-    message: Cow<'static, str>,
-}
-
-impl HistoryError {
-    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-}
-
-impl IntoResponse for HistoryError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(serde_json::json!({ "error": self.message })),
-        )
-            .into_response()
-    }
-}
-
-fn harness_history_error(error: HarnessError) -> HistoryError {
-    let status = match error {
-        HarnessError::LoadUnsupported => StatusCode::NOT_IMPLEMENTED,
-        HarnessError::Busy => StatusCode::CONFLICT,
-        HarnessError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::BAD_GATEWAY,
-    };
-    HistoryError::new(status, error.to_string())
-}
-
-async fn no_store(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-async fn get_conversation_history(
-    State(state): State<HistoryState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<ConversationHistoryResponse>, HistoryError> {
-    let conversation = match state.store.conversation_get(&id) {
-        Ok(Some(conversation)) => conversation,
-        Ok(None) => {
-            return Err(HistoryError::new(
-                StatusCode::NOT_FOUND,
-                "conversation not found",
-            ));
-        }
-        Err(err) => {
-            tracing::error!(%err, "store operation failed");
-            return Err(HistoryError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-            ));
-        }
-    };
-    if conversation.harness != state.harness_name.as_ref() {
-        return Err(HistoryError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "conversation {id} belongs to harness {}, but the active harness is {}",
-                conversation.harness, state.harness_name
-            ),
-        ));
-    }
-    let loaded = state
-        .harness
-        .load_session(conversation.session_id.clone())
-        .await
-        .map_err(harness_history_error)?;
-    Ok(Json(ConversationHistoryResponse {
-        conversation_id: conversation.conversation_id,
-        harness: conversation.harness,
-        session_id: loaded.session_id,
-        items: loaded.items,
-    }))
-}
-
-fn history_router(state: HistoryState) -> Router {
-    Router::new()
-        .route("/conversations/{id}/history", get(get_conversation_history))
-        .layer(middleware::from_fn(no_store))
-        .with_state(state)
+fn history_router(state: HistoryState, security: HttpSecurity) -> Router {
+    history::router(state)
+        .layer(middleware::from_fn(history::no_store))
+        .layer(middleware::from_fn_with_state(
+            security,
+            validate_host_and_origin,
+        ))
 }
 
 fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
@@ -329,6 +228,8 @@ fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken
 pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let core = setup(&config).await?;
     let Config { http, admin, .. } = config;
+    let history_security =
+        HttpSecurity::new(http.allowed_hosts.clone(), http.allowed_origins.clone());
 
     let server = core.server;
     let service = StreamableHttpService::new(
@@ -342,14 +243,14 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
             .with_cancellation_token(core.cancel.child_token()),
     );
     let mcp_store = core.store.clone();
-    let history_state = HistoryState {
-        store: core.store.clone(),
-        harness_name: Arc::clone(&core.harness_name),
-        harness: Arc::clone(&core.harness),
-    };
+    let history_state = HistoryState::new(
+        core.store.clone(),
+        Arc::clone(&core.harness_name),
+        Arc::clone(&core.harness),
+    );
     let mcp_router = Router::new()
         .route_service("/mcp", service)
-        .merge(history_router(history_state))
+        .merge(history_router(history_state, history_security))
         .layer(middleware::from_fn_with_state(mcp_store, require_api_token));
     let mcp_listener = TcpListener::bind(http.bind).await?;
     let mcp_addr = mcp_listener.local_addr()?;
@@ -680,6 +581,10 @@ pub fn main_entry() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+    use axum::http::header::CACHE_CONTROL;
+    use axum::response::Response;
+    use scomp_acp_bridge::{HarnessError, ReplayedItem};
 
     fn parse(args: &[&str]) -> Option<Invocation> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -933,33 +838,9 @@ has_password=true
         }
     }
 
-    struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        fn new(prefix: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("scomp-core-{prefix}-{}-{id}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn resolve_harness_workdir_enforces_jail() {
-        let root = TempDirGuard::new("workdir-jail");
+        let root = tempfile::tempdir().unwrap();
         let base = root.path().join("base");
         let outside = root.path().join("outside");
         std::fs::create_dir_all(base.join("sub/agent")).unwrap();
@@ -1001,12 +882,98 @@ has_password=true
         }
     }
 
+    fn setup_test_config(dir: &tempfile::TempDir) -> Config {
+        let workdir = dir.path().join("assistant");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join(AGENTS_FILE), "test assistant").unwrap();
+        Config {
+            database: dir.path().join("scomp.db"),
+            assistant: config::AssistantConfig {
+                workdir,
+                turn_timeout_secs: 60,
+                permission_default: scomp_acp_bridge::PermissionDefault::Reject,
+            },
+            http: config::HttpConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                allowed_hosts: vec!["localhost".to_owned()],
+                allowed_origins: Vec::new(),
+            },
+            admin: config::AdminConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                password_hash: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_invalid_sqlite_harness_before_starting_internal_memory() {
+        let missing_default_dir = tempfile::tempdir().unwrap();
+        let missing_default = setup_test_config(&missing_default_dir);
+        let store = Store::open(&missing_default.database).unwrap();
+        let current = store.router_config_get().unwrap();
+        store
+            .router_config_update(&scomp_storage::RouterConfigInput {
+                strategy: current.strategy,
+                default_harness: None,
+                allow_conversation_reroute: current.allow_conversation_reroute,
+                classifier: current.classifier,
+                audit: current.audit,
+            })
+            .unwrap();
+        drop(store);
+        assert!(matches!(
+            setup(&missing_default).await,
+            Err(RunError::Config(ConfigError::Invalid { ref name, ref message }))
+                if name == "router_config.default_harness" && message.contains("no default harness")
+        ));
+
+        let unknown_dir = tempfile::tempdir().unwrap();
+        let unknown = setup_test_config(&unknown_dir);
+        drop(Store::open(&unknown.database).unwrap());
+        let connection = rusqlite::Connection::open(&unknown.database).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE router_config SET default_harness = 'missing' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            setup(&unknown).await,
+            Err(RunError::Config(ConfigError::Invalid { ref name, ref message }))
+                if name == "router_config.default_harness" && message.contains("not found")
+        ));
+
+        let disabled_dir = tempfile::tempdir().unwrap();
+        let disabled = setup_test_config(&disabled_dir);
+        drop(Store::open(&disabled.database).unwrap());
+        let connection = rusqlite::Connection::open(&disabled.database).unwrap();
+        connection
+            .execute(
+                "UPDATE acp_harnesses SET enabled = 0 WHERE name = 'agy'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            setup(&disabled).await,
+            Err(RunError::Config(ConfigError::Invalid { ref name, ref message }))
+                if name == "router_config.default_harness" && message.contains("disabled")
+        ));
+    }
+
     enum StubLoadResult {
         Ok(scomp_acp_bridge::LoadedSession),
         LoadUnsupported,
         Busy,
         TimedOut(u64),
+        LoadTimedOut(u64),
         Protocol(String),
+        Spawn(String),
+        ReplayTooLarge,
     }
 
     struct StubHarness(StubLoadResult);
@@ -1037,7 +1004,13 @@ has_password=true
                 StubLoadResult::LoadUnsupported => Err(HarnessError::LoadUnsupported),
                 StubLoadResult::Busy => Err(HarnessError::Busy),
                 StubLoadResult::TimedOut(secs) => Err(HarnessError::TimedOut(*secs)),
+                StubLoadResult::LoadTimedOut(secs) => Err(HarnessError::LoadTimedOut(*secs)),
                 StubLoadResult::Protocol(msg) => Err(HarnessError::Protocol(msg.clone())),
+                StubLoadResult::Spawn(reason) => Err(HarnessError::Spawn {
+                    command: "fake".to_owned(),
+                    reason: reason.clone(),
+                }),
+                StubLoadResult::ReplayTooLarge => Err(HarnessError::ReplayTooLarge),
             };
             Box::pin(async move { outcome })
         }
@@ -1048,22 +1021,49 @@ has_password=true
     }
 
     fn test_history_app(store: &Store, harness_name: &str, harness: Arc<dyn Harness>) -> Router {
-        let state = HistoryState {
-            store: store.clone(),
-            harness_name: Arc::from(harness_name),
+        test_history_app_with_security(
+            store,
+            harness_name,
             harness,
-        };
-        history_router(state).layer(middleware::from_fn_with_state(
-            store.clone(),
-            require_api_token,
-        ))
+            vec!["localhost".to_owned()],
+            Vec::new(),
+        )
+    }
+
+    fn test_history_app_with_security(
+        store: &Store,
+        harness_name: &str,
+        harness: Arc<dyn Harness>,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+    ) -> Router {
+        let state = HistoryState::new(store.clone(), Arc::from(harness_name), harness);
+        history_router(state, HttpSecurity::new(allowed_hosts, allowed_origins)).layer(
+            middleware::from_fn_with_state(store.clone(), require_api_token),
+        )
     }
 
     async fn send_history_get(app: &Router, conversation_id: &str, auth: Option<&str>) -> Response {
+        send_history_request(app, conversation_id, auth, Some("localhost"), None).await
+    }
+
+    async fn send_history_request(
+        app: &Router,
+        conversation_id: &str,
+        auth: Option<&str>,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Response {
         use tower::ServiceExt;
 
         let mut builder =
             axum::http::Request::builder().uri(format!("/conversations/{conversation_id}/history"));
+        if let Some(host) = host {
+            builder = builder.header(axum::http::header::HOST, host);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header(axum::http::header::ORIGIN, origin);
+        }
         if let Some(auth) = auth {
             builder = builder.header(axum::http::header::AUTHORIZATION, auth);
         }
@@ -1222,6 +1222,47 @@ has_password=true
     }
 
     #[tokio::test]
+    async fn history_route_enforces_host_and_origin() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, token) = store.token_create("history-security").unwrap();
+        store
+            .conversation_insert("conv-1", "fake", "sess-1")
+            .unwrap();
+        let app = test_history_app_with_security(
+            &store,
+            "fake",
+            Arc::new(StubHarness::with_result(StubLoadResult::Ok(
+                scomp_acp_bridge::LoadedSession {
+                    session_id: "sess-1".to_owned(),
+                    items: Vec::new(),
+                },
+            ))),
+            vec!["localhost".to_owned()],
+            vec!["https://app.example".to_owned()],
+        );
+        let auth = format!("Bearer {token}");
+
+        for (host, origin, expected) in [
+            (Some("evil.example"), None, StatusCode::FORBIDDEN),
+            (None, None, StatusCode::BAD_REQUEST),
+            (
+                Some("localhost"),
+                Some("https://evil.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("localhost"),
+                Some("https://app.example"),
+                StatusCode::OK,
+            ),
+            (Some("localhost"), None, StatusCode::OK),
+        ] {
+            let response = send_history_request(&app, "conv-1", Some(&auth), host, origin).await;
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn history_route_maps_harness_errors_with_no_store() {
         let cases = [
             (
@@ -1240,9 +1281,24 @@ has_password=true
                 HarnessError::TimedOut(12).to_string(),
             ),
             (
+                StubLoadResult::LoadTimedOut(12),
+                StatusCode::GATEWAY_TIMEOUT,
+                HarnessError::LoadTimedOut(12).to_string(),
+            ),
+            (
                 StubLoadResult::Protocol("boom".to_owned()),
                 StatusCode::BAD_GATEWAY,
-                HarnessError::Protocol("boom".to_owned()).to_string(),
+                "harness session loading failed".to_owned(),
+            ),
+            (
+                StubLoadResult::Spawn("secret spawn detail".to_owned()),
+                StatusCode::BAD_GATEWAY,
+                "harness session loading failed".to_owned(),
+            ),
+            (
+                StubLoadResult::ReplayTooLarge,
+                StatusCode::BAD_GATEWAY,
+                HarnessError::ReplayTooLarge.to_string(),
             ),
         ];
 

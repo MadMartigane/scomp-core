@@ -231,9 +231,23 @@ async function sendAsk() {
   el.sendAskBtn.disabled = true;
   el.cancelBtn.disabled = false;
 
-  state.messages.push({ kind: "message", role: "user", text: question });
+  const userMessage = { kind: "message", role: "user", text: question };
+  const userMessageIndex = state.messages.length;
+  let userMessagePending = true;
+  state.messages.push(userMessage);
   renderThread();
   setResponseMeta(`Running ask_assistant (${state.transport})...`, "", {});
+
+  const rollbackUserMessage = () => {
+    if (!userMessagePending) {
+      return;
+    }
+    userMessagePending = false;
+    if (epoch === threadEpoch && state.messages[userMessageIndex] === userMessage) {
+      state.messages.splice(userMessageIndex, 1);
+      renderThread();
+    }
+  };
 
   try {
     const payload = {
@@ -255,6 +269,7 @@ async function sendAsk() {
         updateLoadHistoryButton();
       }
       if (res.ok) {
+        userMessagePending = false;
         state.messages.push({ kind: "message", role: "assistant", text: res.answer || "" });
         el.questionInput.value = "";
         renderThread();
@@ -271,6 +286,7 @@ async function sendAsk() {
       setResponseMeta("Request failed", err.message, { error: err.message });
     }
   } finally {
+    rollbackUserMessage();
     state.inFlightRequestId = null;
     el.sendAskBtn.disabled = false;
     el.cancelBtn.disabled = true;

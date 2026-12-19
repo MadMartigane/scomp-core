@@ -4,15 +4,16 @@ use std::borrow::Cow;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, HeaderValue};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use scomp_acp_bridge::{HarnessError, ReplayedItem};
 use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
 
-use crate::{AdminState, auth};
+use crate::{
+    AdminState, auth,
+    history::{self, HistoryState},
+};
 
 const TOKEN_NAME_MAX_CHARS: usize = 64;
 
@@ -154,72 +155,20 @@ async fn list_memory(State(state): State<AdminState>) -> Result<Json<Vec<MemoryE
     Ok(Json(state.store.memory_list(GLOBAL_SECTOR, None)?))
 }
 
-#[derive(serde::Serialize)]
-struct ConversationHistoryResponse {
-    conversation_id: String,
-    harness: String,
-    session_id: String,
-    items: Vec<ReplayedItem>,
-}
-
-fn harness_api_error(error: HarnessError) -> ApiError {
-    let status = match error {
-        HarnessError::LoadUnsupported => StatusCode::NOT_IMPLEMENTED,
-        HarnessError::Busy => StatusCode::CONFLICT,
-        HarnessError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::BAD_GATEWAY,
-    };
-    ApiError::new(status, error.to_string())
-}
-
-async fn get_conversation_history(
-    State(state): State<AdminState>,
-    Path(id): Path<String>,
-) -> Result<Json<ConversationHistoryResponse>, ApiError> {
-    let conversation = state
-        .store
-        .conversation_get(&id)?
-        .ok_or_else(|| ApiError::not_found("conversation not found"))?;
-    let (active_name, harness) = state.harness.as_ref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "harness session loading is unavailable",
-        )
-    })?;
-    if conversation.harness != active_name.as_ref() {
-        return Err(ApiError::conflict(format!(
-            "conversation {id} belongs to harness {}, but the active harness is {active_name}",
-            conversation.harness
-        )));
-    }
-    let loaded = harness
-        .load_session(conversation.session_id.clone())
-        .await
-        .map_err(harness_api_error)?;
-    Ok(Json(ConversationHistoryResponse {
-        conversation_id: conversation.conversation_id,
-        harness: conversation.harness,
-        session_id: loaded.session_id,
-        items: loaded.items,
-    }))
-}
-
 async fn list_conversations(
     State(state): State<AdminState>,
 ) -> Result<Json<Vec<Conversation>>, ApiError> {
     Ok(Json(state.store.conversation_list()?))
 }
 
-async fn no_store(request: axum::extract::Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
 /// All `/api/*` routes; everything except login requires a session.
 pub(crate) fn api(state: AdminState) -> Router {
+    let history = Router::new()
+        .nest("/api", history::router(HistoryState::from_admin(&state)))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_session,
+        ));
     let protected = Router::new()
         .route("/api/logout", post(auth::logout))
         .route("/api/session", get(auth::session))
@@ -229,10 +178,6 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/memory", get(list_memory))
         .route("/api/conversations", get(list_conversations))
-        .route(
-            "/api/conversations/{id}/history",
-            get(get_conversation_history),
-        )
         .merge(crate::router_routes::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -241,6 +186,7 @@ pub(crate) fn api(state: AdminState) -> Router {
     Router::new()
         .route("/api/login", post(auth::login))
         .merge(protected)
-        .layer(middleware::from_fn(no_store))
         .with_state(state)
+        .merge(history)
+        .layer(middleware::from_fn(history::no_store))
 }

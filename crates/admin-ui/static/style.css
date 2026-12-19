@@ -480,6 +480,8 @@
     flex-shrink: 0;
     width: 1.5rem;
     height: 1.5rem;
+    min-width: 44px;
+    min-height: 44px;
     background-color: var(--color-bg-elevated);
     border: var(--border-hairline) solid var(--color-border-default);
     border-radius: var(--radius-xs);
