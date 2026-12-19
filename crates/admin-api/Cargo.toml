@@ -12,6 +12,7 @@ build = "build.rs"
 name = "scomp_admin_api"
 
 [dependencies]
+scomp-acp-bridge = { workspace = true }
 scomp-storage = { workspace = true }
 argon2 = { workspace = true }
 axum = { workspace = true }

@@ -15,13 +15,17 @@ use agent_client_protocol::v1::schema::{
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigValueId, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+    ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{BoxFuture, Harness, HarnessError, PermissionDefault, Progress, Turn, TurnOutcome};
+use crate::{
+    BoxFuture, Harness, HarnessError, LoadedSession, MessageRole, PermissionDefault, Progress,
+    ReplayedItem, Turn, TurnOutcome,
+};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
@@ -351,6 +355,58 @@ impl AcpHarness {
         }
     }
 
+    async fn load_session_inner(&self, session_id: String) -> Result<LoadedSession, HarnessError> {
+        let sid = SessionId::new(session_id);
+        let (connection, capabilities, _) = self.connection_for(Some(&sid)).await?;
+        if !capabilities.load_session {
+            return Err(HarnessError::LoadUnsupported);
+        }
+
+        let (updates_tx, mut updates) = mpsc::unbounded_channel();
+        let _turn_guard = TurnGuard::register_with_cancel(
+            Arc::clone(&self.sinks),
+            connection.clone(),
+            sid.clone(),
+            updates_tx,
+            false,
+        )?;
+
+        let load = connection
+            .send_request(
+                LoadSessionRequest::new(sid.clone(), self.config.workdir.clone())
+                    .mcp_servers(self.mcp_servers(&capabilities)),
+            )
+            .block_task();
+        tokio::pin!(load);
+        let deadline = tokio::time::sleep(self.config.turn_timeout);
+        tokio::pin!(deadline);
+
+        let mut items = Vec::new();
+        let response = loop {
+            tokio::select! {
+                result = &mut load => {
+                    break result.map_err(protocol_error)?;
+                }
+                Some(update) = updates.recv() => {
+                    record_replayed_update(&update, &mut items);
+                }
+                () = &mut deadline => {
+                    return Err(HarnessError::TimedOut(self.config.turn_timeout.as_secs()));
+                }
+            }
+        };
+        drain_replayed_updates(&mut updates, &mut items);
+
+        self.apply_model_option(&connection, &sid, response.config_options.as_deref())
+            .await?;
+        self.remember_session(&sid).await;
+
+        Ok(LoadedSession {
+            session_id: sid.to_string(),
+            items,
+        })
+    }
+
     async fn shutdown_inner(&self) {
         let Some(live) = self.live.lock().await.take() else {
             return;
@@ -377,6 +433,13 @@ impl Harness for AcpHarness {
         Box::pin(self.ask_inner(turn, progress))
     }
 
+    fn load_session<'a>(
+        &'a self,
+        session_id: String,
+    ) -> BoxFuture<'a, Result<LoadedSession, HarnessError>> {
+        Box::pin(self.load_session_inner(session_id))
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown_inner())
     }
@@ -398,6 +461,16 @@ impl TurnGuard {
         session_id: SessionId,
         sink: UnboundedSender<SessionUpdate>,
     ) -> Result<Self, HarnessError> {
+        Self::register_with_cancel(sinks, connection, session_id, sink, true)
+    }
+
+    fn register_with_cancel(
+        sinks: Sinks,
+        connection: ConnectionTo<Agent>,
+        session_id: SessionId,
+        sink: UnboundedSender<SessionUpdate>,
+        cancel_on_drop: bool,
+    ) -> Result<Self, HarnessError> {
         {
             let mut registered = sinks
                 .lock()
@@ -411,7 +484,7 @@ impl TurnGuard {
             sinks,
             connection,
             session_id,
-            needs_cancel: true,
+            needs_cancel: cancel_on_drop,
         })
     }
 
@@ -487,6 +560,98 @@ fn drain_updates(
 ) {
     while let Ok(update) = updates.try_recv() {
         record_update(&update, answer, progress);
+    }
+}
+
+fn drain_replayed_updates(
+    updates: &mut UnboundedReceiver<SessionUpdate>,
+    items: &mut Vec<ReplayedItem>,
+) {
+    while let Ok(update) = updates.try_recv() {
+        record_replayed_update(&update, items);
+    }
+}
+
+fn record_replayed_update(update: &SessionUpdate, items: &mut Vec<ReplayedItem>) {
+    match update {
+        SessionUpdate::UserMessageChunk(chunk) => {
+            append_message(items, MessageRole::User, &chunk.content);
+        }
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            append_message(items, MessageRole::Assistant, &chunk.content);
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            append_message(items, MessageRole::Thought, &chunk.content);
+        }
+        SessionUpdate::ToolCall(tc) => {
+            items.push(ReplayedItem::ToolCall {
+                id: tc.tool_call_id.to_string(),
+                title: tc.title.clone(),
+                status: Some(tool_call_status_label(tc.status).to_owned()),
+            });
+        }
+        SessionUpdate::ToolCallUpdate(update) => {
+            let id = update.tool_call_id.to_string();
+            let next_title = update.fields.title.clone();
+            let next_status = update
+                .fields
+                .status
+                .map(|status| tool_call_status_label(status).to_owned());
+            if let Some(ReplayedItem::ToolCall { title, status, .. }) =
+                items.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        ReplayedItem::ToolCall { id: existing_id, .. } if existing_id == &id
+                    )
+                })
+            {
+                if let Some(new_title) = next_title {
+                    *title = new_title;
+                }
+                if let Some(new_status) = next_status {
+                    *status = Some(new_status);
+                }
+            } else if next_title.is_some() || next_status.is_some() {
+                items.push(ReplayedItem::ToolCall {
+                    id,
+                    title: next_title.unwrap_or_default(),
+                    status: next_status,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn append_message(items: &mut Vec<ReplayedItem>, role: MessageRole, content: &ContentBlock) {
+    let ContentBlock::Text(text) = content else {
+        return;
+    };
+    if text.text.is_empty() {
+        return;
+    }
+    if let Some(ReplayedItem::Message {
+        role: prev_role,
+        text: prev_text,
+    }) = items.last_mut()
+        && *prev_role == role
+    {
+        prev_text.push_str(&text.text);
+        return;
+    }
+    items.push(ReplayedItem::Message {
+        role,
+        text: text.text.clone(),
+    });
+}
+
+const fn tool_call_status_label(status: ToolCallStatus) -> &'static str {
+    match status {
+        ToolCallStatus::Pending => "pending",
+        ToolCallStatus::InProgress => "in_progress",
+        ToolCallStatus::Completed => "completed",
+        ToolCallStatus::Failed => "failed",
+        _ => "unknown",
     }
 }
 
@@ -609,5 +774,120 @@ mod tests {
             ),
         ];
         assert_eq!(model_config_id(Some(&options)).0.as_ref(), "model");
+    }
+
+    #[test]
+    fn replayed_updates_coalesce_consecutive_role_chunks() {
+        use agent_client_protocol::v1::schema::ContentChunk;
+
+        let mut items = Vec::new();
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("Hel"))),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("lo!"))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("Hi "))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("there"))),
+        ] {
+            record_replayed_update(&update, &mut items);
+        }
+
+        assert_eq!(
+            items,
+            vec![
+                ReplayedItem::Message {
+                    role: MessageRole::User,
+                    text: "Hello!".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Assistant,
+                    text: "Hi there".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replayed_updates_preserve_order_and_merge_tool_call_updates() {
+        use agent_client_protocol::v1::schema::{
+            ContentChunk, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
+        };
+
+        let mut items = Vec::new();
+        let tc = ToolCall::new("tc-1", "Initial title").status(ToolCallStatus::InProgress);
+        let tc_update = ToolCallUpdate::new(
+            "tc-1",
+            ToolCallUpdateFields::new()
+                .title("Renamed title")
+                .status(ToolCallStatus::Completed),
+        );
+        let orphan_update = ToolCallUpdate::new(
+            "tc-2",
+            ToolCallUpdateFields::new()
+                .title("Second tool")
+                .status(ToolCallStatus::Failed),
+        );
+
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("Question"))),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::from("Thinking..."))),
+            SessionUpdate::ToolCall(tc),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("Answer"))),
+            SessionUpdate::ToolCallUpdate(tc_update),
+            SessionUpdate::ToolCallUpdate(orphan_update),
+        ] {
+            record_replayed_update(&update, &mut items);
+        }
+
+        assert_eq!(
+            items,
+            vec![
+                ReplayedItem::Message {
+                    role: MessageRole::User,
+                    text: "Question".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Thought,
+                    text: "Thinking...".to_owned(),
+                },
+                ReplayedItem::ToolCall {
+                    id: "tc-1".to_owned(),
+                    title: "Renamed title".to_owned(),
+                    status: Some("completed".to_owned()),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Assistant,
+                    text: "Answer".to_owned(),
+                },
+                ReplayedItem::ToolCall {
+                    id: "tc-2".to_owned(),
+                    title: "Second tool".to_owned(),
+                    status: Some("failed".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replayed_updates_ignore_empty_and_unrelated_variants() {
+        use agent_client_protocol::v1::schema::{
+            AvailableCommandsUpdate, ContentChunk, SessionInfoUpdate, ToolCallUpdate,
+            ToolCallUpdateFields,
+        };
+
+        let mut items = Vec::new();
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(""))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(""))),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::from(""))),
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(Vec::new())),
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "empty-tc",
+                ToolCallUpdateFields::new(),
+            )),
+        ] {
+            record_replayed_update(&update, &mut items);
+        }
+
+        assert!(items.is_empty());
     }
 }

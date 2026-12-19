@@ -155,6 +155,7 @@ pub struct AdminState {
     password_hash: Option<Arc<str>>,
     sessions: Arc<Mutex<HashMap<String, Instant>>>,
     base_workdir: Arc<PathBuf>,
+    harness: Option<(Arc<str>, Arc<dyn scomp_acp_bridge::Harness>)>,
 }
 
 impl AdminState {
@@ -181,7 +182,19 @@ impl AdminState {
             password_hash: password_hash.map(Arc::from),
             sessions: Arc::default(),
             base_workdir: Arc::new(canonical_workdir),
+            harness: None,
         })
+    }
+
+    /// Attaches the active ACP harness so conversation history can be replayed via `session/load`.
+    #[must_use]
+    pub fn with_harness(
+        mut self,
+        harness_name: Arc<str>,
+        harness: Arc<dyn scomp_acp_bridge::Harness>,
+    ) -> Self {
+        self.harness = Some((harness_name, harness));
+        self
     }
 }
 

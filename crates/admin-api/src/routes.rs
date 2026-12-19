@@ -9,6 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use scomp_acp_bridge::{HarnessError, ReplayedItem};
 use scomp_storage::{ApiToken, Conversation, GLOBAL_SECTOR, MemoryEntry, StoreError};
 
 use crate::{AdminState, auth};
@@ -153,6 +154,56 @@ async fn list_memory(State(state): State<AdminState>) -> Result<Json<Vec<MemoryE
     Ok(Json(state.store.memory_list(GLOBAL_SECTOR, None)?))
 }
 
+#[derive(serde::Serialize)]
+struct ConversationHistoryResponse {
+    conversation_id: String,
+    harness: String,
+    session_id: String,
+    items: Vec<ReplayedItem>,
+}
+
+fn harness_api_error(error: HarnessError) -> ApiError {
+    let status = match error {
+        HarnessError::LoadUnsupported => StatusCode::NOT_IMPLEMENTED,
+        HarnessError::Busy => StatusCode::CONFLICT,
+        HarnessError::TimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, error.to_string())
+}
+
+async fn get_conversation_history(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> Result<Json<ConversationHistoryResponse>, ApiError> {
+    let conversation = state
+        .store
+        .conversation_get(&id)?
+        .ok_or_else(|| ApiError::not_found("conversation not found"))?;
+    let (active_name, harness) = state.harness.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "harness session loading is unavailable",
+        )
+    })?;
+    if conversation.harness != active_name.as_ref() {
+        return Err(ApiError::conflict(format!(
+            "conversation {id} belongs to harness {}, but the active harness is {active_name}",
+            conversation.harness
+        )));
+    }
+    let loaded = harness
+        .load_session(conversation.session_id.clone())
+        .await
+        .map_err(harness_api_error)?;
+    Ok(Json(ConversationHistoryResponse {
+        conversation_id: conversation.conversation_id,
+        harness: conversation.harness,
+        session_id: loaded.session_id,
+        items: loaded.items,
+    }))
+}
+
 async fn list_conversations(
     State(state): State<AdminState>,
 ) -> Result<Json<Vec<Conversation>>, ApiError> {
@@ -178,6 +229,10 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/memory", get(list_memory))
         .route("/api/conversations", get(list_conversations))
+        .route(
+            "/api/conversations/{id}/history",
+            get(get_conversation_history),
+        )
         .merge(crate::router_routes::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

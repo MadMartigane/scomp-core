@@ -1,0 +1,23 @@
+# Architecture Rules — Pass-Through & Native-First
+
+This document is the normative rule for protocol integration, storage, and replay across `scomp-core` and its tooling (`crates/acp-bridge/`, `crates/storage/`, `crates/server-core/`, `crates/mcp-workbench/`).
+
+## 1. Inspect Native ACP Capabilities First
+
+Before adding any storage table, cache, transcript mirror, or protocol emulation layer, inspect the harness's advertised ACP `agentCapabilities` (for example `loadSession` and `sessionCapabilities.{load,resume,list,close,fork}`).
+
+## 2. Prefer Native Protocol Over Custom Persistence
+
+- Delegate state and history owned by the harness to native ACP protocol operations instead of duplicating it locally.
+- The `conversations` table in SQLite stores strictly the routing metadata mapping `(conversation_id, harness, session_id, created_at, updated_at)`.
+- Do not persist or cache message transcripts in SQLite or client-side storage; message history lives in the harness and is replayed on demand via `session/load`.
+
+## 3. Fail Explicitly When Unsupported
+
+- If a harness does not advertise a required capability, return a clear typed error (for example `HarnessError::LoadUnsupported` mapped to HTTP `501 Not Implemented`).
+- Never silently fall back, fabricate empty state, cache locally, or emulate an unadvertised harness capability.
+
+## 4. Minimalism
+
+- Keep changes minimal and scoped to the task.
+- Avoid speculative files, placeholder documents, unused abstractions, or redundant endpoints.

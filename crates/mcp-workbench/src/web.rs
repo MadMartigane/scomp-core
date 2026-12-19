@@ -26,18 +26,20 @@ use tokio_util::sync::CancellationToken;
 use crate::mcp_client::{self, AskParams, McpEndpoint};
 use crate::model::{
     AskRequest, AskResponse, AuthProbeRequest, AuthProbeResponse, CancelRequest,
-    CreateTokenRequest, InspectRequest, InspectResponse, RevokeTokenRequest, RevokeTokenResponse,
-    RunScenarioRequest, SandboxOptions, SandboxStatus, ScenarioId, ScenarioReport, StatusResponse,
-    TargetMode, TokenActionResponse, ToolsListRequest, ToolsListResponse, TransportMode,
-    WorkbenchConfig, WorkbenchError, WorkbenchEvent,
+    ConversationHistoryRequest, ConversationHistoryResponse, CreateTokenRequest, InspectRequest,
+    InspectResponse, RevokeTokenRequest, RevokeTokenResponse, RunScenarioRequest, SandboxOptions,
+    SandboxStatus, ScenarioId, ScenarioReport, StatusResponse, TargetMode, TokenActionResponse,
+    ToolsListRequest, ToolsListResponse, TransportMode, WorkbenchConfig, WorkbenchError,
+    WorkbenchEvent,
 };
 use crate::sandbox::{
     DEFAULT_CONFIG_FILE, SandboxManager, inspect_admin_api, inspect_external_config, inspect_store,
-    require_fake_agent, require_scomp_core, resolve_external_admin_url as resolve_cfg_admin_url,
-    resolve_external_admin_url_with_env, resolve_external_config_path_opt,
-    resolve_external_config_path_opt_with_env, resolve_external_mcp_url as resolve_cfg_mcp_url,
-    resolve_external_mcp_url_with_env,
+    load_conversation_history, require_fake_agent, require_scomp_core,
+    resolve_external_admin_url as resolve_cfg_admin_url, resolve_external_admin_url_with_env,
+    resolve_external_config_path_opt, resolve_external_config_path_opt_with_env,
+    resolve_external_mcp_url as resolve_cfg_mcp_url, resolve_external_mcp_url_with_env,
     resolve_stdio_config_path as resolve_external_stdio_config_path, trim_non_empty,
+    validate_conversation_id,
 };
 use crate::scenarios::{self, ScenarioContext};
 
@@ -106,6 +108,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mcp/probe-auth", post(handle_mcp_probe_auth))
         .route("/api/scenarios/run", post(handle_scenarios_run))
         .route("/api/inspect", post(handle_inspect))
+        .route(
+            "/api/conversations/history",
+            post(handle_conversation_history),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             validate_host_and_origin,
@@ -349,6 +355,9 @@ impl IntoResponse for ApiError {
             | WorkbenchError::Sandbox(_) => StatusCode::BAD_REQUEST,
             WorkbenchError::Cancelled | WorkbenchError::Conflict(_) => StatusCode::CONFLICT,
             WorkbenchError::Mcp(_) | WorkbenchError::Http(_) => StatusCode::BAD_GATEWAY,
+            WorkbenchError::Upstream { status, .. } => {
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
+            }
             WorkbenchError::Io(_) | WorkbenchError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = serde_json::json!({ "error": self.0.to_string() });
@@ -717,6 +726,48 @@ async fn handle_inspect(
         }
     };
     Ok(Json(resp))
+}
+
+async fn handle_conversation_history(
+    State(state): State<AppState>,
+    Json(req): Json<ConversationHistoryRequest>,
+) -> Result<Json<ConversationHistoryResponse>, ApiError> {
+    let conv_id = validate_conversation_id(&req.conversation_id)?;
+    let (mcp_url, bearer_token) = match req.target {
+        TargetMode::Sandbox => {
+            let status = state.sandbox.status().await;
+            let url = status
+                .mcp_url
+                .ok_or_else(|| WorkbenchError::Sandbox("sandbox is not running".to_owned()))?;
+            let token = match trim_non_empty(req.bearer_token.as_deref()) {
+                Some(explicit) => explicit.to_owned(),
+                None => status.default_token.ok_or_else(|| {
+                    WorkbenchError::Sandbox("sandbox has no active default token".to_owned())
+                })?,
+            };
+            (url, token)
+        }
+        TargetMode::External => {
+            let url = resolve_mcp_url(
+                &state,
+                TargetMode::External,
+                req.mcp_url.as_deref(),
+                req.config_path.as_deref(),
+            )
+            .await?;
+            let token = trim_non_empty(req.bearer_token.as_deref())
+                .ok_or_else(|| {
+                    WorkbenchError::InvalidInput(
+                        "bearer_token is required to load conversation history from an external server"
+                            .to_owned(),
+                    )
+                })?
+                .to_owned();
+            (url, token)
+        }
+    };
+    let history = load_conversation_history(&mcp_url, &bearer_token, conv_id).await?;
+    Ok(Json(history))
 }
 
 fn urls_match(supplied: &str, configured: &str) -> bool {
@@ -1649,6 +1700,15 @@ mod tests {
                     "admin_password": "secret"
                 }),
             ),
+            (
+                "/api/conversations/history",
+                serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "conv-1",
+                    "mcp_url": "http://127.0.0.1:9999/mcp",
+                    "bearer_token": "secret"
+                }),
+            ),
         ] {
             let resp = configured_app
                 .clone()
@@ -1700,6 +1760,15 @@ mod tests {
                     "target": "external",
                     "admin_url": "http://169.254.169.254",
                     "admin_password": "secret"
+                }),
+            ),
+            (
+                "/api/conversations/history",
+                serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "conv-1",
+                    "mcp_url": "http://169.254.169.254/mcp",
+                    "bearer_token": "secret"
                 }),
             ),
         ] {
@@ -1794,6 +1863,246 @@ mod tests {
 
         shutdown.cancel();
         let _ = accept_task.await;
+        Ok(())
+    }
+
+    struct MockHistoryServer {
+        addr: SocketAddr,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockHistoryServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_mock_mcp_history_server(
+        expected_token: &'static str,
+        mode: &'static str,
+    ) -> Result<MockHistoryServer, Box<dyn std::error::Error>> {
+        let app = Router::new().route(
+            "/conversations/{id}/history",
+            get(
+                move |headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    let authorized = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .is_some_and(|token| token == expected_token);
+                    if !authorized {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({ "error": "unauthorized" })),
+                        );
+                    }
+                    if mode == "unsupported" {
+                        return (
+                            StatusCode::NOT_IMPLEMENTED,
+                            Json(serde_json::json!({
+                                "error": "harness does not support session/load"
+                            })),
+                        );
+                    }
+                    if id != "ext-conv" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({ "error": "conversation not found" })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "conversation_id": "ext-conv",
+                            "harness": "fake",
+                            "session_id": "ext-sess",
+                            "items": [
+                                { "kind": "message", "role": "user", "text": "hello" },
+                                { "kind": "message", "role": "assistant", "text": "hi there" }
+                            ]
+                        })),
+                    )
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(MockHistoryServer { addr, handle })
+    }
+
+    #[test]
+    fn validate_conversation_id_enforces_charset_and_length() {
+        assert!(validate_conversation_id("conv-1_ABC").is_ok());
+        assert!(validate_conversation_id(&"a".repeat(128)).is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "../secret",
+            "conv/1",
+            "conv?x=1",
+            "conv#frag",
+            "conv 1",
+            "conv.1",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_conversation_id(bad).is_err(),
+                "expected validate_conversation_id to reject {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_history_handles_200_501_404_and_400() -> TestResult {
+        let app = router(AppState::new(WorkbenchConfig::default()));
+
+        // 200 OK with replayed items and trailing /mcp stripped.
+        let ok_server = spawn_mock_mcp_history_server("expected-token", "ok").await?;
+
+        let ok_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "ext-conv",
+                    "mcp_url": format!("http://{}/mcp", ok_server.addr),
+                    "bearer_token": "expected-token"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: serde_json::Value = serde_json::from_str(&read_body_string(ok_resp).await?)?;
+        assert_eq!(ok_json["conversation_id"], "ext-conv");
+        assert_eq!(ok_json["harness"], "fake");
+        assert_eq!(ok_json["session_id"], "ext-sess");
+        assert_eq!(ok_json["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(ok_json["items"][0]["role"], "user");
+        assert_eq!(ok_json["items"][0]["text"], "hello");
+        assert_eq!(ok_json["items"][1]["role"], "assistant");
+        assert_eq!(ok_json["items"][1]["text"], "hi there");
+
+        // 200 OK with trailing /mcp/ also stripped cleanly.
+        let ok_slash_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "ext-conv",
+                    "mcp_url": format!("http://{}/mcp/", ok_server.addr),
+                    "bearer_token": "expected-token"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(ok_slash_resp.status(), StatusCode::OK);
+
+        // 401 Unauthorized with wrong bearer_token.
+        let bad_token_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "ext-conv",
+                    "mcp_url": format!("http://{}/mcp", ok_server.addr),
+                    "bearer_token": "wrong-token"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(bad_token_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 404 Not Found for unknown conversation.
+        let missing_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "does-not-exist",
+                    "mcp_url": format!("http://{}/mcp", ok_server.addr),
+                    "bearer_token": "expected-token"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 501 Not Implemented when harness returns LoadUnsupported.
+        let unsupported_server =
+            spawn_mock_mcp_history_server("expected-token", "unsupported").await?;
+        let unsupp_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "ext-conv",
+                    "mcp_url": format!("http://{}/mcp", unsupported_server.addr),
+                    "bearer_token": "expected-token"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(unsupp_resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let unsupp_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(unsupp_resp).await?)?;
+        assert!(
+            unsupp_json["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("session/load"))
+        );
+
+        // 400 Bad Request on invalid conversation_id.
+        let invalid_id_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "../secret",
+                    "mcp_url": format!("http://{}/mcp", ok_server.addr),
+                    "bearer_token": "expected-token"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(invalid_id_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 400 Bad Request when external bearer_token is missing.
+        let no_token_resp = app
+            .clone()
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "external",
+                    "conversation_id": "ext-conv",
+                    "mcp_url": format!("http://{}/mcp", ok_server.addr)
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(no_token_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 400 Bad Request when sandbox is not running.
+        let stopped_sb_resp = app
+            .oneshot(post_json_req(
+                "/api/conversations/history",
+                serde_json::to_vec(&serde_json::json!({
+                    "target": "sandbox",
+                    "conversation_id": "ext-conv"
+                }))?,
+            )?)
+            .await?;
+        assert_eq!(stopped_sb_resp.status(), StatusCode::BAD_REQUEST);
+        let stopped_json: serde_json::Value =
+            serde_json::from_str(&read_body_string(stopped_sb_resp).await?)?;
+        assert!(
+            stopped_json["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("sandbox is not running"))
+        );
+
         Ok(())
     }
 }

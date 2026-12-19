@@ -1921,3 +1921,209 @@ async fn harness_options_and_command_workdir_constraints() -> Result<(), Box<dyn
 
     Ok(())
 }
+
+enum StubLoadResult {
+    Loaded(scomp_acp_bridge::LoadedSession),
+    Unsupported,
+    Busy,
+}
+
+struct StubHarness {
+    load_result: fn(String) -> StubLoadResult,
+}
+
+impl scomp_acp_bridge::Harness for StubHarness {
+    fn ask<'a>(
+        &'a self,
+        _turn: scomp_acp_bridge::Turn,
+        _progress: tokio::sync::mpsc::UnboundedSender<scomp_acp_bridge::Progress>,
+    ) -> scomp_acp_bridge::BoxFuture<
+        'a,
+        Result<scomp_acp_bridge::TurnOutcome, scomp_acp_bridge::HarnessError>,
+    > {
+        Box::pin(async { Err(scomp_acp_bridge::HarnessError::LoadUnsupported) })
+    }
+
+    fn load_session<'a>(
+        &'a self,
+        session_id: String,
+    ) -> scomp_acp_bridge::BoxFuture<
+        'a,
+        Result<scomp_acp_bridge::LoadedSession, scomp_acp_bridge::HarnessError>,
+    > {
+        let result = (self.load_result)(session_id);
+        Box::pin(async move {
+            match result {
+                StubLoadResult::Loaded(loaded) => Ok(loaded),
+                StubLoadResult::Unsupported => Err(scomp_acp_bridge::HarnessError::LoadUnsupported),
+                StubLoadResult::Busy => Err(scomp_acp_bridge::HarnessError::Busy),
+            }
+        })
+    }
+
+    fn shutdown(&self) -> scomp_acp_bridge::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn app_with_harness(
+    store: &Store,
+    harness_name: &str,
+    load_result: fn(String) -> StubLoadResult,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let state = AdminState::new(
+        store.clone(),
+        Some(hash_password(PASSWORD)?),
+        std::env::temp_dir(),
+    )?
+    .with_harness(
+        std::sync::Arc::from(harness_name),
+        std::sync::Arc::new(StubHarness { load_result }),
+    );
+    Ok(router(state))
+}
+
+#[tokio::test]
+async fn conversation_history_requires_auth_and_handles_missing_and_unconfigured_harness()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    store.conversation_insert("c1", "omp", "s1")?;
+    let app = app(&store)?;
+
+    let unauth = call(&app, "GET", "/api/conversations/c1/history", None, None).await?;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.cache_control.as_deref(), Some("no-store"));
+
+    let cookie = login(&app).await?;
+    let missing = call(
+        &app,
+        "GET",
+        "/api/conversations/unknown/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.body["error"], "conversation not found");
+
+    let unavailable = call(
+        &app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable.body["error"],
+        "harness session loading is unavailable"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_history_maps_harness_errors_and_replays_items()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    store.conversation_insert("c1", "omp", "sess-1")?;
+
+    // Harness name mismatch -> 409 Conflict
+    let mismatch_app = app_with_harness(&store, "agy", |sid| {
+        StubLoadResult::Loaded(scomp_acp_bridge::LoadedSession {
+            session_id: sid,
+            items: Vec::new(),
+        })
+    })?;
+    let cookie = login(&mismatch_app).await?;
+    let mismatch = call(
+        &mismatch_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(mismatch.status, StatusCode::CONFLICT);
+    assert_eq!(
+        mismatch.body["error"],
+        "conversation c1 belongs to harness omp, but the active harness is agy"
+    );
+
+    // LoadUnsupported -> 501 Not Implemented
+    let unsupported_app = app_with_harness(&store, "omp", |_| StubLoadResult::Unsupported)?;
+    let cookie = login(&unsupported_app).await?;
+    let unsupported = call(
+        &unsupported_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(unsupported.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        unsupported.body["error"],
+        "the harness does not support session/load"
+    );
+
+    // Busy -> 409 Conflict
+    let busy_app = app_with_harness(&store, "omp", |_| StubLoadResult::Busy)?;
+    let cookie = login(&busy_app).await?;
+    let busy = call(
+        &busy_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(busy.status, StatusCode::CONFLICT);
+    assert_eq!(
+        busy.body["error"],
+        "a turn is already running in this conversation"
+    );
+
+    // Success -> 200 OK with Cache-Control: no-store and exact payload
+    let ok_app = app_with_harness(&store, "omp", |session_id| {
+        StubLoadResult::Loaded(scomp_acp_bridge::LoadedSession {
+            session_id,
+            items: vec![
+                scomp_acp_bridge::ReplayedItem::Message {
+                    role: scomp_acp_bridge::MessageRole::User,
+                    text: "hello".to_owned(),
+                },
+                scomp_acp_bridge::ReplayedItem::Message {
+                    role: scomp_acp_bridge::MessageRole::Assistant,
+                    text: "hi there".to_owned(),
+                },
+            ],
+        })
+    })?;
+    let cookie = login(&ok_app).await?;
+    let ok = call(
+        &ok_app,
+        "GET",
+        "/api/conversations/c1/history",
+        Some(&cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(ok.status, StatusCode::OK);
+    assert_eq!(ok.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        ok.body,
+        json!({
+            "conversation_id": "c1",
+            "harness": "omp",
+            "session_id": "sess-1",
+            "items": [
+                { "kind": "message", "role": "user", "text": "hello" },
+                { "kind": "message", "role": "assistant", "text": "hi there" }
+            ]
+        })
+    );
+
+    Ok(())
+}

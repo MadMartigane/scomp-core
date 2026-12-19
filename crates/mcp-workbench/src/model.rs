@@ -33,6 +33,8 @@ pub enum WorkbenchError {
     Conflict(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("{message}")]
+    Upstream { status: u16, message: String },
 }
 
 /// Runtime configuration for the workbench server and CLI.
@@ -432,6 +434,25 @@ pub struct InspectResponse {
     pub memory: Vec<MemoryEntry>,
     pub conversations: Vec<Conversation>,
     pub tokens: Vec<ApiToken>,
+}
+
+/// Request payload for `POST /api/conversations/history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationHistoryRequest {
+    pub target: TargetMode,
+    pub conversation_id: String,
+    pub mcp_url: Option<String>,
+    pub bearer_token: Option<String>,
+    pub config_path: Option<String>,
+}
+
+/// Response payload for `POST /api/conversations/history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationHistoryResponse {
+    pub conversation_id: String,
+    pub harness: String,
+    pub session_id: String,
+    pub items: Vec<scomp_acp_bridge::ReplayedItem>,
 }
 
 /// Request payload for `POST /api/sandbox/token`.
