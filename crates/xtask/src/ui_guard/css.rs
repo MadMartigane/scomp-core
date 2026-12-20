@@ -101,7 +101,7 @@ fn find_field_help_toggle_rule(css: &str) -> Result<Option<(usize, usize)>, &'st
             i = skip_quoted(bytes, i);
             continue;
         }
-        if css[i..].starts_with(SELECTOR) {
+        if bytes[i..].starts_with(SELECTOR.as_bytes()) {
             let prev_ok = i == 0
                 || !matches!(
                     bytes[i - 1],
@@ -531,5 +531,14 @@ mod tests {
             violations,
             vec!["crates/admin-ui/static/style.css is missing .field-help-toggle"]
         );
+    }
+
+    #[test]
+    fn check_field_help_touch_target_handles_multibyte_utf8_outside_quotes() {
+        let mut violations = Vec::new();
+        let css =
+            ".café { color: var(--c); } .field-help-toggle { min-width: 44px; min-height: 44px; }";
+        check_field_help_touch_target(css, &mut violations);
+        assert!(violations.is_empty(), "unexpected: {violations:?}");
     }
 }

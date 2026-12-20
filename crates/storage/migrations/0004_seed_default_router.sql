@@ -60,7 +60,7 @@ SELECT
     'system-ask-agent',
     0,
     '[]',
-    '["ask_agent"]',
+    '["ask_assistant"]',
     '[]',
     default_harness,
     '[]',

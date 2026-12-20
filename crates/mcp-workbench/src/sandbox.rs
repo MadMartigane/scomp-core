@@ -21,6 +21,7 @@ use crate::model::{
 pub const DEFAULT_CONFIG_FILE: &str = "scomp.toml";
 
 const DEFAULT_TOKEN_NAME: &str = "workbench-dev";
+const HISTORY_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const SANDBOX_DB_NAME: &str = "scomp.db";
 const SANDBOX_CONFIG_NAME: &str = DEFAULT_CONFIG_FILE;
 const SANDBOX_WORKDIR_NAME: &str = "assistant";
@@ -839,7 +840,7 @@ pub async fn load_conversation_history(
     }
     let base = mcp_base_url(mcp_url);
     let url = format!("{base}/conversations/{conv_id}/history");
-    let client = build_http_client(HTTP_CLIENT_TIMEOUT)?;
+    let client = build_http_client(HISTORY_LOAD_TIMEOUT)?;
 
     let response = client
         .get(&url)
