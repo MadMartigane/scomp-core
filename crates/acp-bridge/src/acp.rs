@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -15,19 +16,72 @@ use agent_client_protocol::v1::schema::{
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigValueId, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+    ToolCallStatus,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedSender};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{BoxFuture, Harness, HarnessError, PermissionDefault, Progress, Turn, TurnOutcome};
+use crate::{
+    BoxFuture, Harness, HarnessError, LoadedSession, MessageRole, PermissionDefault, Progress,
+    ReplayedItem, Turn, TurnOutcome,
+};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const UPDATE_CHANNEL_CAPACITY: usize = 256;
+const MAX_REPLAYED_ITEMS: usize = 10_000;
+const MAX_REPLAYED_BYTES: usize = 10 * 1024 * 1024;
 
-type Sinks = Arc<Mutex<HashMap<SessionId, UnboundedSender<SessionUpdate>>>>;
+#[derive(Clone)]
+enum SessionSink {
+    Turn(Sender<SessionUpdate>),
+    Replay(Arc<ReplaySink>),
+}
+
+struct ReplaySink {
+    buffer: Mutex<Result<ReplayBuffer, HarnessError>>,
+    failed: Notify,
+}
+
+impl ReplaySink {
+    fn new() -> Self {
+        Self {
+            buffer: Mutex::new(Ok(ReplayBuffer::default())),
+            failed: Notify::new(),
+        }
+    }
+
+    fn record(&self, update: &SessionUpdate) {
+        let mut guard = match self.buffer.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.failed.notify_one();
+                return;
+            }
+        };
+        if let Ok(replay) = guard.as_mut()
+            && let Err(error) = replay.record(update)
+        {
+            *guard = Err(error);
+            drop(guard);
+            self.failed.notify_one();
+        }
+    }
+
+    fn take(&self) -> Result<ReplayBuffer, HarnessError> {
+        let mut guard = self
+            .buffer
+            .lock()
+            .map_err(|_| HarnessError::Protocol("replay buffer lock poisoned".to_owned()))?;
+        std::mem::replace(&mut *guard, Ok(ReplayBuffer::default()))
+    }
+}
+
+type Sinks = Arc<Mutex<HashMap<SessionId, SessionSink>>>;
 type Handshake = Result<(ConnectionTo<Agent>, AgentCapabilities), String>;
 
 /// An HTTP MCP server handed to the harness in `session/new`.
@@ -54,6 +108,7 @@ pub struct AcpHarnessConfig {
 }
 
 struct Live {
+    generation: u64,
     connection: ConnectionTo<Agent>,
     capabilities: AgentCapabilities,
     sessions: HashSet<SessionId>,
@@ -65,6 +120,8 @@ pub struct AcpHarness {
     config: AcpHarnessConfig,
     sinks: Sinks,
     live: AsyncMutex<Option<Live>>,
+    next_generation: AtomicU64,
+    session_locks: Mutex<HashMap<SessionId, Weak<AsyncMutex<()>>>>,
 }
 
 impl AcpHarness {
@@ -75,6 +132,8 @@ impl AcpHarness {
             config,
             sinks: Arc::default(),
             live: AsyncMutex::new(None),
+            next_generation: AtomicU64::new(1),
+            session_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -83,6 +142,20 @@ impl AcpHarness {
             command: self.config.command.clone(),
             reason: reason.into(),
         }
+    }
+
+    fn operation_lock(&self, session_id: &SessionId) -> Result<Arc<AsyncMutex<()>>, HarnessError> {
+        let mut locks = self
+            .session_locks
+            .lock()
+            .map_err(|_| HarnessError::Protocol("session locks lock poisoned".to_owned()))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(session_id.clone(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     /// Starts the harness process unless a live connection exists.
@@ -140,6 +213,7 @@ impl AcpHarness {
 
         match tokio::time::timeout(INITIALIZE_TIMEOUT, ready_rx).await {
             Ok(Ok(Ok((connection, capabilities)))) => Ok(Live {
+                generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
                 connection,
                 capabilities,
                 sessions: HashSet::new(),
@@ -165,12 +239,13 @@ impl AcpHarness {
         }
     }
 
-    /// Returns the connection, its capabilities and whether the session is
-    /// already live, starting or restarting the harness process as needed.
+    /// Returns the connection, its capabilities, whether the session is
+    /// already live, and the connection generation, starting or restarting
+    /// the harness process as needed.
     async fn connection_for(
         &self,
         session_id: Option<&SessionId>,
-    ) -> Result<(ConnectionTo<Agent>, AgentCapabilities, bool), HarnessError> {
+    ) -> Result<(ConnectionTo<Agent>, AgentCapabilities, bool, u64), HarnessError> {
         let mut guard = self.live.lock().await;
         if guard
             .as_ref()
@@ -185,7 +260,12 @@ impl AcpHarness {
             .as_ref()
             .ok_or_else(|| self.spawn_error("harness connection unavailable"))?;
         let known = session_id.is_some_and(|id| live.sessions.contains(id));
-        Ok((live.connection.clone(), live.capabilities.clone(), known))
+        Ok((
+            live.connection.clone(),
+            live.capabilities.clone(),
+            known,
+            live.generation,
+        ))
     }
 
     async fn remember_session(&self, session_id: &SessionId) {
@@ -298,13 +378,21 @@ impl AcpHarness {
         progress: UnboundedSender<Progress>,
     ) -> Result<TurnOutcome, HarnessError> {
         let requested = turn.session_id.map(SessionId::new);
-        let (connection, capabilities, already_live) =
+        let _operation_guard = match requested.as_ref() {
+            Some(session_id) => Some(
+                self.operation_lock(session_id)?
+                    .try_lock_owned()
+                    .map_err(|_| HarnessError::Busy)?,
+            ),
+            None => None,
+        };
+        let (connection, capabilities, already_live, _generation) =
             self.connection_for(requested.as_ref()).await?;
         let session_id = self
             .open_session(&connection, &capabilities, requested, already_live)
             .await?;
 
-        let (updates_tx, mut updates) = mpsc::unbounded_channel();
+        let (updates_tx, mut updates) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         let mut turn_guard = TurnGuard::register(
             Arc::clone(&self.sinks),
             connection.clone(),
@@ -333,6 +421,7 @@ impl AcpHarness {
                     record_update(&update, &mut answer, &progress);
                 }
                 () = &mut deadline => {
+                    turn_guard.detach_sink();
                     turn_guard.cancel();
                     let _ = tokio::time::timeout(CANCEL_GRACE, &mut prompt).await;
                     return Err(HarnessError::TimedOut(self.config.turn_timeout.as_secs()));
@@ -349,6 +438,99 @@ impl AcpHarness {
                 answer,
             }),
         }
+    }
+
+    async fn load_session_inner(&self, session_id: String) -> Result<LoadedSession, HarnessError> {
+        let sid = SessionId::new(session_id);
+        let _operation_guard = self
+            .operation_lock(&sid)?
+            .try_lock_owned()
+            .map_err(|_| HarnessError::Busy)?;
+        let (connection, capabilities, _, generation) = self.connection_for(Some(&sid)).await?;
+        if !capabilities.load_session {
+            return Err(HarnessError::LoadUnsupported);
+        }
+
+        let replay_sink = Arc::new(ReplaySink::new());
+        let mut turn_guard = TurnGuard::register_replay(
+            Arc::clone(&self.sinks),
+            connection.clone(),
+            sid.clone(),
+            Arc::clone(&replay_sink),
+        )?;
+
+        let load = connection
+            .send_request(
+                LoadSessionRequest::new(sid.clone(), self.config.workdir.clone())
+                    .mcp_servers(self.mcp_servers(&capabilities)),
+            )
+            .block_task();
+        tokio::pin!(load);
+        let deadline = tokio::time::sleep(self.config.turn_timeout);
+        tokio::pin!(deadline);
+        let replay_failed = replay_sink.failed.notified();
+        tokio::pin!(replay_failed);
+
+        let config_options = tokio::select! {
+            result = &mut load => {
+                match result {
+                    Ok(response) => response.config_options,
+                    Err(error) => {
+                        if connection.termination().is_some() {
+                            self.recycle_connection(generation).await;
+                        }
+                        return Err(protocol_error(error));
+                    }
+                }
+            }
+            () = &mut replay_failed => {
+                turn_guard.detach_sink();
+                self.recycle_connection(generation).await;
+                let Err(error) = replay_sink.take() else {
+                    return Err(HarnessError::Protocol(
+                        "replay failure signaled without error".to_owned(),
+                    ));
+                };
+                return Err(error);
+            }
+            () = &mut deadline => {
+                self.recycle_connection(generation).await;
+                return Err(HarnessError::LoadTimedOut(self.config.turn_timeout.as_secs()));
+            }
+        };
+        turn_guard.detach_sink();
+        let replay = match replay_sink.take() {
+            Ok(replay) => replay,
+            Err(error) => {
+                self.recycle_connection(generation).await;
+                return Err(error);
+            }
+        };
+
+        self.apply_model_option(&connection, &sid, config_options.as_deref())
+            .await?;
+        self.remember_session(&sid).await;
+
+        Ok(LoadedSession {
+            session_id: sid.to_string(),
+            items: replay.items,
+        })
+    }
+
+    async fn recycle_connection(&self, generation: u64) {
+        let mut guard = self.live.lock().await;
+        if guard
+            .as_ref()
+            .is_none_or(|live| live.generation != generation)
+        {
+            return;
+        }
+        let Some(live) = guard.take() else {
+            return;
+        };
+        drop(guard);
+        live.task.abort();
+        let _ = live.task.await;
     }
 
     async fn shutdown_inner(&self) {
@@ -377,6 +559,13 @@ impl Harness for AcpHarness {
         Box::pin(self.ask_inner(turn, progress))
     }
 
+    fn load_session<'a>(
+        &'a self,
+        session_id: String,
+    ) -> BoxFuture<'a, Result<LoadedSession, HarnessError>> {
+        Box::pin(self.load_session_inner(session_id))
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown_inner())
     }
@@ -396,7 +585,32 @@ impl TurnGuard {
         sinks: Sinks,
         connection: ConnectionTo<Agent>,
         session_id: SessionId,
-        sink: UnboundedSender<SessionUpdate>,
+        sink: Sender<SessionUpdate>,
+    ) -> Result<Self, HarnessError> {
+        Self::register_sink(sinks, connection, session_id, SessionSink::Turn(sink), true)
+    }
+
+    fn register_replay(
+        sinks: Sinks,
+        connection: ConnectionTo<Agent>,
+        session_id: SessionId,
+        replay: Arc<ReplaySink>,
+    ) -> Result<Self, HarnessError> {
+        Self::register_sink(
+            sinks,
+            connection,
+            session_id,
+            SessionSink::Replay(replay),
+            false,
+        )
+    }
+
+    fn register_sink(
+        sinks: Sinks,
+        connection: ConnectionTo<Agent>,
+        session_id: SessionId,
+        sink: SessionSink,
+        cancel_on_drop: bool,
     ) -> Result<Self, HarnessError> {
         {
             let mut registered = sinks
@@ -411,8 +625,14 @@ impl TurnGuard {
             sinks,
             connection,
             session_id,
-            needs_cancel: true,
+            needs_cancel: cancel_on_drop,
         })
+    }
+
+    fn detach_sink(&mut self) {
+        if let Ok(mut registered) = self.sinks.lock() {
+            registered.remove(&self.session_id);
+        }
     }
 
     fn completed(&mut self) {
@@ -433,9 +653,7 @@ impl TurnGuard {
 impl Drop for TurnGuard {
     fn drop(&mut self) {
         self.cancel();
-        if let Ok(mut registered) = self.sinks.lock() {
-            registered.remove(&self.session_id);
-        }
+        self.detach_sink();
     }
 }
 
@@ -451,13 +669,27 @@ fn protocol_error(error: agent_client_protocol::Error) -> HarnessError {
     HarnessError::Protocol(error.to_string())
 }
 
-/// Forwards a notification to the turn that owns its session; never blocks.
+/// Forwards a notification to the turn that owns its session without blocking
+/// the ACP dispatch loop.
 fn route_update(sinks: &Sinks, notification: SessionNotification) {
-    let Ok(registered) = sinks.lock() else {
-        return;
+    let sink = {
+        let Ok(registered) = sinks.lock() else {
+            return;
+        };
+        registered.get(&notification.session_id).cloned()
     };
-    if let Some(sink) = registered.get(&notification.session_id) {
-        let _ = sink.send(notification.update);
+    if let Some(sink) = sink {
+        match sink {
+            SessionSink::Turn(sender) => {
+                if let Err(TrySendError::Full(_)) = sender.try_send(notification.update) {
+                    tracing::warn!(
+                        session_id = %notification.session_id,
+                        "dropping ACP session update because update channel is full"
+                    );
+                }
+            }
+            SessionSink::Replay(replay) => replay.record(&notification.update),
+        }
     }
 }
 
@@ -481,12 +713,184 @@ fn record_update(
 }
 
 fn drain_updates(
-    updates: &mut UnboundedReceiver<SessionUpdate>,
+    updates: &mut Receiver<SessionUpdate>,
     answer: &mut String,
     progress: &UnboundedSender<Progress>,
 ) {
     while let Ok(update) = updates.try_recv() {
         record_update(&update, answer, progress);
+    }
+}
+
+#[derive(Default)]
+struct ReplayBuffer {
+    items: Vec<ReplayedItem>,
+    tool_calls: HashMap<String, usize>,
+    bytes: usize,
+}
+
+impl ReplayBuffer {
+    fn ensure_capacity(
+        &self,
+        additional_items: usize,
+        additional_bytes: usize,
+    ) -> Result<(), HarnessError> {
+        if self.items.len().saturating_add(additional_items) > MAX_REPLAYED_ITEMS
+            || self.bytes.saturating_add(additional_bytes) > MAX_REPLAYED_BYTES
+        {
+            return Err(HarnessError::ReplayTooLarge);
+        }
+        Ok(())
+    }
+
+    fn push_tool_call(
+        &mut self,
+        id: String,
+        title: String,
+        status: Option<String>,
+    ) -> Result<(), HarnessError> {
+        let bytes = id
+            .len()
+            .saturating_add(title.len())
+            .saturating_add(status.as_ref().map_or(0, String::len));
+        self.ensure_capacity(1, bytes)?;
+        let index = self.items.len();
+        self.items.push(ReplayedItem::ToolCall {
+            id: id.clone(),
+            title,
+            status,
+        });
+        self.tool_calls.insert(id, index);
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn update_tool_call(
+        &mut self,
+        index: usize,
+        next_title: Option<String>,
+        next_status: Option<String>,
+    ) -> Result<(), HarnessError> {
+        let (previous_bytes, next_bytes) = match self.items.get(index) {
+            Some(ReplayedItem::ToolCall { title, status, .. }) => {
+                let previous = title
+                    .len()
+                    .saturating_add(status.as_ref().map_or(0, String::len));
+                let next = next_title
+                    .as_ref()
+                    .map_or(title.len(), String::len)
+                    .saturating_add(
+                        next_status
+                            .as_ref()
+                            .map_or_else(|| status.as_ref().map_or(0, String::len), String::len),
+                    );
+                (previous, next)
+            }
+            _ => {
+                return Err(HarnessError::Protocol(
+                    "replayed tool call index is invalid".to_owned(),
+                ));
+            }
+        };
+        self.ensure_capacity(0, next_bytes.saturating_sub(previous_bytes))?;
+        let Some(ReplayedItem::ToolCall { title, status, .. }) = self.items.get_mut(index) else {
+            return Err(HarnessError::Protocol(
+                "replayed tool call index is invalid".to_owned(),
+            ));
+        };
+        if let Some(new_title) = next_title {
+            *title = new_title;
+        }
+        if let Some(new_status) = next_status {
+            *status = Some(new_status);
+        }
+        self.bytes = self
+            .bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(next_bytes);
+        Ok(())
+    }
+
+    fn append_message(
+        &mut self,
+        role: MessageRole,
+        content: &ContentBlock,
+    ) -> Result<(), HarnessError> {
+        let ContentBlock::Text(text) = content else {
+            return Ok(());
+        };
+        if text.text.is_empty() {
+            return Ok(());
+        }
+        let coalesce = matches!(
+            self.items.last(),
+            Some(ReplayedItem::Message { role: previous, .. }) if *previous == role
+        );
+        self.ensure_capacity(usize::from(!coalesce), text.text.len())?;
+        if coalesce
+            && let Some(ReplayedItem::Message {
+                text: previous_text,
+                ..
+            }) = self.items.last_mut()
+        {
+            previous_text.push_str(&text.text);
+        } else {
+            self.items.push(ReplayedItem::Message {
+                role,
+                text: text.text.clone(),
+            });
+        }
+        self.bytes = self.bytes.saturating_add(text.text.len());
+        Ok(())
+    }
+
+    fn record(&mut self, update: &SessionUpdate) -> Result<(), HarnessError> {
+        match update {
+            SessionUpdate::UserMessageChunk(chunk) => {
+                self.append_message(MessageRole::User, &chunk.content)?;
+            }
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.append_message(MessageRole::Assistant, &chunk.content)?;
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.append_message(MessageRole::Thought, &chunk.content)?;
+            }
+            SessionUpdate::ToolCall(tc) => {
+                let id = tc.tool_call_id.to_string();
+                let title = tc.title.clone();
+                let status = Some(tool_call_status_label(tc.status).to_owned());
+                if let Some(index) = self.tool_calls.get(&id).copied() {
+                    self.update_tool_call(index, Some(title), status)?;
+                } else {
+                    self.push_tool_call(id, title, status)?;
+                }
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                let id = update.tool_call_id.to_string();
+                let next_title = update.fields.title.clone();
+                let next_status = update
+                    .fields
+                    .status
+                    .map(|status| tool_call_status_label(status).to_owned());
+                if let Some(index) = self.tool_calls.get(&id).copied() {
+                    self.update_tool_call(index, next_title, next_status)?;
+                } else if next_title.is_some() || next_status.is_some() {
+                    self.push_tool_call(id, next_title.unwrap_or_default(), next_status)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+const fn tool_call_status_label(status: ToolCallStatus) -> &'static str {
+    match status {
+        ToolCallStatus::Pending => "pending",
+        ToolCallStatus::InProgress => "in_progress",
+        ToolCallStatus::Completed => "completed",
+        ToolCallStatus::Failed => "failed",
+        _ => "unknown",
     }
 }
 
@@ -609,5 +1013,196 @@ mod tests {
             ),
         ];
         assert_eq!(model_config_id(Some(&options)).0.as_ref(), "model");
+    }
+
+    #[test]
+    fn replayed_updates_coalesce_consecutive_role_chunks() {
+        use agent_client_protocol::v1::schema::ContentChunk;
+
+        let mut replay = ReplayBuffer::default();
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("Hel"))),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("lo!"))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("Hi "))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("there"))),
+        ] {
+            replay.record(&update).unwrap();
+        }
+
+        assert_eq!(
+            replay.items,
+            vec![
+                ReplayedItem::Message {
+                    role: MessageRole::User,
+                    text: "Hello!".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Assistant,
+                    text: "Hi there".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replayed_updates_preserve_order_and_merge_tool_call_updates() {
+        use agent_client_protocol::v1::schema::{
+            ContentChunk, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
+        };
+
+        let mut replay = ReplayBuffer::default();
+        let tc = ToolCall::new("tc-1", "Initial title").status(ToolCallStatus::InProgress);
+        let tc_update = ToolCallUpdate::new(
+            "tc-1",
+            ToolCallUpdateFields::new()
+                .title("Renamed title")
+                .status(ToolCallStatus::Completed),
+        );
+        let orphan_update = ToolCallUpdate::new(
+            "tc-2",
+            ToolCallUpdateFields::new()
+                .title("Second tool")
+                .status(ToolCallStatus::Failed),
+        );
+
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("Question"))),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::from("Thinking..."))),
+            SessionUpdate::ToolCall(tc),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from("Answer"))),
+            SessionUpdate::ToolCallUpdate(tc_update),
+            SessionUpdate::ToolCallUpdate(orphan_update),
+        ] {
+            replay.record(&update).unwrap();
+        }
+
+        assert_eq!(
+            replay.items,
+            vec![
+                ReplayedItem::Message {
+                    role: MessageRole::User,
+                    text: "Question".to_owned(),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Thought,
+                    text: "Thinking...".to_owned(),
+                },
+                ReplayedItem::ToolCall {
+                    id: "tc-1".to_owned(),
+                    title: "Renamed title".to_owned(),
+                    status: Some("completed".to_owned()),
+                },
+                ReplayedItem::Message {
+                    role: MessageRole::Assistant,
+                    text: "Answer".to_owned(),
+                },
+                ReplayedItem::ToolCall {
+                    id: "tc-2".to_owned(),
+                    title: "Second tool".to_owned(),
+                    status: Some("failed".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replayed_updates_ignore_empty_and_unrelated_variants() {
+        use agent_client_protocol::v1::schema::{
+            AvailableCommandsUpdate, ContentChunk, SessionInfoUpdate, ToolCallUpdate,
+            ToolCallUpdateFields,
+        };
+
+        let mut replay = ReplayBuffer::default();
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(""))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(""))),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::from(""))),
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(Vec::new())),
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "empty-tc",
+                ToolCallUpdateFields::new(),
+            )),
+        ] {
+            replay.record(&update).unwrap();
+        }
+
+        assert!(replay.items.is_empty());
+    }
+
+    #[test]
+    fn replay_buffer_enforces_item_and_byte_limits() {
+        use agent_client_protocol::v1::schema::{ContentChunk, ToolCall};
+
+        let mut replay = ReplayBuffer::default();
+        for index in 0..MAX_REPLAYED_ITEMS {
+            let update =
+                SessionUpdate::ToolCall(ToolCall::new(format!("tc-{index}"), "tool".to_owned()));
+            replay.record(&update).unwrap();
+        }
+        let overflow = SessionUpdate::ToolCall(ToolCall::new("overflow", "tool".to_owned()));
+        assert!(matches!(
+            replay.record(&overflow),
+            Err(HarnessError::ReplayTooLarge)
+        ));
+
+        let mut replay = ReplayBuffer::default();
+        let overflow = SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(
+            "x".repeat(MAX_REPLAYED_BYTES + 1),
+        )));
+        assert!(matches!(
+            replay.record(&overflow),
+            Err(HarnessError::ReplayTooLarge)
+        ));
+    }
+
+    #[test]
+    fn route_update_replay_sink_handles_burst_above_channel_capacity() {
+        use agent_client_protocol::v1::schema::ToolCall;
+
+        let sid = SessionId::new("replay-burst");
+        let replay_sink = Arc::new(ReplaySink::new());
+        let sinks: Sinks = Arc::default();
+        sinks
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), SessionSink::Replay(Arc::clone(&replay_sink)));
+
+        let count = UPDATE_CHANNEL_CAPACITY + 50;
+        for index in 0..count {
+            let notification = SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::ToolCall(ToolCall::new(format!("tc-{index}"), "tool".to_owned())),
+            );
+            route_update(&sinks, notification);
+        }
+
+        let replay = replay_sink.take().unwrap();
+        assert_eq!(replay.items.len(), count);
+    }
+
+    #[tokio::test]
+    async fn replay_sink_latches_first_error_and_notifies() {
+        use agent_client_protocol::v1::schema::ContentChunk;
+
+        let replay_sink = Arc::new(ReplaySink::new());
+        let notified = replay_sink.failed.notified();
+        tokio::pin!(notified);
+
+        let oversized = SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(
+            "x".repeat(MAX_REPLAYED_BYTES + 1),
+        )));
+        replay_sink.record(&oversized);
+        // Subsequent updates must not overwrite the latched error.
+        let small = SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("ok")));
+        replay_sink.record(&small);
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("replay failure should notify waiter");
+        assert!(matches!(
+            replay_sink.take(),
+            Err(HarnessError::ReplayTooLarge)
+        ));
     }
 }

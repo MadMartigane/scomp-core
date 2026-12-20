@@ -14,11 +14,16 @@ use wasm_bindgen_cli_support::Bindgen;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "usage: cargo xtask <dist|check-ui>";
+const USAGE: &str = "usage: cargo xtask <dist|ui|check-ui>";
 const UI_PACKAGE: &str = "scomp-admin-ui";
 const UI_WASM_NAME: &str = "scomp_admin_ui";
-pub(crate) const UI_STATIC_FILES: [&str; 4] =
-    ["index.html", "bootstrap.js", "style.css", "favicon.svg"];
+pub(crate) const UI_STATIC_FILES: [&str; 5] = [
+    "index.html",
+    "bootstrap.js",
+    "style.css",
+    "favicon.svg",
+    "help.svg",
+];
 const BINARY_NAME: &str = "scomp-core";
 const WASM_OPT_FLAGS: [&str; 7] = [
     "-Oz",
@@ -34,6 +39,7 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let result = match arguments.as_slice() {
         [cmd] if cmd == "dist" => dist(),
+        [cmd] if cmd == "ui" => ui(),
         [cmd] if cmd == "check-ui" => check_ui(),
         _ => {
             eprintln!("{USAGE}");
@@ -71,26 +77,30 @@ fn step(description: &str) {
     eprintln!("xtask: {description}");
 }
 
-fn dist() -> Result<()> {
+fn ui() -> Result<()> {
     let root = workspace_root()?;
-    step("verify admin UI guardrails");
-    ui_guard::check_workspace(&root, &UI_STATIC_FILES)
-        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target"));
+    build_ui(&root, &cargo, &target_dir)
+}
+
+fn build_ui(root: &Path, cargo: &OsString, target_dir: &Path) -> Result<()> {
+    step("verify admin UI guardrails");
+    ui_guard::check_workspace(root, &UI_STATIC_FILES)
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
     let ui_dist = root.join("target/admin-ui-dist");
 
     step("build the admin UI wasm module");
     run_checked(
-        Command::new(&cargo)
+        Command::new(cargo)
             .args(["build", "--package", UI_PACKAGE])
             .args(["--target", "wasm32-unknown-unknown", "--release"]),
     )?;
 
     step("generate the wasm-bindgen glue");
-    generate_bindings(&target_dir, &ui_dist)?;
+    generate_bindings(target_dir, &ui_dist)?;
 
     step("copy the static UI files");
     let static_dir = root.join("crates/admin-ui/static");
@@ -100,6 +110,16 @@ fn dist() -> Result<()> {
 
     step("optimize the wasm module");
     optimize_wasm(&ui_dist.join(format!("{UI_WASM_NAME}_bg.wasm")))?;
+    Ok(())
+}
+
+fn dist() -> Result<()> {
+    let root = workspace_root()?;
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let target_dir = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    build_ui(&root, &cargo, &target_dir)?;
 
     step("build the server binary");
     run_checked(Command::new(&cargo).args([

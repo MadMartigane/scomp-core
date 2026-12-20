@@ -355,6 +355,7 @@ mod tests {
 
     const VALID_BASE_RULES: &str = r"
   #app { color: var(--color-text-primary); }
+  .field-help-toggle { min-width: 44px; min-height: 44px; }
   :focus-visible { outline: 2px solid var(--color-accent-neon); }
   @media (prefers-reduced-motion: reduce) { * { transition: none; } }
   @media (min-width: 48rem) { .grid { display: grid; } }
@@ -455,6 +456,23 @@ pub fn render() {
         if let Err(err) = check_workspace(&root, &crate::UI_STATIC_FILES) {
             panic!("expected workspace to pass UI guardrails, got:\n{err}");
         }
+    }
+
+    #[test]
+    fn rejects_small_field_help_touch_target() {
+        let ws = TempWorkspace::new("small-help-target");
+        seed_valid_workspace(&ws);
+        let css = style_css(&valid_base_css(""))
+            .replacen("min-width: 44px", "min-width: 24px", 1)
+            .replacen("min-height: 44px", "min-height: 24px", 1);
+        ws.write("crates/admin-ui/static/style.css", &css);
+
+        let err = check_workspace(&ws.path, &crate::UI_STATIC_FILES).unwrap_err();
+        assert!(
+            err.contains(".field-help-toggle must define min-width: 44px")
+                && err.contains(".field-help-toggle must define min-height: 44px"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

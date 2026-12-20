@@ -13,14 +13,15 @@ use tokio::sync::Mutex;
 
 use crate::mcp_client::{HTTP_CLIENT_TIMEOUT, build_http_client, map_http_err};
 use crate::model::{
-    InspectResponse, SandboxOptions, SandboxStatus, TokenActionResponse, WorkbenchConfig,
-    WorkbenchError,
+    ConversationHistoryResponse, InspectResponse, SandboxOptions, SandboxStatus,
+    TokenActionResponse, WorkbenchConfig, WorkbenchError,
 };
 
 /// Default configuration filename searched in the working directory.
 pub const DEFAULT_CONFIG_FILE: &str = "scomp.toml";
 
 const DEFAULT_TOKEN_NAME: &str = "workbench-dev";
+const HISTORY_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const SANDBOX_DB_NAME: &str = "scomp.db";
 const SANDBOX_CONFIG_NAME: &str = DEFAULT_CONFIG_FILE;
 const SANDBOX_WORKDIR_NAME: &str = "assistant";
@@ -418,7 +419,7 @@ impl SandboxManager {
         T: FnOnce(&Path) -> Result<(ApiToken, String), WorkbenchError>,
     {
         let _lifecycle = self.lifecycle.lock().await;
-        let toml_text = render_sandbox_toml(fake_agent_bin, &options)?;
+        let toml_text = render_sandbox_toml(&options)?;
 
         self.take_and_shutdown().await;
 
@@ -432,7 +433,8 @@ impl SandboxManager {
 
         let config_path = dir.path().join(SANDBOX_CONFIG_NAME);
         let db_path = dir.path().join(SANDBOX_DB_NAME);
-        std::fs::write(&config_path, toml_text)?;
+        std::fs::write(&config_path, &toml_text)?;
+        seed_sandbox_harness(&db_path, fake_agent_bin, &options)?;
 
         let config = config::load(Some(&config_path), &|_| None).map_err(map_config_err)?;
         let running = serve(config).await.map_err(map_run_err)?;
@@ -483,13 +485,10 @@ impl SandboxManager {
         let _lifecycle = self.lifecycle.lock().await;
         let (mut active, rendered_toml) = {
             let mut guard = self.state.lock().await;
-            let active_ref = guard
-                .as_ref()
-                .ok_or_else(|| WorkbenchError::Sandbox("sandbox is not running".to_owned()))?;
-            let rendered_toml = new_options
-                .as_ref()
-                .map(|options| render_sandbox_toml(&active_ref.fake_agent_bin, options))
-                .transpose()?;
+            if guard.as_ref().is_none() {
+                return Err(WorkbenchError::Sandbox("sandbox is not running".to_owned()));
+            }
+            let rendered_toml = new_options.as_ref().map(render_sandbox_toml).transpose()?;
             let active = guard
                 .take()
                 .ok_or_else(|| WorkbenchError::Sandbox("sandbox is not running".to_owned()))?;
@@ -501,7 +500,8 @@ impl SandboxManager {
         }
 
         if let (Some(options), Some(toml_text)) = (new_options, rendered_toml) {
-            std::fs::write(&active.config_path, toml_text)?;
+            std::fs::write(&active.config_path, &toml_text)?;
+            seed_sandbox_harness(&active.db_path, &active.fake_agent_bin, &options)?;
             active.options = options;
         }
 
@@ -571,27 +571,16 @@ impl SandboxManager {
     }
 }
 
-/// Renders a `scomp.toml` configuration file for the managed `fake-acp-agent` sandbox.
-pub fn render_sandbox_toml(
-    fake_agent_bin: &Path,
-    options: &SandboxOptions,
-) -> Result<String, WorkbenchError> {
+/// Renders a minimal cold-bootstrap `scomp.toml` configuration file for the managed sandbox.
+pub fn render_sandbox_toml(options: &SandboxOptions) -> Result<String, WorkbenchError> {
     if options.turn_timeout_secs < 1 {
         return Err(WorkbenchError::InvalidInput(
             "turn_timeout_secs must be at least 1".to_owned(),
         ));
     }
 
-    let command_literal = toml_string_literal(&fake_agent_bin.to_string_lossy())?;
-    let args_line = if options.load_only {
-        "args = [\"--load-only\"]"
-    } else {
-        "args = []"
-    };
-
     Ok(format!(
-        "database = \"{SANDBOX_DB_NAME}\"\n\
-         default_harness = \"fake\"\n\n\
+        "database = \"{SANDBOX_DB_NAME}\"\n\n\
          [assistant]\n\
          workdir = \"{SANDBOX_WORKDIR_NAME}\"\n\
          turn_timeout_secs = {timeout}\n\
@@ -599,18 +588,56 @@ pub fn render_sandbox_toml(
          [http]\n\
          bind = \"127.0.0.1:0\"\n\n\
          [admin]\n\
-         bind = \"127.0.0.1:0\"\n\n\
-         [harnesses.fake]\n\
-         command = {command_literal}\n\
-         {args_line}\n",
+         bind = \"127.0.0.1:0\"\n",
         timeout = options.turn_timeout_secs,
         permission = options.permission_default.as_str(),
     ))
 }
 
-fn toml_string_literal(value: &str) -> Result<String, WorkbenchError> {
-    serde_json::to_string(value)
-        .map_err(|err| WorkbenchError::Config(format!("failed to encode string literal: {err}")))
+pub fn seed_sandbox_harness(
+    db_path: &Path,
+    fake_agent_bin: &Path,
+    options: &SandboxOptions,
+) -> Result<(), WorkbenchError> {
+    let store = Store::open(db_path).map_err(map_store_err)?;
+    let args = if options.load_only {
+        vec!["--load-only".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let input = scomp_storage::HarnessInput {
+        command: fake_agent_bin.to_string_lossy().into_owned(),
+        args,
+        env: std::collections::BTreeMap::new(),
+        model: None,
+        enabled: true,
+        workdir: None,
+        turn_timeout_secs: None,
+        permission_default: None,
+        capabilities: scomp_storage::HarnessCapabilities::default(),
+        health_check: scomp_storage::HarnessHealthCheck::default(),
+    };
+    if store.harness_get("fake").map_err(map_store_err)?.is_some() {
+        store
+            .harness_update("fake", &input)
+            .map_err(map_store_err)?;
+    } else {
+        store
+            .harness_create("fake", &input)
+            .map_err(map_store_err)?;
+    }
+    let mut cfg = store.router_config_get().map_err(map_store_err)?;
+    cfg.default_harness = Some("fake".to_owned());
+    store
+        .router_config_update(&scomp_storage::RouterConfigInput {
+            strategy: cfg.strategy,
+            default_harness: cfg.default_harness,
+            allow_conversation_reroute: cfg.allow_conversation_reroute,
+            classifier: cfg.classifier,
+            audit: cfg.audit,
+        })
+        .map_err(map_store_err)?;
+    Ok(())
 }
 
 /// Inspects a SQLite database file directly using [`scomp_storage::Store`].
@@ -709,14 +736,11 @@ pub async fn inspect_admin_api(
     inspect_admin_api_with_timeout(admin_url, password, HTTP_CLIENT_TIMEOUT).await
 }
 
-async fn inspect_admin_api_with_timeout(
-    admin_url: &str,
+async fn admin_login_cookie(
+    client: &reqwest::Client,
+    base: &str,
     password: &str,
-    timeout: Duration,
-) -> Result<InspectResponse, WorkbenchError> {
-    let base = admin_url.trim_end_matches('/');
-    let client = build_http_client(timeout)?;
-
+) -> Result<String, WorkbenchError> {
     let login_body = serde_json::to_vec(&serde_json::json!({ "password": password }))
         .map_err(|err| WorkbenchError::Http(format!("failed to encode login payload: {err}")))?;
     let login_resp = client
@@ -734,9 +758,19 @@ async fn inspect_admin_api_with_timeout(
         )));
     }
 
-    let cookie = extract_session_cookie(login_resp.headers()).ok_or_else(|| {
+    extract_session_cookie(login_resp.headers()).ok_or_else(|| {
         WorkbenchError::Http("admin login response did not include a session cookie".to_owned())
-    })?;
+    })
+}
+
+async fn inspect_admin_api_with_timeout(
+    admin_url: &str,
+    password: &str,
+    timeout: Duration,
+) -> Result<InspectResponse, WorkbenchError> {
+    let base = admin_url.trim_end_matches('/');
+    let client = build_http_client(timeout)?;
+    let cookie = admin_login_cookie(&client, base, password).await?;
 
     let memory_raw: Vec<AdminMemoryEntry> =
         fetch_admin_json(&client, &format!("{base}/api/memory"), &cookie).await?;
@@ -751,6 +785,88 @@ async fn inspect_admin_api_with_timeout(
         conversations: conversations_raw.into_iter().map(Into::into).collect(),
         tokens: tokens_raw.into_iter().map(Into::into).collect(),
     })
+}
+
+/// Validates that a `conversation_id` contains only `[A-Za-z0-9_-]` and is 1..=128 bytes.
+///
+/// # Errors
+///
+/// Returns [`WorkbenchError::InvalidInput`] if empty, longer than 128 bytes, or containing any
+/// disallowed byte.
+pub fn validate_conversation_id(raw: &str) -> Result<&str, WorkbenchError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(WorkbenchError::InvalidInput(
+            "conversation_id must be between 1 and 128 characters".to_owned(),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WorkbenchError::InvalidInput(
+            "conversation_id may only contain ASCII letters, digits, underscores, and hyphens"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn mcp_base_url(mcp_url: &str) -> &str {
+    let trimmed = mcp_url.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/mcp")
+        .map_or(trimmed, |base| base.trim_end_matches('/'))
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+/// Fetches replayed conversation history from the MCP HTTP server via
+/// `GET /conversations/{id}/history` using a Bearer API token.
+pub async fn load_conversation_history(
+    mcp_url: &str,
+    bearer_token: &str,
+    conversation_id: &str,
+) -> Result<ConversationHistoryResponse, WorkbenchError> {
+    let conv_id = validate_conversation_id(conversation_id)?;
+    let token = bearer_token.trim();
+    if token.is_empty() {
+        return Err(WorkbenchError::InvalidInput(
+            "bearer_token must not be empty".to_owned(),
+        ));
+    }
+    let base = mcp_base_url(mcp_url);
+    let url = format!("{base}/conversations/{conv_id}/history");
+    let client = build_http_client(HISTORY_LOAD_TIMEOUT)?;
+
+    let response = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| map_http_err(&format!("MCP GET {url}"), err))?;
+
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| map_http_err(&format!("reading {url} body"), err))?;
+
+    if !status.is_success() {
+        let message = serde_json::from_slice::<ErrorBody>(&bytes)
+            .map(|body| body.error)
+            .unwrap_or_else(|_| format!("MCP GET {url} returned status {status}"));
+        return Err(WorkbenchError::Upstream {
+            status: status.as_u16(),
+            message,
+        });
+    }
+
+    serde_json::from_slice(&bytes)
+        .map_err(|err| WorkbenchError::Http(format!("failed decoding {url} JSON: {err}")))
 }
 
 fn extract_session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -838,18 +954,14 @@ mod tests {
             turn_timeout_secs: 15,
             load_only: true,
         };
-        let toml = render_sandbox_toml(Path::new("/tmp/bin/fake-acp-agent"), &opts)?;
+        let toml = render_sandbox_toml(&opts)?;
         assert!(toml.contains("database = \"scomp.db\""));
-        assert!(toml.contains("default_harness = \"fake\""));
         assert!(toml.contains("turn_timeout_secs = 15"));
         assert!(toml.contains("permission_default = \"allow\""));
-        assert!(toml.contains("command = \"/tmp/bin/fake-acp-agent\""));
-        assert!(toml.contains("args = [\"--load-only\"]"));
+        assert!(!toml.contains("default_harness"));
+        assert!(!toml.contains("[harnesses"));
 
-        let default_toml = render_sandbox_toml(
-            Path::new("/tmp/bin/fake-acp-agent"),
-            &SandboxOptions::default(),
-        )?;
+        let default_toml = render_sandbox_toml(&SandboxOptions::default())?;
         assert!(default_toml.contains("permission_default = \"reject\""));
         Ok(())
     }
@@ -860,7 +972,7 @@ mod tests {
             turn_timeout_secs: 0,
             ..SandboxOptions::default()
         };
-        assert!(render_sandbox_toml(Path::new("fake"), &zero_timeout).is_err());
+        assert!(render_sandbox_toml(&zero_timeout).is_err());
     }
 
     #[test]
@@ -1408,7 +1520,8 @@ mod tests {
         let store = Store::open_in_memory()?;
         let (active_tok, revoked_tok) = seed_test_store(&store)?;
         let hash = scomp_admin_api::hash_password("good-secret")?;
-        let admin_state = scomp_admin_api::AdminState::new(store, Some(hash))?;
+        let admin_state =
+            scomp_admin_api::AdminState::new(store, Some(hash), std::env::temp_dir())?;
         let server = spawn_test_server(scomp_admin_api::router(admin_state)).await?;
 
         // Valid login + full JSON decoding (trailing slash also trimmed).
@@ -1447,7 +1560,8 @@ mod tests {
         }
 
         // Unconfigured password -> 503 Service Unavailable.
-        let unconfigured_state = scomp_admin_api::AdminState::new(Store::open_in_memory()?, None)?;
+        let unconfigured_state =
+            scomp_admin_api::AdminState::new(Store::open_in_memory()?, None, std::env::temp_dir())?;
         let unconfigured_server =
             spawn_test_server(scomp_admin_api::router(unconfigured_state)).await?;
         let unconfigured_res =
@@ -1756,6 +1870,170 @@ mod tests {
             resolve_external_admin_url_with_env(None, None, None, &env_missing),
             Err(WorkbenchError::Config(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_base_url_strips_trailing_slash_and_mcp_segment() {
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787/mcp"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787/mcp/"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787/mcp///"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787/"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            mcp_base_url("  http://127.0.0.1:8787/mcp/  "),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787/sub/mcp"),
+            "http://127.0.0.1:8787/sub"
+        );
+        assert_eq!(
+            mcp_base_url("http://127.0.0.1:8787/not-mcp"),
+            "http://127.0.0.1:8787/not-mcp"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_conversation_history_sends_bearer_strips_mcp_and_refuses_redirects() -> TestResult
+    {
+        use axum::extract::Path as AxumPath;
+        use axum::http::HeaderMap as AxumHeaderMap;
+        use axum::http::header::AUTHORIZATION;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_handler = Arc::clone(&target_hits);
+        let target_server = spawn_test_server(Router::new().fallback(any(move || {
+            let hits = Arc::clone(&target_hits_handler);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "{}")
+            }
+        })))
+        .await?;
+        let redirect_loc = format!("http://{}/stolen", target_server.addr);
+
+        let mcp_server = spawn_test_server(Router::new().route(
+            "/conversations/{id}/history",
+            get(
+                move |AxumPath(id): AxumPath<String>, headers: AxumHeaderMap| {
+                    let redirect_loc = redirect_loc.clone();
+                    async move {
+                        let auth = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+                        if auth != Some("Bearer valid-token") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                AxumHeaderMap::new(),
+                                r#"{"error":"unauthorized"}"#.to_owned(),
+                            );
+                        }
+                        match id.as_str() {
+                            "conv-ok" => (
+                                StatusCode::OK,
+                                AxumHeaderMap::new(),
+                                serde_json::json!({
+                                    "conversation_id": "conv-ok",
+                                    "harness": "fake",
+                                    "session_id": "sess-1",
+                                    "items": [
+                                        {"kind": "message", "role": "user", "text": "hello"},
+                                        {"kind": "message", "role": "assistant", "text": "echo: hello"}
+                                    ]
+                                })
+                                .to_string(),
+                            ),
+                            "conv-err" => (
+                                StatusCode::NOT_IMPLEMENTED,
+                                AxumHeaderMap::new(),
+                                r#"{"error":"harness does not support session/load"}"#.to_owned(),
+                            ),
+                            "conv-redir" => {
+                                let mut out = AxumHeaderMap::new();
+                                if let Ok(value) = axum::http::HeaderValue::from_str(&redirect_loc)
+                                {
+                                    out.insert(LOCATION, value);
+                                }
+                                (StatusCode::FOUND, out, String::new())
+                            }
+                            _ => (
+                                StatusCode::NOT_FOUND,
+                                AxumHeaderMap::new(),
+                                r#"{"error":"conversation not found"}"#.to_owned(),
+                            ),
+                        }
+                    }
+                },
+            ),
+        ))
+        .await?;
+
+        // Both .../mcp and .../mcp/ strip cleanly and send Bearer token.
+        for suffix in ["/mcp", "/mcp/"] {
+            let url = format!("http://{}{suffix}", mcp_server.addr);
+            let history = load_conversation_history(&url, "valid-token", "conv-ok").await?;
+            assert_eq!(history.conversation_id, "conv-ok");
+            assert_eq!(history.harness, "fake");
+            assert_eq!(history.session_id, "sess-1");
+            assert_eq!(history.items.len(), 2);
+        }
+
+        // Empty/whitespace bearer token is rejected with InvalidInput.
+        let empty_err =
+            load_conversation_history(&format!("http://{}/mcp", mcp_server.addr), "   ", "conv-ok")
+                .await;
+        assert!(matches!(empty_err, Err(WorkbenchError::InvalidInput(_))));
+
+        // Non-2xx JSON {"error": ...} maps to WorkbenchError::Upstream.
+        let upstream_err = load_conversation_history(
+            &format!("http://{}/mcp", mcp_server.addr),
+            "valid-token",
+            "conv-err",
+        )
+        .await;
+        match upstream_err {
+            Err(WorkbenchError::Upstream { status, message }) => {
+                assert_eq!(status, 501);
+                assert!(message.contains("session/load"), "unexpected: {message}");
+            }
+            other => {
+                return Err(
+                    format!("expected WorkbenchError::Upstream(501), got {other:?}").into(),
+                );
+            }
+        }
+
+        // 302 redirect is refused and redirect target is never contacted.
+        let redir_err = load_conversation_history(
+            &format!("http://{}/mcp", mcp_server.addr),
+            "valid-token",
+            "conv-redir",
+        )
+        .await;
+        match redir_err {
+            Err(WorkbenchError::Upstream { status, .. }) => assert_eq!(status, 302),
+            other => {
+                return Err(
+                    format!("expected WorkbenchError::Upstream(302), got {other:?}").into(),
+                );
+            }
+        }
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
         Ok(())
     }
 }

@@ -138,7 +138,7 @@ impl rmcp::ServerHandler for AssistantServer {}
 
 #[cfg(test)]
 mod tests {
-    use scomp_acp_bridge::{BoxFuture, HarnessError, Progress, TurnOutcome};
+    use scomp_acp_bridge::{BoxFuture, HarnessError, LoadedSession, Progress, TurnOutcome};
     use tokio::sync::mpsc::UnboundedSender;
 
     use super::*;
@@ -154,6 +154,13 @@ mod tests {
             _progress: UnboundedSender<Progress>,
         ) -> BoxFuture<'a, Result<TurnOutcome, HarnessError>> {
             Box::pin(async { Err(HarnessError::Refused) })
+        }
+
+        fn load_session<'a>(
+            &'a self,
+            _session_id: String,
+        ) -> BoxFuture<'a, Result<LoadedSession, HarnessError>> {
+            Box::pin(async { Err(HarnessError::LoadUnsupported) })
         }
 
         fn shutdown(&self) -> BoxFuture<'_, ()> {

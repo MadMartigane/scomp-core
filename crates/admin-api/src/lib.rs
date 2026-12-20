@@ -3,10 +3,12 @@
 
 mod assets;
 mod auth;
+pub mod history;
 mod router_routes;
 mod routes;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -15,13 +17,19 @@ use argon2::password_hash::PasswordHasher;
 use argon2::password_hash::phc::PasswordHash;
 use scomp_storage::Store;
 
-/// Errors raised while preparing the admin password.
+pub use scomp_acp_bridge::{
+    DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
+};
+
+/// Errors raised while preparing the admin state or password.
 #[derive(Debug, thiserror::Error)]
 pub enum AdminError {
     #[error("password hashing failed: {0}")]
     Hash(String),
     #[error("admin.password_hash is not a valid Argon2 PHC string: {0}")]
     InvalidHash(String),
+    #[error("invalid assistant workdir: {0}")]
+    InvalidWorkdir(String),
 }
 
 /// Shared state of the admin API; cheap to clone.
@@ -30,19 +38,47 @@ pub struct AdminState {
     store: Store,
     password_hash: Option<Arc<str>>,
     sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    base_workdir: Arc<PathBuf>,
+    harness: Option<(Arc<str>, Arc<dyn scomp_acp_bridge::Harness>)>,
 }
 
 impl AdminState {
-    /// Builds the state; a configured hash must be a valid PHC string.
-    pub fn new(store: Store, password_hash: Option<String>) -> Result<AdminState, AdminError> {
+    /// Builds the state; a configured hash must be a valid PHC string and `base_workdir` must be an existing directory.
+    pub fn new(
+        store: Store,
+        password_hash: Option<String>,
+        base_workdir: PathBuf,
+    ) -> Result<AdminState, AdminError> {
         if let Some(hash) = &password_hash {
             PasswordHash::new(hash).map_err(|error| AdminError::InvalidHash(error.to_string()))?;
+        }
+        let canonical_workdir = std::fs::canonicalize(&base_workdir).map_err(|error| {
+            AdminError::InvalidWorkdir(format!("{}: {error}", base_workdir.display()))
+        })?;
+        if !canonical_workdir.is_dir() {
+            return Err(AdminError::InvalidWorkdir(format!(
+                "{} is not a directory",
+                canonical_workdir.display()
+            )));
         }
         Ok(AdminState {
             store,
             password_hash: password_hash.map(Arc::from),
             sessions: Arc::default(),
+            base_workdir: Arc::new(canonical_workdir),
+            harness: None,
         })
+    }
+
+    /// Attaches the active ACP harness so conversation history can be replayed via `session/load`.
+    #[must_use]
+    pub fn with_harness(
+        mut self,
+        harness_name: Arc<str>,
+        harness: Arc<dyn scomp_acp_bridge::Harness>,
+    ) -> Self {
+        self.harness = Some((harness_name, harness));
+        self
     }
 }
 
@@ -59,4 +95,27 @@ pub fn router(state: AdminState) -> axum::Router {
     axum::Router::new()
         .merge(routes::api(state))
         .merge(assets::router())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_state_rejects_missing_and_non_directory_workdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(matches!(
+            AdminState::new(store.clone(), None, missing),
+            Err(AdminError::InvalidWorkdir(_))
+        ));
+
+        let file = dir.path().join("regular-file");
+        std::fs::write(&file, b"hello").unwrap();
+        assert!(matches!(
+            AdminState::new(store, None, file),
+            Err(AdminError::InvalidWorkdir(_))
+        ));
+    }
 }

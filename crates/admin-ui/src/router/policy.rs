@@ -12,7 +12,7 @@ use crate::{
 use super::parsers::{json_string_array, opt_trimmed, parse_err, parse_required_uint};
 use super::{
     clear_status, fieldset, set_status, status_banner, typed_checkbox_field, typed_input_field,
-    typed_labeled_select, typed_select_element, wrap_select_field,
+    typed_labeled_select, typed_select_element, wrap_group_field, wrap_select_field,
 };
 
 #[derive(Clone)]
@@ -170,6 +170,7 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
             ("default_only", "default_only"),
         ],
         true,
+        "How the router selects a harness: capability_first matches rules then capabilities, rules_only uses rules and default, default_only always uses the default harness.",
     )?;
     let default_harness_select = typed_select_element("policy-default-harness", &[("", "(none)")])?;
     let default_harness_field = wrap_select_field(
@@ -177,16 +178,17 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
         "Default harness",
         &default_harness_select,
         false,
+        "Fallback enabled harness used when no routing rule or capability match applies, or when strategy is default_only.",
     )?;
 
-    let reroute_wrap = element_with_class("div", "field", None)?;
-    append(
-        &reroute_wrap,
-        &element_with_class("span", "field-label", Some("Conversation reroute"))?,
-    )?;
     let (reroute_checkbox, reroute_input) =
         typed_checkbox_field("policy-reroute", "Allow conversation reroute", false)?;
-    append(&reroute_wrap, &reroute_checkbox)?;
+    let reroute_wrap = wrap_group_field(
+        "policy-reroute",
+        "Conversation reroute",
+        &reroute_checkbox,
+        "When enabled, subsequent turns in an existing conversation may switch to a different harness instead of staying pinned to the initial one.",
+    )?;
 
     append(&core_grid, &strategy_field)?;
     append(&core_grid, &default_harness_field)?;
@@ -203,13 +205,24 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
             ("composite", "composite"),
         ],
         true,
+        "Classifier backend that tags incoming requests: rules uses local rules, external_http calls an HTTP endpoint, composite combines both.",
     )?;
-    let (cls_timeout_field, cls_timeout_input) =
-        typed_input_field("policy-classifier-timeout", "number", "Timeout (ms)", true)?;
+    let (cls_timeout_field, cls_timeout_input) = typed_input_field(
+        "policy-classifier-timeout",
+        "number",
+        "Timeout (ms)",
+        true,
+        "Maximum time in milliseconds to wait for the request classifier before falling back.",
+    )?;
     cls_timeout_input.set_attribute("min", "1")?;
     cls_timeout_input.set_attribute("value", "500")?;
-    let (cls_endpoint_field, cls_endpoint_input) =
-        typed_input_field("policy-classifier-endpoint", "text", "Endpoint", false)?;
+    let (cls_endpoint_field, cls_endpoint_input) = typed_input_field(
+        "policy-classifier-endpoint",
+        "text",
+        "Endpoint",
+        false,
+        "HTTP(S) URL of the external classification service; required when Kind is external_http or composite.",
+    )?;
     cls_endpoint_input.set_attribute("placeholder", "https://classifier.internal/classify")?;
     append(&cls_grid, &cls_kind_field)?;
     append(&cls_grid, &cls_timeout_field)?;
@@ -217,8 +230,13 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
     append(&form_el, &cls_fieldset)?;
 
     let (audit_fieldset, audit_grid) = fieldset("Audit")?;
-    let (cap_field, cap_input) =
-        typed_input_field("policy-audit-capacity", "number", "Channel capacity", true)?;
+    let (cap_field, cap_input) = typed_input_field(
+        "policy-audit-capacity",
+        "number",
+        "Channel capacity",
+        true,
+        "Maximum number of audit events buffered in memory before the drop policy activates.",
+    )?;
     cap_input.set_attribute("min", "1")?;
     cap_input.set_attribute("value", "1024")?;
     let (drop_field, drop_select) = typed_labeled_select(
@@ -229,17 +247,24 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
             ("block_with_timeout", "block_with_timeout"),
         ],
         true,
+        "Backpressure behavior when the audit buffer is full: drop_newest discards new events immediately, block_with_timeout waits up to the block timeout.",
     )?;
     let (block_field, block_input) = typed_input_field(
         "policy-audit-block-timeout",
         "number",
         "Block timeout (ms)",
         true,
+        "Maximum milliseconds to wait for audit buffer space when Drop policy is block_with_timeout.",
     )?;
     block_input.set_attribute("min", "1")?;
     block_input.set_attribute("value", "50")?;
-    let (batch_field, batch_input) =
-        typed_input_field("policy-audit-batch-size", "number", "Batch size", true)?;
+    let (batch_field, batch_input) = typed_input_field(
+        "policy-audit-batch-size",
+        "number",
+        "Batch size",
+        true,
+        "Number of buffered audit events grouped into a single write batch for batched sinks such as sqlite_batch.",
+    )?;
     batch_input.set_attribute("min", "1")?;
     batch_input.set_attribute("value", "64")?;
     let (flush_field, flush_input) = typed_input_field(
@@ -247,15 +272,11 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
         "number",
         "Flush interval (ms)",
         true,
+        "Maximum milliseconds between periodic flushes of partially filled audit batches.",
     )?;
     flush_input.set_attribute("min", "1")?;
     flush_input.set_attribute("value", "500")?;
 
-    let sinks_wrap = element_with_class("div", "field", None)?;
-    append(
-        &sinks_wrap,
-        &element_with_class("span", "field-label", Some("Sinks"))?,
-    )?;
     let sinks_group = element_with_class("div", "checkbox-group", None)?;
     let (tracing_box, tracing_input) =
         typed_checkbox_field("policy-sink-tracing", "tracing_json", true)?;
@@ -263,7 +284,12 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
         typed_checkbox_field("policy-sink-sqlite", "sqlite_batch", false)?;
     append(&sinks_group, &tracing_box)?;
     append(&sinks_group, &sqlite_box)?;
-    append(&sinks_wrap, &sinks_group)?;
+    let sinks_wrap = wrap_group_field(
+        "policy-sinks",
+        "Sinks",
+        &sinks_group,
+        "Output destinations for routing audit events: tracing_json logs structured JSON and sqlite_batch persists rows to SQLite (at least one required).",
+    )?;
 
     append(&audit_grid, &cap_field)?;
     append(&audit_grid, &drop_field)?;

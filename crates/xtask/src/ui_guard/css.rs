@@ -86,6 +86,80 @@ pub(super) fn check_style_css(root: &Path, violations: &mut Vec<String>) {
                 .to_owned(),
         );
     }
+
+    check_field_help_touch_target(&css, violations);
+}
+
+fn find_field_help_toggle_rule(css: &str) -> Result<Option<(usize, usize)>, &'static str> {
+    const SELECTOR: &str = ".field-help-toggle";
+    let bytes = css.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted(bytes, i);
+            continue;
+        }
+        if bytes[i..].starts_with(SELECTOR.as_bytes()) {
+            let prev_ok = i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'
+                );
+            let after = i + SELECTOR.len();
+            let next_ok = bytes
+                .get(after)
+                .is_some_and(|ch| ch.is_ascii_whitespace() || *ch == b',' || *ch == b'{');
+            if prev_ok && next_ok {
+                let Some(open) = css[after..].find('{').map(|offset| after + offset) else {
+                    return Err(
+                        "crates/admin-ui/static/style.css has an invalid .field-help-toggle rule",
+                    );
+                };
+                let Some(end) = find_matching_brace(css, open) else {
+                    return Err(
+                        "crates/admin-ui/static/style.css has an unbalanced .field-help-toggle rule",
+                    );
+                };
+                return Ok(Some((open, end)));
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+
+    Ok(None)
+}
+
+fn check_field_help_touch_target(css: &str, violations: &mut Vec<String>) {
+    let (open, end) = match find_field_help_toggle_rule(css) {
+        Ok(Some(range)) => range,
+        Ok(None) => {
+            violations
+                .push("crates/admin-ui/static/style.css is missing .field-help-toggle".to_owned());
+            return;
+        }
+        Err(message) => {
+            violations.push(message.to_owned());
+            return;
+        }
+    };
+    let rule = &css[open + 1..end];
+    let mut declarations = BTreeMap::new();
+    for segment in rule.split(';') {
+        if let Some((prop, value)) = segment.split_once(':') {
+            declarations.insert(prop.trim(), value.trim());
+        }
+    }
+    for property in ["min-width", "min-height"] {
+        if declarations.get(property) != Some(&"44px") {
+            violations.push(format!(
+                "crates/admin-ui/static/style.css .field-help-toggle must define {property}: 44px"
+            ));
+        }
+    }
 }
 
 /// Scans past a quoted literal starting at `start` (`"` or `'`), honoring `\` escapes.
@@ -423,5 +497,48 @@ mod tests {
     fn find_matching_brace_ignores_braces_in_quotes() {
         let css = "{ content: \"}\"; .inner { color: var(--a); } }";
         assert_eq!(find_matching_brace(css, 0), Some(css.len() - 1));
+    }
+
+    #[test]
+    fn check_field_help_touch_target_accepts_whitespace_variations() {
+        let mut violations = Vec::new();
+        check_field_help_touch_target(
+            ".field-help-toggle { min-width:44px; min-height : 44px; }",
+            &mut violations,
+        );
+        assert!(violations.is_empty(), "unexpected: {violations:?}");
+    }
+
+    #[test]
+    fn check_field_help_touch_target_skips_pseudo_prefix_and_quoted_matches() {
+        let mut violations = Vec::new();
+        let css = r#"
+            .note::before { content: ".field-help-toggle { }"; }
+            .field-help-toggle-icon { width: 12px; }
+            .field-help-toggle:hover { color: var(--c); }
+            .field-help-toggle { min-width: 44px; min-height: 44px; }
+        "#;
+        check_field_help_touch_target(css, &mut violations);
+        assert!(violations.is_empty(), "unexpected: {violations:?}");
+    }
+
+    #[test]
+    fn check_field_help_touch_target_reports_missing_rule() {
+        let mut violations = Vec::new();
+        let css = ".field-help-toggle:hover { min-width: 44px; min-height: 44px; }";
+        check_field_help_touch_target(css, &mut violations);
+        assert_eq!(
+            violations,
+            vec!["crates/admin-ui/static/style.css is missing .field-help-toggle"]
+        );
+    }
+
+    #[test]
+    fn check_field_help_touch_target_handles_multibyte_utf8_outside_quotes() {
+        let mut violations = Vec::new();
+        let css =
+            ".café { color: var(--c); } .field-help-toggle { min-width: 44px; min-height: 44px; }";
+        check_field_help_touch_target(css, &mut violations);
+        assert!(violations.is_empty(), "unexpected: {violations:?}");
     }
 }

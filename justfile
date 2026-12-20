@@ -16,12 +16,13 @@ require-init:
         exit 1; \
     fi
 
-# Build the embedded WASM UI if missing
+# Build the embedded WASM UI if missing or stale
 [private]
 ensure-ui:
-    @if [ ! -f target/admin-ui-dist/index.html ]; then \
-        echo "WASM UI missing — building via 'cargo xtask dist'..."; \
-        cargo xtask dist; \
+    @if [ ! -f target/admin-ui-dist/index.html ] || \
+        [ -n "$(find crates/admin-ui/src crates/admin-ui/static crates/admin-ui/Cargo.toml -type f -newer target/admin-ui-dist/index.html 2>/dev/null)" ]; then \
+        echo "WASM UI missing or stale — building via 'cargo xtask ui'..."; \
+        cargo xtask ui; \
     fi
 
 # Start the server in development mode (MCP HTTP + Admin UI)
@@ -49,6 +50,10 @@ check-ui:
 fmt:
     cargo fmt --all
 
+# Build only the embedded WASM Admin UI bundle
+ui:
+    cargo xtask ui
+
 # Build the standalone release binary with the embedded WASM UI
 dist:
     cargo xtask dist
@@ -56,8 +61,12 @@ dist:
 # Run lint, UI guardrails, and tests quickly
 check: lint check-ui test
 
-# Run all CI checks locally (lint + check-ui + test + dist)
-ci: lint check-ui test dist
+# Run all CI checks locally (lint + check-ui + deny + test + dist)
+ci: lint check-ui deny test dist
+
+# Check dependency advisories, licenses, bans, and sources
+deny:
+    cargo deny --locked check
 
 # Build the scomp-core and fake-acp-agent binaries required by the MCP Client Simulator
 [private]
