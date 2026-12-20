@@ -63,8 +63,9 @@ version:
     cargo xtask version
 
 # Bump the workspace version (major|minor|patch|X.Y.Z) and regenerate Cargo.lock
+[positional-arguments]
 bump TARGET:
-    cargo xtask bump {{TARGET}}
+    cargo xtask bump "$1"
 
 # Run lint, UI guardrails, and tests quickly
 check: lint check-ui test

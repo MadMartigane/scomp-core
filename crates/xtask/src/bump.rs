@@ -9,6 +9,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 /// Name of the root `Cargo.toml` section holding the centralized workspace version.
@@ -208,8 +209,11 @@ pub(crate) fn read_workspace_version(root: &Path) -> Result<Version, String> {
 /// Extracts and parses the `version` value of the `[workspace.package]` section of a
 /// root `Cargo.toml` content.
 pub(crate) fn parse_workspace_version(content: &str) -> Result<Version, String> {
-    let (_, line, start, end) = find_workspace_version_line(content)?;
-    Version::parse(&line[start..end])
+    let span = find_workspace_version_span(content)?;
+    let value = content
+        .get(span)
+        .ok_or_else(|| "invalid version span in Cargo.toml".to_owned())?;
+    Version::parse(value)
 }
 
 /// Rewrites the `version = "..."` line inside the `[workspace.package]` section of a
@@ -220,40 +224,78 @@ pub(crate) fn rewrite_workspace_version(
     content: &str,
     new_version: &Version,
 ) -> Result<String, String> {
-    let (line_index, _, start, end) = find_workspace_version_line(content)?;
-    let new_text = new_version.to_string();
-    let mut rewritten = String::with_capacity(content.len() + new_text.len());
-    for (index, line) in content.split_inclusive('\n').enumerate() {
-        if index == line_index {
-            rewritten.push_str(&line[..start]);
-            rewritten.push_str(&new_text);
-            rewritten.push_str(&line[end..]);
-        } else {
-            rewritten.push_str(line);
-        }
-    }
-    Ok(rewritten)
+    let span = find_workspace_version_span(content)?;
+    let prefix = content
+        .get(..span.start)
+        .ok_or_else(|| "invalid version span start in Cargo.toml".to_owned())?;
+    let suffix = content
+        .get(span.end..)
+        .ok_or_else(|| "invalid version span end in Cargo.toml".to_owned())?;
+    Ok(format!("{prefix}{new_version}{suffix}"))
 }
 
-/// Locates the single `version = "..."` line inside the `[workspace.package]` section.
-/// Returns its line index and the byte range of the version string within that line.
-fn find_workspace_version_line(content: &str) -> Result<(usize, &str, usize, usize), String> {
+enum SectionHeader<'a> {
+    Table(&'a str),
+    Array(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultilineString {
+    None,
+    Basic,
+    Literal,
+}
+
+/// Locates the byte span of the single `version = "..."` value inside the
+/// `[workspace.package]` section, skipping multiline strings and nested arrays/tables.
+fn find_workspace_version_span(content: &str) -> Result<Range<usize>, String> {
     let mut in_workspace_package = false;
-    let mut matches: Vec<(usize, &str, usize, usize)> = Vec::new();
-    for (line_index, line) in content.split_inclusive('\n').enumerate() {
-        if let Some(section) = section_name(line) {
-            in_workspace_package = section.trim() == WORKSPACE_PACKAGE_SECTION;
-            continue;
+    let mut multiline = MultilineString::None;
+    let mut nesting_depth: usize = 0;
+    let mut matches: Vec<Range<usize>> = Vec::new();
+    let mut offset: usize = 0;
+
+    for line in content.split_inclusive('\n') {
+        let line_offset = offset;
+        offset += line.len();
+
+        if multiline == MultilineString::None && nesting_depth == 0 {
+            if line.trim_start().starts_with('[') {
+                match section_header(line) {
+                    Some(SectionHeader::Table(name)) => {
+                        in_workspace_package = name.trim() == WORKSPACE_PACKAGE_SECTION;
+                        continue;
+                    }
+                    Some(SectionHeader::Array(name)) => {
+                        if name.trim() == WORKSPACE_PACKAGE_SECTION {
+                            return Err(format!(
+                                "expected table `[{WORKSPACE_PACKAGE_SECTION}]`, found array-of-tables `[[{WORKSPACE_PACKAGE_SECTION}]]`"
+                            ));
+                        }
+                        in_workspace_package = false;
+                        continue;
+                    }
+                    None => {
+                        return Err(format!(
+                            "invalid section header in Cargo.toml: {}",
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+            if in_workspace_package && let Some(rel) = parse_version_line(line)? {
+                matches.push((line_offset + rel.start)..(line_offset + rel.end));
+            }
         }
-        if in_workspace_package && let Some((start, end)) = version_value_range(line) {
-            matches.push((line_index, line, start, end));
-        }
+
+        scan_toml_state(line, &mut multiline, &mut nesting_depth);
     }
+
     match matches.as_slice() {
         [] => Err(format!(
             "no `version = \"...\"` line found in the `[{WORKSPACE_PACKAGE_SECTION}]` section of Cargo.toml"
         )),
-        [(line_index, line, start, end)] => Ok((*line_index, line, *start, *end)),
+        [span] => Ok(span.clone()),
         _ => Err(format!(
             "found {} `version = ...` lines in the `[{WORKSPACE_PACKAGE_SECTION}]` section of Cargo.toml; expected exactly one",
             matches.len()
@@ -261,57 +303,146 @@ fn find_workspace_version_line(content: &str) -> Result<(usize, &str, usize, usi
     }
 }
 
-/// Returns the table name of a `[section]` or `[[array-of-tables]]` header line, if
-/// `line` is one. Trailing comments after the closing bracket are ignored.
-fn section_name(line: &str) -> Option<&str> {
+/// Returns true if `rest` contains only whitespace or a `#` trailing comment.
+fn is_trailing_comment_or_ws(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+/// Parses a `[table]` or `[[array-of-tables]]` header line. Rejects trailing content
+/// other than whitespace and `#` comments after the closing bracket(s).
+fn section_header(line: &str) -> Option<SectionHeader<'_>> {
     let trimmed = line.trim_start();
     if let Some(rest) = trimmed.strip_prefix("[[") {
         let end = rest.find("]]")?;
-        Some(&rest[..end])
+        let name = rest.get(..end)?;
+        let trailing = rest.get(end + 2..)?;
+        is_trailing_comment_or_ws(trailing).then_some(SectionHeader::Array(name))
     } else {
         let rest = trimmed.strip_prefix('[')?;
         let end = rest.find(']')?;
-        Some(&rest[..end])
+        let name = rest.get(..end)?;
+        let trailing = rest.get(end + 1..)?;
+        is_trailing_comment_or_ws(trailing).then_some(SectionHeader::Table(name))
     }
 }
 
 /// If `line` is a `version = <string>` assignment, returns the byte range of the string
-/// contents (without quotes) within the line. Both basic (`"..."`) and literal
-/// (`'...'`) TOML strings are accepted; `version.workspace = true` style keys do not
-/// match.
-fn version_value_range(line: &str) -> Option<(usize, usize)> {
+/// contents (without quotes) within `line`. Both basic (`"..."`) and literal (`'...'`)
+/// single-line TOML strings are accepted; `version.workspace = true` style keys are
+/// ignored. Triple-quoted strings, unterminated/mismatched quotes, and trailing
+/// non-comment content are rejected.
+fn parse_version_line(line: &str) -> Result<Option<Range<usize>>, String> {
+    let Some(after_key) = line.trim_start().strip_prefix("version") else {
+        return Ok(None);
+    };
+    let Some(after_eq) = after_key.trim_start().strip_prefix('=') else {
+        return Ok(None);
+    };
+    let after_eq_ws = after_eq.trim_start();
+    if after_eq_ws.starts_with("\"\"\"") || after_eq_ws.starts_with("'''") {
+        return Err(format!(
+            "multiline string is not supported for `version` in `[{WORKSPACE_PACKAGE_SECTION}]`"
+        ));
+    }
+    let Some(quote) = after_eq_ws
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b == b'"' || b == b'\'')
+    else {
+        return Ok(None);
+    };
+    let quote_char = char::from(quote);
+    let after_open = after_eq_ws.get(1..).unwrap_or("");
+    let Some(close_rel) = after_open.find(quote_char) else {
+        return Err(format!(
+            "unterminated string in `version` line of `[{WORKSPACE_PACKAGE_SECTION}]`"
+        ));
+    };
+    let trailing = after_open.get(close_rel + 1..).unwrap_or("");
+    if !is_trailing_comment_or_ws(trailing) {
+        return Err(format!(
+            "unexpected trailing content after `version` value in `[{WORKSPACE_PACKAGE_SECTION}]`"
+        ));
+    }
+    let start = line.len() - after_open.len();
+    let end = start + close_rel;
+    Ok(Some(start..end))
+}
+
+/// Updates multiline-string and bracket/brace nesting state after scanning `line`.
+fn scan_toml_state(line: &str, multiline: &mut MultilineString, nesting_depth: &mut usize) {
     let bytes = line.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
+    let mut i: usize = 0;
+
+    while i < bytes.len() {
+        match *multiline {
+            MultilineString::Basic => {
+                if bytes.get(i) == Some(&b'\\') {
+                    i += 2;
+                    continue;
+                }
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    *multiline = MultilineString::None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+            }
+            MultilineString::Literal => {
+                if bytes.get(i..i + 3) == Some(b"'''") {
+                    *multiline = MultilineString::None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+            }
+            MultilineString::None => match bytes.get(i) {
+                Some(b'#') => break,
+                Some(b'"') if bytes.get(i..i + 3) == Some(b"\"\"\"") => {
+                    *multiline = MultilineString::Basic;
+                    i += 3;
+                }
+                Some(b'\'') if bytes.get(i..i + 3) == Some(b"'''") => {
+                    *multiline = MultilineString::Literal;
+                    i += 3;
+                }
+                Some(b'"') => {
+                    i += 1;
+                    while i < bytes.len() {
+                        match bytes.get(i) {
+                            Some(b'\\') => i += 2,
+                            Some(b'"') => {
+                                i += 1;
+                                break;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                }
+                Some(b'\'') => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes.get(i) == Some(&b'\'') {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                Some(b'[' | b'{') => {
+                    *nesting_depth += 1;
+                    i += 1;
+                }
+                Some(b']' | b'}') => {
+                    *nesting_depth = nesting_depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+        }
     }
-    if !line[index..].starts_with("version") {
-        return None;
-    }
-    index += "version".len();
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    if bytes.get(index) != Some(&b'=') {
-        return None;
-    }
-    index += 1;
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    let quote = *bytes.get(index)?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    index += 1;
-    let start = index;
-    while index < bytes.len() && bytes[index] != quote {
-        index += 1;
-    }
-    if index >= bytes.len() {
-        return None; // unterminated string
-    }
-    Some((start, index))
 }
 
 /// Parses one numeric core identifier (`MAJOR`, `MINOR`, or `PATCH`).
@@ -736,5 +867,112 @@ version = "9.9.9"
         let version = parse_workspace_version(SAMPLE_MANIFEST).unwrap();
         assert_eq!(version.to_string(), "0.1.0");
         assert!(parse_workspace_version("[workspace]\nmembers = []\n").is_err());
+    }
+
+    #[test]
+    fn rejects_array_of_tables_workspace_package() {
+        let content = "[[workspace.package]]\nversion = \"0.1.0\"\n";
+        assert!(parse_workspace_version(content).is_err());
+    }
+
+    #[test]
+    fn accepts_section_header_with_trailing_comment() {
+        let content = "[workspace.package] # comment\nversion = \"0.1.0\"\n";
+        assert_eq!(
+            parse_workspace_version(content).unwrap().to_string(),
+            "0.1.0"
+        );
+    }
+
+    #[test]
+    fn ignores_version_workspace_true() {
+        let content = "[workspace.package]\nversion.workspace = true\n";
+        assert!(parse_workspace_version(content).is_err());
+    }
+
+    #[test]
+    fn rejects_unterminated_and_mismatched_quotes() {
+        let unterminated = "[workspace.package]\nversion = \"0.1.0\n";
+        assert!(parse_workspace_version(unterminated).is_err());
+        let mismatched = "[workspace.package]\nversion = \"0.1.0'\n";
+        assert!(parse_workspace_version(mismatched).is_err());
+    }
+
+    #[test]
+    fn handles_manifest_without_trailing_newline() {
+        let content = "[workspace.package]\nversion = \"0.1.0\"";
+        let rewritten =
+            rewrite_workspace_version(content, &Version::parse("0.2.0").unwrap()).unwrap();
+        assert_eq!(rewritten, "[workspace.package]\nversion = \"0.2.0\"");
+    }
+
+    #[test]
+    fn rejects_u64_max_overflow() {
+        let max_major = Version::parse(&format!("{}.0.0", u64::MAX)).unwrap();
+        assert!(next_version(&max_major, BumpTarget::Major).is_err());
+
+        let max_minor = Version::parse(&format!("0.{}.0", u64::MAX)).unwrap();
+        assert!(next_version(&max_minor, BumpTarget::Minor).is_err());
+
+        let max_patch = Version::parse(&format!("0.0.{}", u64::MAX)).unwrap();
+        assert!(next_version(&max_patch, BumpTarget::Patch).is_err());
+    }
+
+    #[test]
+    fn reports_missing_manifest_file_error() {
+        let missing = Path::new("/nonexistent-scomp-xtask-bump-dir");
+        let err = read_manifest_content(missing).unwrap_err();
+        assert!(err.contains("failed to read"));
+    }
+
+    #[test]
+    fn ignores_section_header_inside_multiline_string() {
+        let content = r#"[workspace]
+description = """
+[workspace.package]
+version = "9.9.9"
+"""
+
+[workspace.package]
+version = "0.1.0"
+"#;
+        assert_eq!(
+            parse_workspace_version(content).unwrap().to_string(),
+            "0.1.0"
+        );
+    }
+
+    #[test]
+    fn ignores_nested_brackets_inside_multiline_array() {
+        let content = r#"[workspace]
+matrix = [
+  ["nested"],
+]
+
+[workspace.package]
+version = "0.1.0"
+"#;
+        assert_eq!(
+            parse_workspace_version(content).unwrap().to_string(),
+            "0.1.0"
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_garbage_after_header_and_version() {
+        let bad_header = "[workspace.package] trailing\nversion = \"0.1.0\"\n";
+        assert!(parse_workspace_version(bad_header).is_err());
+
+        let bad_value = "[workspace.package]\nversion = \"0.1.0\" trailing\n";
+        assert!(parse_workspace_version(bad_value).is_err());
+    }
+
+    #[test]
+    fn rejects_triple_quoted_version_value() {
+        let basic = "[workspace.package]\nversion = \"\"\"0.1.0\"\"\"\n";
+        assert!(parse_workspace_version(basic).is_err());
+
+        let literal = "[workspace.package]\nversion = '''0.1.0'''\n";
+        assert!(parse_workspace_version(literal).is_err());
     }
 }
