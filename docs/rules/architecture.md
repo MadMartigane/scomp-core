@@ -26,3 +26,9 @@ Before adding any storage table, cache, transcript mirror, or protocol emulation
 
 - Resolve the deepest existing ancestor canonically, append any non-existent suffix, and reject ancestors outside the configured assistant workdir.
 - Path validation and the later `Command::current_dir` spawn are separate operations. Deployments must not allow untrusted users to replace workdir path components or symlinks between validation and process spawn.
+
+## 6. Immutable SQLite Migrations
+
+- Never edit an applied SQL migration file in `crates/storage/migrations/` in place; append a new migration instead.
+- Historical SQL migration SHA-256 digests are frozen in `MIGRATION_CHECKSUMS` in `crates/storage/src/lib.rs` and verified by `cargo test`.
+- Register each new SQL migration's digest in `MIGRATION_CHECKSUMS` when adding it.

@@ -28,11 +28,26 @@ pub const GLOBAL_SECTOR: &str = "global";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WAL_MODE: &str = "wal";
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/0001_init.sql"),
-    include_str!("../migrations/0002_router_config.sql"),
-    include_str!("../migrations/0003_router_rule_origin.sql"),
-    include_str!("../migrations/0004_seed_default_router.sql"),
+enum Migration {
+    Sql(&'static str),
+    EnsureColumn {
+        table: &'static str,
+        column: &'static str,
+        definition: &'static str,
+    },
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::Sql(include_str!("../migrations/0001_init.sql")),
+    Migration::Sql(include_str!("../migrations/0002_router_config.sql")),
+    Migration::Sql(include_str!("../migrations/0003_router_rule_origin.sql")),
+    Migration::Sql(include_str!("../migrations/0004_seed_default_router.sql")),
+    // Repair v4 databases created before `model` was edited into 0004.
+    Migration::EnsureColumn {
+        table: "acp_harnesses",
+        column: "model",
+        definition: "TEXT",
+    },
 ];
 
 /// Errors raised by the storage layer.
@@ -125,15 +140,41 @@ fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in columns {
+        if name? == column {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+    ))?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = read_user_version(&transaction)?;
-    for (index, script) in MIGRATIONS.iter().enumerate() {
+    for (index, migration) in MIGRATIONS.iter().enumerate() {
         let target_version = u32::try_from(index + 1).unwrap_or(u32::MAX);
         if target_version <= version {
             continue;
         }
-        transaction.execute_batch(script)?;
+        match migration {
+            Migration::Sql(script) => transaction.execute_batch(script)?,
+            Migration::EnsureColumn {
+                table,
+                column,
+                definition,
+            } => ensure_column(&transaction, table, column, definition)?,
+        }
         transaction.pragma_update(None, "user_version", target_version)?;
     }
     transaction.commit()?;
@@ -162,9 +203,62 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Frozen SHA-256 digests of applied SQL migrations.
+    /// Never edit a historical migration in place: append a new migration instead.
+    const MIGRATION_CHECKSUMS: &[(&str, &str)] = &[
+        (
+            "0001_init.sql",
+            "006a5d1350673fae22eb646c8f950fe286f25b88cd0f050110e65bfdadc8ae8a",
+        ),
+        (
+            "0002_router_config.sql",
+            "1c2be2c92b3f05b0bcd4c01708bbca1bb73ed925fef5892b783b95a3019dd0f3",
+        ),
+        (
+            "0003_router_rule_origin.sql",
+            "73e1211df2becb71b17ed90e633183d86e536134b36c048ba0fb3fd407fed330",
+        ),
+        (
+            "0004_seed_default_router.sql",
+            "1508967d40cb0aff53e03f1b58234756cad5689b1b42b6045c39f6705dc6592d",
+        ),
+    ];
+
+    fn sql_migration(index: usize) -> Result<&'static str, Box<dyn std::error::Error>> {
+        match MIGRATIONS.get(index) {
+            Some(Migration::Sql(script)) => Ok(script),
+            _ => Err(format!("expected SQL migration at index {index}").into()),
+        }
+    }
+
+    #[test]
+    fn applied_migrations_are_immutable() {
+        let sql_migrations: Vec<&str> = MIGRATIONS
+            .iter()
+            .filter_map(|migration| match migration {
+                Migration::Sql(script) => Some(*script),
+                Migration::EnsureColumn { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            sql_migrations.len(),
+            MIGRATION_CHECKSUMS.len(),
+            "register a frozen SHA-256 digest in MIGRATION_CHECKSUMS when adding a SQL migration"
+        );
+        for (script, (name, expected_sha256)) in
+            sql_migrations.iter().zip(MIGRATION_CHECKSUMS.iter())
+        {
+            assert_eq!(
+                hash_secret(script),
+                *expected_sha256,
+                "migration {name} was modified in place; never edit an applied migration — append a new one instead"
+            );
+        }
+    }
+
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 4);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 5);
         Ok(())
     }
 
@@ -173,7 +267,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 4);
+        assert_eq!(Store::open(&path)?.schema_version()?, 5);
         Ok(())
     }
 
@@ -184,8 +278,8 @@ mod tests {
         {
             let conn = Connection::open(&path)?;
             conn.pragma_update(None, "foreign_keys", "ON")?;
-            conn.execute_batch(MIGRATIONS[0])?;
-            conn.execute_batch(MIGRATIONS[1])?;
+            conn.execute_batch(sql_migration(0)?)?;
+            conn.execute_batch(sql_migration(1)?)?;
             conn.pragma_update(None, "user_version", 2_u32)?;
             conn.execute(
                 "INSERT INTO acp_harnesses (
@@ -218,7 +312,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 4);
+        assert_eq!(store.schema_version()?, 5);
 
         let migrated = store
             .router_rule_get("legacy-rule")?
@@ -248,11 +342,11 @@ mod tests {
         Ok(())
     }
 
-    fn create_v3_database(path: &Path) -> Result<Connection, rusqlite::Error> {
+    fn create_v3_database(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        for script in &MIGRATIONS[..3] {
-            conn.execute_batch(script)?;
+        for index in 0..3 {
+            conn.execute_batch(sql_migration(index)?)?;
         }
         conn.pragma_update(None, "user_version", 3_u32)?;
         Ok(conn)
@@ -310,7 +404,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 4);
+        assert_eq!(store.schema_version()?, 5);
         assert_eq!(
             store.router_config_get()?.default_harness.as_deref(),
             Some("omp")
@@ -375,6 +469,44 @@ mod tests {
         })?;
         assert!(fresh.router_rule_delete("system-ask-agent")?);
         assert!(!fresh.harness_set_enabled("agy", false)?.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v4_without_model_adds_model_column() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy-v4.db");
+        {
+            let conn = create_v3_database(&path)?;
+            insert_v3_harness(&conn, "agy", "agy", "[\"acp\"]", "{}", true)?;
+            conn.pragma_update(None, "user_version", 4_u32)?;
+        }
+
+        let store = Store::open(&path)?;
+        assert_eq!(store.schema_version()?, 5);
+        let agy = store.harness_get("agy")?.ok_or("expected agy")?;
+        assert_eq!(agy.model, None);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v4_with_model_is_idempotent() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("current-v4.db");
+        {
+            let conn = create_v3_database(&path)?;
+            conn.execute_batch(sql_migration(3)?)?;
+            conn.execute(
+                "UPDATE acp_harnesses SET model = 'gemini-4-neon-medium' WHERE name = 'agy'",
+                [],
+            )?;
+            conn.pragma_update(None, "user_version", 4_u32)?;
+        }
+
+        let store = Store::open(&path)?;
+        assert_eq!(store.schema_version()?, 5);
+        let agy = store.harness_get("agy")?.ok_or("expected agy")?;
+        assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-medium"));
         Ok(())
     }
 
