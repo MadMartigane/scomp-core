@@ -77,6 +77,10 @@ ci: lint check-ui deny test dist
 deny:
     cargo deny --locked check
 
+# Update dependencies in Cargo.lock to the latest SemVer-compatible versions (respects pins in Cargo.toml)
+update:
+    cargo update
+
 # Build the scomp-core and fake-acp-agent binaries required by the MCP Client Simulator
 [private]
 ensure-dev-bins:
