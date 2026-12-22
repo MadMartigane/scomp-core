@@ -17,9 +17,9 @@ pub use conversations::Conversation;
 pub use memory::MemoryEntry;
 pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,
-    HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput,
-    HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput, RouterConfigRecord,
-    RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
+    ExecutionMode, HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck,
+    HarnessInput, HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput,
+    RouterConfigRecord, RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
 pub use tokens::ApiToken;
 
@@ -48,6 +48,9 @@ const MIGRATIONS: &[Migration] = &[
         column: "model",
         definition: "TEXT",
     },
+    Migration::Sql(include_str!(
+        "../migrations/0006_system_mcp_memory_rules.sql"
+    )),
 ];
 
 /// Errors raised by the storage layer.
@@ -226,6 +229,10 @@ mod tests {
             "0005_ensure_acp_harnesses_model",
             "37e0fbdcb5906b2cee9f6c3f6d580449c677b9e17623ff5cc99c6524c333a5cc",
         ),
+        (
+            "0006_system_mcp_memory_rules.sql",
+            "ddc277e28c19ede05a2102739c7155e00db65a88dfc1039a598e2f3e645ec30b",
+        ),
     ];
 
     fn sql_migration(index: usize) -> Result<&'static str, Box<dyn std::error::Error>> {
@@ -265,7 +272,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 5);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 6);
         Ok(())
     }
 
@@ -274,7 +281,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 5);
+        assert_eq!(Store::open(&path)?.schema_version()?, 6);
         Ok(())
     }
 
@@ -319,23 +326,25 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 5);
+        assert_eq!(store.schema_version()?, 6);
 
         let migrated = store
             .router_rule_get("legacy-rule")?
             .ok_or("expected migrated legacy-rule")?;
         assert_eq!(migrated.origin, RuleOrigin::User);
+        assert_eq!(migrated.execution_mode, ExecutionMode::AcpRoute);
         assert_eq!(migrated.position, 5);
         assert_eq!(migrated.match_domains, vec!["code".to_owned()]);
 
         let updated = store.router_rule_update(
             "legacy-rule",
             &RouterRuleInput {
+                execution_mode: ExecutionMode::AcpRoute,
                 position: 10,
                 match_domains: vec!["review".to_owned()],
                 match_keywords: vec![],
                 match_mime_types: vec![],
-                target_harness: "h-v2".to_owned(),
+                target_harness: Some("h-v2".to_owned()),
                 fallback_harnesses: vec![],
                 timeout_secs: None,
                 permission_override: None,
@@ -411,7 +420,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 5);
+        assert_eq!(store.schema_version()?, 6);
         assert_eq!(
             store.router_config_get()?.default_harness.as_deref(),
             Some("omp")
@@ -450,7 +459,7 @@ mod tests {
         let seeded_rule = custom_store
             .router_rule_get("system-ask-agent")?
             .ok_or("expected seeded rule")?;
-        assert_eq!(seeded_rule.target_harness, "custom");
+        assert_eq!(seeded_rule.target_harness.as_deref(), Some("custom"));
         assert_eq!(seeded_rule.origin, RuleOrigin::User);
 
         let fresh_path = dir.path().join("fresh-v3.db");
@@ -464,7 +473,7 @@ mod tests {
             .router_rule_get("system-ask-agent")?
             .ok_or("expected fresh rule")?;
         assert_eq!(fresh_rule.origin, RuleOrigin::User);
-        assert_eq!(fresh_rule.target_harness, "agy");
+        assert_eq!(fresh_rule.target_harness.as_deref(), Some("agy"));
         let mut config = fresh.router_config_get()?;
         config.default_harness = Some("omp".to_owned());
         fresh.router_config_update(&RouterConfigInput {
@@ -491,7 +500,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 5);
+        assert_eq!(store.schema_version()?, 6);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model, None);
         Ok(())
@@ -512,9 +521,145 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 5);
+        assert_eq!(store.schema_version()?, 6);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-medium"));
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v5_to_v6_rebuilds_router_rules_and_seeds_mcp_memory_procedures() -> TestResult {
+        use rusqlite::OptionalExtension;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v5.db");
+        {
+            let conn = create_v3_database(&path)?;
+            conn.execute_batch(sql_migration(3)?)?;
+            ensure_column(&conn, "acp_harnesses", "model", "TEXT")?;
+            conn.execute(
+                "INSERT INTO router_rules (
+                     id, origin, position, match_domains_json, match_keywords_json,
+                     match_mime_types_json, target_harness, fallback_harnesses_json,
+                     timeout_secs, permission_override, created_at, updated_at
+                 ) VALUES
+                     (
+                         'legacy-sys', 'system', 2, '[\"ops\"]', '[\"status\"]',
+                         '[]', 'agy', '[]',
+                         30, 'reject', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z'
+                     ),
+                     (
+                         'legacy-user', 'user', 4, '[\"code\"]', '[\"fix\"]',
+                         '[\"text/rust\"]', 'omp', '[\"agy\"]',
+                         60, 'allow', '2025-01-02T00:00:00.000Z', '2025-01-02T00:00:00.000Z'
+                     )",
+                [],
+            )?;
+            conn.pragma_update(None, "user_version", 5_u32)?;
+        }
+
+        let store = Store::open(&path)?;
+        assert_eq!(store.schema_version()?, 6);
+
+        let sys_rule = store
+            .router_rule_get("legacy-sys")?
+            .ok_or("expected legacy-sys")?;
+        assert_eq!(sys_rule.origin, RuleOrigin::System);
+        assert_eq!(sys_rule.execution_mode, ExecutionMode::AcpRoute);
+        assert_eq!(sys_rule.position, 2);
+        assert_eq!(sys_rule.target_harness.as_deref(), Some("agy"));
+        assert_eq!(sys_rule.match_domains, vec!["ops"]);
+        assert_eq!(sys_rule.match_keywords, vec!["status"]);
+        assert_eq!(sys_rule.timeout_secs, Some(30));
+        assert_eq!(sys_rule.permission_override, Some(PermissionMode::Reject));
+
+        let user_rule = store
+            .router_rule_get("legacy-user")?
+            .ok_or("expected legacy-user")?;
+        assert_eq!(user_rule.origin, RuleOrigin::User);
+        assert_eq!(user_rule.execution_mode, ExecutionMode::AcpRoute);
+        assert_eq!(user_rule.position, 4);
+        assert_eq!(user_rule.target_harness.as_deref(), Some("omp"));
+        assert_eq!(user_rule.fallback_harnesses, vec!["agy"]);
+        assert_eq!(user_rule.match_mime_types, vec!["text/rust"]);
+        assert_eq!(user_rule.timeout_secs, Some(60));
+        assert_eq!(user_rule.permission_override, Some(PermissionMode::Allow));
+
+        let ask_agent = store
+            .router_rule_get("system-ask-agent")?
+            .ok_or("expected system-ask-agent")?;
+        assert_eq!(ask_agent.origin, RuleOrigin::User);
+        assert_eq!(ask_agent.execution_mode, ExecutionMode::AcpRoute);
+
+        for (id, keyword) in [
+            ("system-mcp-forget", "forget"),
+            ("system-mcp-note", "note"),
+            ("system-mcp-recall", "recall"),
+            ("system-mcp-search", "search"),
+        ] {
+            let rule = store
+                .router_rule_get(id)?
+                .ok_or_else(|| format!("expected seeded rule {id}"))?;
+            assert_eq!(rule.origin, RuleOrigin::System);
+            assert_eq!(rule.execution_mode, ExecutionMode::McpDirect);
+            assert_eq!(rule.position, 0);
+            assert_eq!(rule.target_harness, None);
+            assert!(rule.fallback_harnesses.is_empty());
+            assert_eq!(rule.match_domains, vec!["memory"]);
+            assert_eq!(rule.match_keywords, vec![keyword]);
+        }
+
+        store.with_conn(|conn| {
+            let index_exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_router_rules_position'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            assert_eq!(index_exists, Some(1));
+
+            let bad_mcp_target = conn.execute(
+                "INSERT INTO router_rules (id, origin, execution_mode, target_harness, created_at, updated_at)
+                 VALUES ('bad-1', 'system', 'mcp_direct', 'agy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            );
+            assert!(bad_mcp_target.is_err());
+
+            let bad_mcp_fallback = conn.execute(
+                "INSERT INTO router_rules (id, origin, execution_mode, target_harness, fallback_harnesses_json, created_at, updated_at)
+                 VALUES ('bad-2', 'system', 'mcp_direct', NULL, '[\"agy\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            );
+            assert!(bad_mcp_fallback.is_err());
+
+            let bad_acp_null_target = conn.execute(
+                "INSERT INTO router_rules (id, origin, execution_mode, target_harness, created_at, updated_at)
+                 VALUES ('bad-3', 'user', 'acp_route', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            );
+            assert!(bad_acp_null_target.is_err());
+            Ok(())
+        })?;
+
+        drop(store);
+        let reopened = Store::open(&path)?;
+        assert_eq!(reopened.schema_version()?, 6);
+        let mcp_ids: Vec<String> = reopened
+            .router_rule_list()?
+            .into_iter()
+            .filter(|r| r.execution_mode == ExecutionMode::McpDirect)
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            mcp_ids,
+            vec![
+                "system-mcp-forget",
+                "system-mcp-note",
+                "system-mcp-recall",
+                "system-mcp-search",
+            ]
+        );
         Ok(())
     }
 
