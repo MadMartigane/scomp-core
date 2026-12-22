@@ -1,4 +1,4 @@
-//! MCP -> ACP Routing Rules panel: form controls, payload builder, and rule table.
+//! MCP Tools & ACP Routing Rules panel: form controls, payload builder, and unified table.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -9,8 +9,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlInputElement, HtmlSelectElement};
 
 use crate::{
-    TableRow, append, button, call, clear_error, element_with_class, field, fill_table, on,
-    on_click, report, section, submit_button, text_cell,
+    TableRow, append, button, call, clear_error, element, element_with_class, field, fill_table,
+    on, on_click, report, section, submit_button, text_cell,
 };
 
 use super::parsers::{
@@ -52,7 +52,7 @@ impl RuleForm {
     }
 }
 
-/// Panel-local handles for the MCP -> ACP Routing Rules section.
+/// Panel-local handles for the MCP Tools & ACP Routing Rules section.
 #[derive(Clone)]
 pub(super) struct RulesView {
     form: RuleForm,
@@ -114,9 +114,9 @@ pub(crate) fn build_rule_payload(
     Ok(Value::Object(payload))
 }
 
-/// Mounts the MCP -> ACP Routing Rules panel into `parent`.
+/// Mounts the MCP Tools & ACP Routing Rules panel into `parent`.
 pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
-    let panel = section(parent, "MCP -> ACP Routing Rules")?;
+    let panel = section(parent, "MCP Tools & ACP Routing Rules")?;
     let form_el = element_with_class("form", "stack-form", None)?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
@@ -318,6 +318,26 @@ async fn submit_rule_form(view: &RulesView) -> Result<(), JsValue> {
     load_rules(view).await
 }
 
+/// Returns the CSS class list and label for a rule's `execution_mode` badge.
+fn execution_badge(execution_mode: &str) -> (&'static str, &'static str) {
+    if execution_mode == "mcp_direct" {
+        ("badge", "MCP Direct")
+    } else {
+        ("badge badge--muted", "ACP Route")
+    }
+}
+
+/// Formats the target column, showing direct in-process execution for `mcp_direct` procedures.
+fn format_rule_target(execution_mode: &str, target_harness: &str) -> String {
+    if target_harness.is_empty() && execution_mode == "mcp_direct" {
+        "Direct (in-process)".to_owned()
+    } else if target_harness.is_empty() {
+        "-".to_owned()
+    } else {
+        target_harness.to_owned()
+    }
+}
+
 /// Fetches all routing rules and populates `view.table`.
 pub(super) async fn load_rules(view: &RulesView) -> Result<(), JsValue> {
     let Some(reply) = call("GET", "/api/router/rules", None).await? else {
@@ -333,6 +353,7 @@ pub(super) async fn load_rules(view: &RulesView) -> Result<(), JsValue> {
         &[
             "ID",
             "Origin",
+            "Execution",
             "Pos",
             "Target",
             "Fallbacks",
@@ -349,8 +370,16 @@ fn rule_row(view: &RulesView, item: &Value) -> Result<TableRow, JsValue> {
     let origin = field(item, "origin");
     let is_system = origin == "system";
     let origin_label = if is_system { "System" } else { "Personal" };
+    let execution_mode = field(item, "execution_mode");
+    let execution_cell = element("td", None)?;
+    let (badge_class, badge_text) = execution_badge(&execution_mode);
+    append(
+        &execution_cell,
+        &element_with_class("span", badge_class, Some(badge_text))?,
+    )?;
     let pos = field(item, "position");
     let target = field(item, "target_harness");
+    let target_text = format_rule_target(&execution_mode, &target);
 
     let fallbacks = json_string_array(&item["fallback_harnesses"]);
     let fallbacks_text = if fallbacks.is_empty() {
@@ -435,8 +464,9 @@ fn rule_row(view: &RulesView, item: &Value) -> Result<TableRow, JsValue> {
     Ok(TableRow::new(vec![
         text_cell(&id)?,
         text_cell(origin_label)?,
+        execution_cell,
         text_cell(&pos)?,
-        text_cell(&target)?,
+        text_cell(&target_text)?,
         text_cell(&fallbacks_text)?,
         text_cell(&match_text)?,
         text_cell(&override_text)?,
@@ -507,5 +537,28 @@ mod tests {
         let mut bad_timeout = sample_values();
         bad_timeout.timeout_secs = "-3".to_owned();
         assert!(build_rule_payload(&bad_timeout, false).is_err());
+    }
+
+    #[test]
+    fn execution_badge_maps_direct_and_acp_modes() {
+        assert_eq!(execution_badge("mcp_direct"), ("badge", "MCP Direct"));
+        assert_eq!(
+            execution_badge("acp_route"),
+            ("badge badge--muted", "ACP Route")
+        );
+        assert_eq!(execution_badge(""), ("badge badge--muted", "ACP Route"));
+        assert_eq!(
+            execution_badge("unknown"),
+            ("badge badge--muted", "ACP Route")
+        );
+    }
+
+    #[test]
+    fn format_rule_target_handles_nullable_and_explicit_targets() {
+        assert_eq!(format_rule_target("mcp_direct", ""), "Direct (in-process)");
+        assert_eq!(format_rule_target("acp_route", ""), "-");
+        assert_eq!(format_rule_target("", ""), "-");
+        assert_eq!(format_rule_target("acp_route", "primary"), "primary");
+        assert_eq!(format_rule_target("mcp_direct", "primary"), "primary");
     }
 }
