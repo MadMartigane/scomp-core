@@ -21,6 +21,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   served from the single `scomp-core` binary.
 - Developer tooling: `cargo xtask dist` release builds with the embedded WASM
   UI, and end-to-end tests with a fake ACP agent (`scomp-e2e`).
-
-[Unreleased]: https://github.com/MadMartigane/scomp-core/compare/a684653a82b4487e31cb3e1b20b43ffba99968dc...HEAD
-[0.1.0]: https://github.com/MadMartigane/scomp-core/tree/a684653a82b4487e31cb3e1b20b43ffba99968dc

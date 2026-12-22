@@ -29,23 +29,27 @@ jobs:
       - name: Verify tag matches workspace version
         id: version
         run: |
-          version="$(cargo xtask version)"
+          version="$(cargo run --locked --package xtask -- version)"
           test "v${version}" = "${GITHUB_REF_NAME}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
       - name: Dist
-        run: cargo xtask dist
+        run: cargo run --locked --package xtask -- dist
       - name: Smoke check binary version
         run: |
           output="$(target/dist/scomp-core --version)"
           echo "${output}"
           test "${output}" = "scomp-core ${GITHUB_REF_NAME#v}"
       - name: Prepare release asset
-        run: cp target/dist/scomp-core target/dist/scomp-core-x86_64-unknown-linux-gnu
+        run: |
+          cp target/dist/scomp-core target/dist/scomp-core-x86_64-unknown-linux-gnu
+          (cd target/dist && sha256sum scomp-core-x86_64-unknown-linux-gnu > scomp-core-x86_64-unknown-linux-gnu.sha256)
       - name: Upload release asset
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: scomp-core-x86_64-unknown-linux-gnu
-          path: target/dist/scomp-core-x86_64-unknown-linux-gnu
+          path: |
+            target/dist/scomp-core-x86_64-unknown-linux-gnu
+            target/dist/scomp-core-x86_64-unknown-linux-gnu.sha256
           if-no-files-found: error
 
   publish:
@@ -64,13 +68,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SCOMP_VERSION: ${{ needs.build.outputs.version }}
         run: |
+          (cd target/dist && sha256sum -c scomp-core-x86_64-unknown-linux-gnu.sha256)
           # SemVer pre-release: a hyphen before any '+' build metadata marks a pre-release.
           version_core="${SCOMP_VERSION%%+*}"
           prerelease_args=()
           if [[ "${version_core}" == *-* ]]; then
             prerelease_args=(--prerelease)
           fi
-          gh release create "${GITHUB_REF_NAME}" target/dist/scomp-core-x86_64-unknown-linux-gnu \
+          gh release create "${GITHUB_REF_NAME}" \
+            target/dist/scomp-core-x86_64-unknown-linux-gnu \
+            target/dist/scomp-core-x86_64-unknown-linux-gnu.sha256 \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --generate-notes \

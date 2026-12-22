@@ -147,9 +147,10 @@ To cut a release:
 
 Pushing the tag `vX.Y.Z` triggers the `Release` workflow (`.github/workflows/release.yml`), which:
 
-- fails fast before any build if the tag does not match the workspace version: the guard step captures the output of `cargo xtask version`, asserts that `v<version>` equals the tag name, and exports the version as `SCOMP_VERSION` through `GITHUB_ENV` for the later steps;
-- builds the binary with `cargo xtask dist` and smoke-checks that `target/dist/scomp-core --version` reports the tagged version;
-- publishes a GitHub Release titled `scomp-core vX.Y.Z` with the binary attached as the `scomp-core-x86_64-unknown-linux-gnu` asset (Linux x86_64) and auto-generated release notes;
+- fails fast before any build if the tag does not match the workspace version: the guard step captures the output of `cargo run --locked --package xtask -- version`, asserts that `v<version>` equals the tag name, writes `version` to `GITHUB_OUTPUT`, and exposes it as `jobs.build.outputs.version`, which the `publish` job receives as step-level `env.SCOMP_VERSION`;
+- builds the binary with `cargo run --locked --package xtask -- dist` and smoke-checks that `target/dist/scomp-core --version` reports the tagged version;
+- generates `scomp-core-x86_64-unknown-linux-gnu.sha256`, uploads both the binary and checksum file as artifacts, and verifies the checksum before publishing;
+- publishes a GitHub Release titled `scomp-core vX.Y.Z` with the binary (`scomp-core-x86_64-unknown-linux-gnu`) and its `.sha256` checksum attached (Linux x86_64) and auto-generated release notes;
 - creates a GitHub prerelease instead of a full release for SemVer pre-release tags (e.g. `v0.2.0-rc.1`): the release step passes `--prerelease` when the version carries a pre-release segment, i.e. a hyphen before any `+` build metadata (hyphens inside build metadata are ignored).
 
 Notes:
