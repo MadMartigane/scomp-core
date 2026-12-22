@@ -203,7 +203,7 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Frozen SHA-256 digests of applied SQL migrations.
+    /// Frozen SHA-256 digests of applied migrations (SQL files and programmatic steps).
     /// Never edit a historical migration in place: append a new migration instead.
     const MIGRATION_CHECKSUMS: &[(&str, &str)] = &[
         (
@@ -222,6 +222,10 @@ mod tests {
             "0004_seed_default_router.sql",
             "1508967d40cb0aff53e03f1b58234756cad5689b1b42b6045c39f6705dc6592d",
         ),
+        (
+            "0005_ensure_acp_harnesses_model",
+            "37e0fbdcb5906b2cee9f6c3f6d580449c677b9e17623ff5cc99c6524c333a5cc",
+        ),
     ];
 
     fn sql_migration(index: usize) -> Result<&'static str, Box<dyn std::error::Error>> {
@@ -233,23 +237,26 @@ mod tests {
 
     #[test]
     fn applied_migrations_are_immutable() {
-        let sql_migrations: Vec<&str> = MIGRATIONS
-            .iter()
-            .filter_map(|migration| match migration {
-                Migration::Sql(script) => Some(*script),
-                Migration::EnsureColumn { .. } => None,
-            })
-            .collect();
+        use std::borrow::Cow;
+
         assert_eq!(
-            sql_migrations.len(),
+            MIGRATIONS.len(),
             MIGRATION_CHECKSUMS.len(),
-            "register a frozen SHA-256 digest in MIGRATION_CHECKSUMS when adding a SQL migration"
+            "register a frozen SHA-256 digest in MIGRATION_CHECKSUMS when adding a migration"
         );
-        for (script, (name, expected_sha256)) in
-            sql_migrations.iter().zip(MIGRATION_CHECKSUMS.iter())
+        for (migration, (name, expected_sha256)) in
+            MIGRATIONS.iter().zip(MIGRATION_CHECKSUMS.iter())
         {
+            let payload: Cow<'_, str> = match migration {
+                Migration::Sql(script) => Cow::Borrowed(*script),
+                Migration::EnsureColumn {
+                    table,
+                    column,
+                    definition,
+                } => Cow::Owned(format!("ensure_column|{table}|{column}|{definition}")),
+            };
             assert_eq!(
-                hash_secret(script),
+                hash_secret(&payload),
                 *expected_sha256,
                 "migration {name} was modified in place; never edit an applied migration — append a new one instead"
             );
@@ -479,6 +486,7 @@ mod tests {
         {
             let conn = create_v3_database(&path)?;
             insert_v3_harness(&conn, "agy", "agy", "[\"acp\"]", "{}", true)?;
+            // Simulate a pre-edit v4 schema without running the current 0004 (which now adds model); omits 0004's seeded rows (omp, default_harness, system-ask-agent) because v4->v5 is schema-only.
             conn.pragma_update(None, "user_version", 4_u32)?;
         }
 

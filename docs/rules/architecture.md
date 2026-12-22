@@ -29,6 +29,6 @@ Before adding any storage table, cache, transcript mirror, or protocol emulation
 
 ## 6. Immutable SQLite Migrations
 
-- Never edit an applied SQL migration file in `crates/storage/migrations/` in place; append a new migration instead.
-- Historical SQL migration SHA-256 digests are frozen in `MIGRATION_CHECKSUMS` in `crates/storage/src/lib.rs` and verified by `cargo test`.
-- Register each new SQL migration's digest in `MIGRATION_CHECKSUMS` when adding it.
+- Never edit an applied migration (SQL file in `crates/storage/migrations/` or programmatic step in `MIGRATIONS`) in place; append a new migration instead.
+- Historical migration SHA-256 digests are frozen in `MIGRATION_CHECKSUMS` in `crates/storage/src/lib.rs` and verified by `cargo test`.
+- Register each new migration's digest in `MIGRATION_CHECKSUMS` when adding it.
