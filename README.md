@@ -4,7 +4,7 @@ A standalone MCP (Model Context Protocol) server written in Rust. It bridges MCP
 
 ## What it does
 
-Scomp Core exposes one MCP tool, `ask_assistant`, over stdio or Streamable HTTP. Every question is forwarded unchanged to an agent harness that Scomp Core drives as an ACP client: Antigravity (`agy`) by default, or `omp`. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
+Scomp Core exposes 5 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research) and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). Every `ask_assistant` question is forwarded unchanged to an agent harness that Scomp Core drives as an ACP client: Antigravity (`agy`) by default, or `omp`. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
 
 ## Design notes
 
@@ -103,7 +103,7 @@ The session workdir `assistant/` is self-contained and holds `AGENTS.md`, `.agen
 
 ## Shared memory
 
-Scomp Core passes an internal MCP server named `scomp-memory` to every ACP session. It offers `memory_get`, `memory_set`, `memory_list` and `memory_delete` on the sector `global`. It listens on an ephemeral loopback port with a per-process token; external clients never see it.
+Scomp Core passes an internal MCP server named `scomp-memory` to every ACP session and exposes the same 4 shared-memory tools directly on the public MCP server: `recall`, `note`, `search` (prefix-only key filtering), and `forget` on the sector `global`. They are also persisted in SQLite as read-only `system` / `mcp_direct` procedures visible in the Admin UI (`MCP Tools & ACP Routing Rules`). The internal server listens on an ephemeral loopback port with a per-process token; external clients never see it.
 
 ## Development
 
