@@ -106,23 +106,18 @@ async fn memory_roundtrip(servers: Vec<McpServer>) -> std::result::Result<String
     let client = connect_mcp(servers).await?;
     call_mcp(
         &client,
-        "memory_set",
+        "note",
         serde_json::json!({"key": "fake-key", "content": "fake-value"}),
     )
     .await?;
-    let got = call_mcp(
-        &client,
-        "memory_get",
-        serde_json::json!({"key": "fake-key"}),
-    )
-    .await?;
+    let got = call_mcp(&client, "recall", serde_json::json!({"key": "fake-key"})).await?;
     let content = got
         .structured_content
         .as_ref()
         .and_then(|value| value.get("content"))
         .and_then(|value| value.as_str())
         .map(str::to_owned)
-        .ok_or("no content in memory_get result")?;
+        .ok_or("no content in recall result")?;
     let _ = client.cancel().await;
     Ok(format!("memory: {content}"))
 }
@@ -132,24 +127,19 @@ async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String
     for (key, content) in [("alpha/one", "v1"), ("alpha/two", "v2"), ("beta/one", "v3")] {
         call_mcp(
             &client,
-            "memory_set",
+            "note",
             serde_json::json!({"key": key, "content": content}),
         )
         .await?;
     }
 
-    let alpha = call_mcp(
-        &client,
-        "memory_list",
-        serde_json::json!({"prefix": "alpha/"}),
-    )
-    .await?;
+    let alpha = call_mcp(&client, "search", serde_json::json!({"prefix": "alpha/"})).await?;
     let alpha_entries = alpha
         .structured_content
         .as_ref()
         .and_then(|v| v.get("entries"))
         .and_then(|v| v.as_array())
-        .ok_or("missing entries in alpha memory_list")?;
+        .ok_or("missing entries in alpha search")?;
     if alpha_entries.len() != 2 {
         return Err(format!(
             "expected 2 alpha entries, got {}",
@@ -157,13 +147,13 @@ async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String
         ));
     }
 
-    let all = call_mcp(&client, "memory_list", serde_json::json!({})).await?;
+    let all = call_mcp(&client, "search", serde_json::json!({})).await?;
     let all_entries = all
         .structured_content
         .as_ref()
         .and_then(|v| v.get("entries"))
         .and_then(|v| v.as_array())
-        .ok_or("missing entries in full memory_list")?;
+        .ok_or("missing entries in full search")?;
     if all_entries.len() < 3 {
         return Err(format!(
             "expected at least 3 entries, got {}",
@@ -171,12 +161,7 @@ async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String
         ));
     }
 
-    let first_del = call_mcp(
-        &client,
-        "memory_delete",
-        serde_json::json!({"key": "alpha/one"}),
-    )
-    .await?;
+    let first_del = call_mcp(&client, "forget", serde_json::json!({"key": "alpha/one"})).await?;
     if first_del
         .structured_content
         .as_ref()
@@ -184,15 +169,10 @@ async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String
         .and_then(|v| v.as_bool())
         != Some(true)
     {
-        return Err("expected first memory_delete to return deleted: true".to_owned());
+        return Err("expected first forget to return deleted: true".to_owned());
     }
 
-    let second_del = call_mcp(
-        &client,
-        "memory_delete",
-        serde_json::json!({"key": "alpha/one"}),
-    )
-    .await?;
+    let second_del = call_mcp(&client, "forget", serde_json::json!({"key": "alpha/one"})).await?;
     if second_del
         .structured_content
         .as_ref()
@@ -200,17 +180,12 @@ async fn memory_lifecycle(servers: Vec<McpServer>) -> std::result::Result<String
         .and_then(|v| v.as_bool())
         != Some(false)
     {
-        return Err("expected second memory_delete to return deleted: false".to_owned());
+        return Err("expected second forget to return deleted: false".to_owned());
     }
 
-    let missing = call_mcp(
-        &client,
-        "memory_get",
-        serde_json::json!({"key": "alpha/one"}),
-    )
-    .await?;
+    let missing = call_mcp(&client, "recall", serde_json::json!({"key": "alpha/one"})).await?;
     if missing.is_error != Some(true) {
-        return Err("expected memory_get on deleted key to fail".to_owned());
+        return Err("expected recall on deleted key to fail".to_owned());
     }
 
     let _ = client.cancel().await;

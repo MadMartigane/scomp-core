@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::thread;
 
 use scomp_storage::{
-    AuditSettings, ClassifierSettings, GLOBAL_SECTOR, HarnessCapabilities, HarnessHealthCheck,
-    HarnessInput, RouterConfigInput, RouterRuleInput, RouterStrategy, Store, StoreError,
+    AuditSettings, ClassifierSettings, ExecutionMode, GLOBAL_SECTOR, HarnessCapabilities,
+    HarnessHealthCheck, HarnessInput, RouterConfigInput, RouterRuleInput, RouterStrategy, Store,
+    StoreError,
 };
 
 const THREADS_PER_HANDLE: usize = 4;
@@ -79,11 +80,12 @@ fn concurrent_router_mutations_preserve_referential_integrity()
             let target = format!("h-{}", round % 8);
             let fallback = format!("h-{}", (round + 1) % 8);
             let rule = RouterRuleInput {
+                execution_mode: ExecutionMode::AcpRoute,
                 position: round as i64,
                 match_domains: vec!["code".to_owned()],
                 match_keywords: vec![],
                 match_mime_types: vec![],
-                target_harness: target,
+                target_harness: Some(target),
                 fallback_harnesses: vec![fallback],
                 timeout_secs: None,
                 permission_override: None,
@@ -154,7 +156,12 @@ fn concurrent_router_mutations_preserve_referential_integrity()
         assert_eq!(harnesses.get(&default_harness).copied(), Some(true));
     }
     for rule in handles[0].router_rule_list()? {
-        assert_eq!(harnesses.get(&rule.target_harness).copied(), Some(true));
+        if let Some(target) = rule.target_harness {
+            assert_eq!(rule.execution_mode, ExecutionMode::AcpRoute);
+            assert_eq!(harnesses.get(&target).copied(), Some(true));
+        } else {
+            assert_eq!(rule.execution_mode, ExecutionMode::McpDirect);
+        }
         for fallback in rule.fallback_harnesses {
             assert_eq!(harnesses.get(&fallback).copied(), Some(true));
         }

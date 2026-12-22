@@ -482,7 +482,7 @@ To make the routing, session, permission, and observability mechanics concrete, 
 
 1. **Streaming Updates**: While analyzing the authentication module, `sec-auditor` emits ACP `session/update` notifications (`AgentThoughtChunk`, `ToolCall`, `ToolCallUpdate`, `AgentMessageChunk`). `route_update()` (`acp.rs:415-421`) forwards each `SessionUpdate` non-blockingly to `updates_tx`.
 2. **Progress Forwarding**: `ask_inner()` maps updates via `record_update()` (`acp.rs:424-441`) into `Progress::{Thought, ToolCall, Message, Other}` and sends them to `AssistantServer`'s `forward` task (`crates/server-core/src/mcp/assistant.rs:94-106`), which invokes `ctx.peer.notify_progress(ProgressNotificationParam)` when the client supplied a `progressToken`.
-3. **Shared Memory MCP Access**: `sec-auditor` calls `memory_get` / `memory_list` / `memory_set` (`crates/server-core/src/mcp/memory.rs:101-158`) against the loopback `scomp-memory` server (`127.0.0.1:0`) authenticated with the internal 32-byte Bearer token, persisting threat-model notes in `scomp-storage` under `GLOBAL_SECTOR`.
+3. **Shared Memory MCP Access**: `sec-auditor` calls `recall` / `search` / `note` (`crates/server-core/src/mcp/memory.rs:101-158`) against the loopback `scomp-memory` server (`127.0.0.1:0`) authenticated with the internal 32-byte Bearer token, persisting threat-model notes in `scomp-storage` under `GLOBAL_SECTOR`.
 4. **Permission Governance**: If `sec-auditor` requests a privileged action (e.g., applying a file edit or running a command) via `session/request_permission` (`RequestPermissionRequest`), the `AcpHarness::start()` `on_receive_request` callback looks up `&request.session_id` in `Sinks` (falling back to `self.config.permission_default`) and evaluates `choose_permission()` (`acp.rs:453-475`) against that session's effective `PermissionDefault::Reject` (from `security-audit-rule`), selecting `RejectOnce` (or `RejectAlways`, or `Cancelled` if no reject option exists) and responding with `RequestPermissionResponse`.
 5. **Turn Completion**: `sec-auditor` finishes its analysis and patch proposal and responds to `session/prompt` with `StopReason::EndTurn`, which `ask_inner()` maps into `TurnOutcome.stop_reason = CompletionStopReason::EndTurn`.
 
@@ -533,7 +533,7 @@ sequenceDiagram
     Agent-->>Harness: ACP session/update (AgentThoughtChunk, ToolCall)
     Harness-->>Ingress: Progress::Thought / Progress::ToolCall
     Ingress--)Client: MCP notifications/progress
-    Agent->>Memory: MCP memory_get / memory_set (Bearer internal token)
+    Agent->>Memory: MCP recall / note (Bearer internal token)
     Memory->>Store: Read/Write GLOBAL_SECTOR
     Store-->>Memory: MemoryEntry
     Memory-->>Agent: Tool result
@@ -600,7 +600,7 @@ stateDiagram-v2
   1. `connection.send_request(PromptRequest).block_task()` (or `open_session()`) fails while `connection.termination().is_some()` is `true`; `ask_inner()` detects the terminated connection and returns `HarnessError::Disconnected(reason)`.
   2. `TurnGuard::drop()` runs automatically on unwind/return, removes `session_id` from `Sinks`, and attempts `session/cancel` (ignoring send errors on a dead pipe).
   3. `HarnessRegistry` records a health failure on the harness and drops the dead `Live` handle (`dead.task.abort()` on next `connection_for()`).
-  4. **No Silent Retry**: Because the agent may have executed non-idempotent tool calls or `memory_set` writes prior to crashing, `AcpRouter` **never** silently retries a mid-turn process drop. It maps `HarnessError::Disconnected` to `RouterError::UpstreamDisconnected`, emits `AuditEvent::RequestFailed` (`ROUTER_UPSTREAM_DISCONNECTED`), and returns HTTP `502` / JSON-RPC `-32008` (`Retryability::SafeWithBackoff` for the caller).
+  4. **No Silent Retry**: Because the agent may have executed non-idempotent tool calls or `note` writes prior to crashing, `AcpRouter` **never** silently retries a mid-turn process drop. It maps `HarnessError::Disconnected` to `RouterError::UpstreamDisconnected`, emits `AuditEvent::RequestFailed` (`ROUTER_UPSTREAM_DISCONNECTED`), and returns HTTP `502` / JSON-RPC `-32008` (`Retryability::SafeWithBackoff` for the caller).
 
 ### 5.3 Execution Timeout
 
@@ -871,6 +871,9 @@ pub enum RoutingStrategy {
     DefaultOnly,
 }
 
+/// SQLite-backed `router_rules` rows also carry `execution_mode` (`"acp_route"` | `"mcp_direct"`)
+/// and a nullable `target_harness` (`None` when `execution_mode == "mcp_direct"`).
+/// ACP router evaluation MUST skip `mcp_direct` rows and only evaluate `acp_route` rules.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterRuleConfig {
     pub id: String,
@@ -1311,7 +1314,7 @@ All wire frames below trace the Section 4 reference scenario (*"Analyze authenti
     "update": {
       "sessionUpdate": "tool_call",
       "toolCallId": "call_mem_1",
-      "title": "scomp-memory/memory_get",
+      "title": "scomp-memory/recall",
       "status": "in_progress"
     }
   }

@@ -22,13 +22,7 @@ pub(super) const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const BUSY_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Canonical sorted list of MCP tools advertised by `scomp-core`.
-pub const EXPECTED_MCP_TOOLS: [&str; 5] = [
-    "ask_assistant",
-    "memory_delete",
-    "memory_get",
-    "memory_list",
-    "memory_set",
-];
+pub const EXPECTED_MCP_TOOLS: [&str; 5] = ["ask_assistant", "forget", "note", "recall", "search"];
 
 /// Collects and sorts tool names for comparison against [`EXPECTED_MCP_TOOLS`].
 #[must_use]

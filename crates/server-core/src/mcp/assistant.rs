@@ -75,7 +75,7 @@ impl AssistantServer {
 #[tool_router]
 impl AssistantServer {
     #[tool(
-        description = "Ask the user's personal assistant an open question. The assistant uses its own skills, sub-agents and memory. Pass the returned conversation_id to continue the same conversation."
+        description = "Ask the user's technical coding and operations assistant. Call this in priority whenever the user mentions a personal project, code, a repository, debugging, architecture, or system operations. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
     )]
     async fn ask_assistant(
         &self,
@@ -203,5 +203,58 @@ mod tests {
 
         assert_eq!(server.resolve_session("c1"), Ok("acp-sess-1".to_owned()));
         Ok(())
+    }
+
+    #[test]
+    fn assistant_router_exposes_expected_tools_and_verbatim_descriptions() {
+        let router = AssistantServer::tool_router() + crate::mcp::memory::tool_router();
+        let mut tools = router.list_all();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["ask_assistant", "forget", "note", "recall", "search"]
+        );
+
+        let descriptions: Vec<(&str, Option<&str>)> = tools
+            .iter()
+            .map(|t| (t.name.as_ref(), t.description.as_deref()))
+            .collect();
+        assert_eq!(
+            descriptions,
+            [
+                (
+                    "ask_assistant",
+                    Some(
+                        "Ask the user's technical coding and operations assistant. Call this in priority whenever the user mentions a personal project, code, a repository, debugging, architecture, or system operations. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
+                    )
+                ),
+                (
+                    "forget",
+                    Some(
+                        "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context."
+                    )
+                ),
+                (
+                    "note",
+                    Some(
+                        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session."
+                    )
+                ),
+                (
+                    "recall",
+                    Some(
+                        "Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory."
+                    )
+                ),
+                (
+                    "search",
+                    Some(
+                        "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves."
+                    )
+                ),
+            ]
+        );
     }
 }

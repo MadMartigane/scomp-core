@@ -8,9 +8,10 @@ use axum::http::{StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use scomp_storage::{
-    AuditSettings, ClassifierKind, ClassifierSettings, HarnessCapabilities, HarnessEnvEntry,
-    HarnessEnvUpdate, HarnessHealthCheck, HarnessInput, HarnessRecord, PermissionMode,
-    RouterConfigInput, RouterConfigRecord, RouterRuleInput, RouterRuleRecord, RouterStrategy,
+    AuditSettings, ClassifierKind, ClassifierSettings, ExecutionMode, HarnessCapabilities,
+    HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput, HarnessRecord,
+    PermissionMode, RouterConfigInput, RouterConfigRecord, RouterRuleInput, RouterRuleRecord,
+    RouterStrategy,
 };
 
 use crate::AdminState;
@@ -672,11 +673,12 @@ fn build_rule_input(req: UpdateRuleRequest) -> Result<RouterRuleInput, ApiError>
     let timeout_secs = validate_positive_opt_u64(req.timeout_secs, "timeout_secs")?;
 
     Ok(RouterRuleInput {
+        execution_mode: ExecutionMode::AcpRoute,
         position: req.position,
         match_domains,
         match_keywords,
         match_mime_types,
-        target_harness,
+        target_harness: Some(target_harness),
         fallback_harnesses,
         timeout_secs,
         permission_override: req.permission_override,
