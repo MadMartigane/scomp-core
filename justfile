@@ -58,6 +58,15 @@ ui:
 dist:
     cargo xtask dist
 
+# Print the current workspace version
+version:
+    cargo xtask version
+
+# Bump the workspace version (major|minor|patch|X.Y.Z) and regenerate Cargo.lock
+[positional-arguments]
+bump TARGET:
+    cargo xtask bump "$1"
+
 # Run lint, UI guardrails, and tests quickly
 check: lint check-ui test
 
@@ -67,6 +76,10 @@ ci: lint check-ui deny test dist
 # Check dependency advisories, licenses, bans, and sources
 deny:
     cargo deny --locked check
+
+# Update dependencies in Cargo.lock to the latest SemVer-compatible versions (respects pins in Cargo.toml)
+update:
+    cargo update
 
 # Build the scomp-core and fake-acp-agent binaries required by the MCP Client Simulator
 [private]

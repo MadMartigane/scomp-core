@@ -126,6 +126,38 @@ The tests use the in-repo fake ACP agent: no network and no real harness. `cargo
 - `just verify-mcp all --target sandbox`: run all 10 automated MCP verification scenarios from the CLI.
 - `just mcp-ask "<question>"`: send a single `ask_assistant` request with live progress output.
 
+## Releases
+
+Versions follow [SemVer](https://semver.org/spec/v2.0.0.html) and the git history follows [Conventional Commits](https://www.conventionalcommits.org/). The version is centralized in the root `Cargo.toml` (`[workspace.package] version = "X.Y.Z"`), inherited by every crate via `version.workspace = true`, and `scomp-core --version` reports it at compile time.
+
+Prerequisites:
+
+- [`just`](https://github.com/casey/just) for the `bump`, `version`, and `ci` recipes.
+- The pinned Rust toolchain from `rust-toolchain.toml`, installed through `rustup` (it includes the `wasm32-unknown-unknown` target).
+- Maintainers: the [`gh`](https://cli.github.com/) CLI, authenticated with `gh auth login`, to manage GitHub Releases (the release workflow itself uses the `gh` CLI preinstalled on its runner with the `GITHUB_TOKEN`).
+
+To cut a release:
+
+1. Bump the workspace version with `just bump major`, `just bump minor`, `just bump patch`, or an explicit `just bump X.Y.Z` (an explicit version must be strictly greater than the current one). The command rewrites only the `[workspace.package]` version line of `Cargo.toml` and lets Cargo regenerate `Cargo.lock`. `just version` (or `cargo xtask version`) prints the current version.
+2. Inspect `git diff`: only `Cargo.toml` and `Cargo.lock` must have changed.
+3. Update `CHANGELOG.md` manually: move the entries under `## [Unreleased]` into a new `## [X.Y.Z]` section dated with the release day (Keep a Changelog format).
+4. Run the full local CI suite: `just ci`.
+5. Commit the result as `chore: release vX.Y.Z`.
+6. Tag the commit and push both the branch and the tag: `git tag vX.Y.Z`, then `git push origin main vX.Y.Z`. A local coherence check before pushing: `test "v$(just version)" = "vX.Y.Z"`.
+
+Pushing the tag `vX.Y.Z` triggers the `Release` workflow (`.github/workflows/release.yml`), which:
+
+- fails fast before any build if the tag does not match the workspace version: the guard step captures the output of `cargo run --locked --package xtask -- version`, asserts that `v<version>` equals the tag name, writes `version` to `GITHUB_OUTPUT`, and exposes it as `jobs.build.outputs.version`, which the `publish` job receives as step-level `env.SCOMP_VERSION`;
+- builds the binary with `cargo run --locked --package xtask -- dist` and smoke-checks that `target/dist/scomp-core --version` reports the tagged version;
+- generates `scomp-core-x86_64-unknown-linux-gnu.sha256`, uploads both the binary and checksum file as artifacts, and verifies the checksum before publishing;
+- publishes a GitHub Release titled `scomp-core vX.Y.Z` with the binary (`scomp-core-x86_64-unknown-linux-gnu`) and its `.sha256` checksum attached (Linux x86_64) and auto-generated release notes;
+- creates a GitHub prerelease instead of a full release for SemVer pre-release tags (e.g. `v0.2.0-rc.1`): the release step passes `--prerelease` when the version carries a pre-release segment, i.e. a hyphen before any `+` build metadata (hyphens inside build metadata are ignored).
+
+Notes:
+
+- crates.io publication is intentionally excluded: the workspace sets `publish = false` in `Cargo.toml`.
+- `CHANGELOG.md` is maintained manually; `release-plz`/`git-cliff` automation is a deferred evolution.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

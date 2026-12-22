@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install binaryen
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Verify tag matches workspace version
+        id: version
+        run: |
+          version="$(cargo run --locked --package xtask -- version)"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Dist
+        run: cargo run --locked --package xtask -- dist
+      - name: Smoke check binary version
+        run: |
+          output="$(target/dist/scomp-core --version)"
+          echo "${output}"
+          test "${output}" = "scomp-core ${GITHUB_REF_NAME#v}"
+      - name: Prepare release asset
+        run: |
+          cp target/dist/scomp-core target/dist/scomp-core-x86_64-unknown-linux-gnu
+          (cd target/dist && sha256sum scomp-core-x86_64-unknown-linux-gnu > scomp-core-x86_64-unknown-linux-gnu.sha256)
+      - name: Upload release asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scomp-core-x86_64-unknown-linux-gnu
+          path: |
+            target/dist/scomp-core-x86_64-unknown-linux-gnu
+            target/dist/scomp-core-x86_64-unknown-linux-gnu.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release asset
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: scomp-core-x86_64-unknown-linux-gnu
+          path: target/dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOMP_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          (cd target/dist && sha256sum -c scomp-core-x86_64-unknown-linux-gnu.sha256)
+          # SemVer pre-release: a hyphen before any '+' build metadata marks a pre-release.
+          version_core="${SCOMP_VERSION%%+*}"
+          prerelease_args=()
+          if [[ "${version_core}" == *-* ]]; then
+            prerelease_args=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            target/dist/scomp-core-x86_64-unknown-linux-gnu \
+            target/dist/scomp-core-x86_64-unknown-linux-gnu.sha256 \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --generate-notes \
+            --title "scomp-core ${GITHUB_REF_NAME}" \
+            "${prerelease_args[@]}"
