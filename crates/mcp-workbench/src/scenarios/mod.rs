@@ -22,7 +22,49 @@ pub(super) const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const BUSY_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Canonical sorted list of MCP tools advertised by `scomp-core`.
-pub const EXPECTED_MCP_TOOLS: [&str; 5] = ["ask_assistant", "forget", "note", "recall", "search"];
+pub const EXPECTED_MCP_TOOLS: [&str; 7] = [
+    "ask_assistant",
+    "clarify",
+    "forget",
+    "note",
+    "recall",
+    "search",
+    "ship",
+];
+
+/// Verbatim `tools/list` descriptions advertised by `scomp-core`, paired with the sorted tool
+/// names from [`EXPECTED_MCP_TOOLS`]. The four memory tool descriptions are unchanged; the
+/// `ask_assistant`/`clarify`/`ship` texts mirror `crates/server-core/src/mcp/assistant.rs`.
+pub const EXPECTED_MCP_TOOL_DESCRIPTIONS: [(&str, &str); 7] = [
+    (
+        "ask_assistant",
+        "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.",
+    ),
+    (
+        "clarify",
+        "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it.",
+    ),
+    (
+        "forget",
+        "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.",
+    ),
+    (
+        "note",
+        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session.",
+    ),
+    (
+        "recall",
+        "Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory.",
+    ),
+    (
+        "search",
+        "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves.",
+    ),
+    (
+        "ship",
+        "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first.",
+    ),
+];
 
 /// Collects and sorts tool names for comparison against [`EXPECTED_MCP_TOOLS`].
 #[must_use]

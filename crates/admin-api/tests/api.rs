@@ -1493,10 +1493,12 @@ async fn router_rules_list_ordering_404_and_validation() -> Result<(), Box<dyn s
         ids,
         vec![
             "system-ask-agent",
+            "system-mcp-clarify",
             "system-mcp-forget",
             "system-mcp-note",
             "system-mcp-recall",
             "system-mcp-search",
+            "system-mcp-ship",
             "rule-top",
             "rule-a",
             "rule-b",
@@ -1675,17 +1677,34 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     .await?;
     assert_eq!(forged_mode_put.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // All 7 rules (sys-proc, system-ask-agent, 4 seeded system-mcp-*, user-proc) are readable in order.
+    // All 9 rules are readable in position ASC, id ASC order: sys-proc, system-ask-agent,
+    // the two user-origin acp_route rows seeded by migration 0007 (system-mcp-clarify at
+    // index 2, system-mcp-ship at index 7), the 4 system-origin seeded system-mcp-* rows,
+    // and user-proc.
     let list = call(&app, "GET", "/api/router/rules", Some(&cookie), None).await?;
     assert_eq!(list.status, StatusCode::OK);
     let rules = list.body.as_array().ok_or("expected array")?;
-    assert_eq!(rules.len(), 7);
+    assert_eq!(rules.len(), 9);
     assert_eq!(rules[0]["id"], "sys-proc");
     assert_eq!(rules[0]["origin"], "system");
     assert_eq!(rules[0]["execution_mode"], "acp_route");
     assert_eq!(rules[1]["id"], "system-ask-agent");
     assert_eq!(rules[1]["origin"], "user");
     assert_eq!(rules[1]["execution_mode"], "acp_route");
+    // Migration 0007 seeds system-mcp-clarify/system-mcp-ship with origin = 'user'
+    // (coordinator decision D1): readable and editable like any user rule, targeting
+    // the fresh-DB default harness "agy".
+    assert_eq!(rules[2]["id"], "system-mcp-clarify");
+    assert_eq!(rules[2]["origin"], "user");
+    assert_eq!(rules[2]["execution_mode"], "acp_route");
+    assert_eq!(rules[2]["position"], 0);
+    assert_eq!(rules[2]["match_keywords"], json!(["clarify"]));
+    assert_eq!(rules[2]["match_domains"], json!([]));
+    assert_eq!(rules[2]["match_mime_types"], json!([]));
+    assert_eq!(rules[2]["target_harness"], "agy");
+    assert_eq!(rules[2]["fallback_harnesses"], json!([]));
+    assert_eq!(rules[2]["timeout_secs"], Value::Null);
+    assert_eq!(rules[2]["permission_override"], Value::Null);
     for (idx, expected_id) in [
         "system-mcp-forget",
         "system-mcp-note",
@@ -1695,16 +1714,27 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     .iter()
     .enumerate()
     {
-        let rule = &rules[idx + 2];
+        let rule = &rules[idx + 3];
         assert_eq!(rule["id"], *expected_id);
         assert_eq!(rule["origin"], "system");
         assert_eq!(rule["execution_mode"], "mcp_direct");
         assert_eq!(rule["target_harness"], Value::Null);
         assert_eq!(rule["fallback_harnesses"], json!([]));
     }
-    assert_eq!(rules[6]["id"], "user-proc");
-    assert_eq!(rules[6]["origin"], "user");
-    assert_eq!(rules[6]["execution_mode"], "acp_route");
+    assert_eq!(rules[7]["id"], "system-mcp-ship");
+    assert_eq!(rules[7]["origin"], "user");
+    assert_eq!(rules[7]["execution_mode"], "acp_route");
+    assert_eq!(rules[7]["position"], 0);
+    assert_eq!(rules[7]["match_keywords"], json!(["ship"]));
+    assert_eq!(rules[7]["match_domains"], json!([]));
+    assert_eq!(rules[7]["match_mime_types"], json!([]));
+    assert_eq!(rules[7]["target_harness"], "agy");
+    assert_eq!(rules[7]["fallback_harnesses"], json!([]));
+    assert_eq!(rules[7]["timeout_secs"], Value::Null);
+    assert_eq!(rules[7]["permission_override"], Value::Null);
+    assert_eq!(rules[8]["id"], "user-proc");
+    assert_eq!(rules[8]["origin"], "user");
+    assert_eq!(rules[8]["execution_mode"], "acp_route");
 
     let get_sys = call(
         &app,
@@ -1719,6 +1749,8 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     assert_eq!(get_sys.body["execution_mode"], "acp_route");
 
     // Editing or deleting any system rule (including seeded system-mcp-*) returns 403 Forbidden.
+    // The two migration-0007 rows (system-mcp-clarify/system-mcp-ship) are user-origin per
+    // decision D1, so they are deliberately NOT in this loop — they remain editable.
     for sys_id in [
         "sys-proc",
         "system-mcp-forget",

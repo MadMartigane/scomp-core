@@ -1624,10 +1624,12 @@ mod tests {
             listed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             vec![
                 "system-ask-agent",
+                "system-mcp-clarify",
                 "system-mcp-forget",
                 "system-mcp-note",
                 "system-mcp-recall",
                 "system-mcp-search",
+                "system-mcp-ship",
                 "rule-top",
                 "rule-a",
                 "rule-b",
@@ -1886,10 +1888,12 @@ mod tests {
             vec![
                 "sys-memory",
                 "system-ask-agent",
+                "system-mcp-clarify",
                 "system-mcp-forget",
                 "system-mcp-note",
                 "system-mcp-recall",
                 "system-mcp-search",
+                "system-mcp-ship",
                 "user-custom",
             ]
         );

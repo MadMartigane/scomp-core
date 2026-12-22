@@ -51,6 +51,9 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(include_str!(
         "../migrations/0006_system_mcp_memory_rules.sql"
     )),
+    Migration::Sql(include_str!(
+        "../migrations/0007_system_mcp_clarify_ship_rules.sql"
+    )),
 ];
 
 /// Errors raised by the storage layer.
@@ -233,6 +236,10 @@ mod tests {
             "0006_system_mcp_memory_rules.sql",
             "ddc277e28c19ede05a2102739c7155e00db65a88dfc1039a598e2f3e645ec30b",
         ),
+        (
+            "0007_system_mcp_clarify_ship_rules.sql",
+            "3954cb6f27f6ea5d30a3ca41dc0407240d028d4c90d9208d517dd81fc8a74d3f",
+        ),
     ];
 
     fn sql_migration(index: usize) -> Result<&'static str, Box<dyn std::error::Error>> {
@@ -272,7 +279,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 6);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 7);
         Ok(())
     }
 
@@ -281,7 +288,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 6);
+        assert_eq!(Store::open(&path)?.schema_version()?, 7);
         Ok(())
     }
 
@@ -326,7 +333,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
 
         let migrated = store
             .router_rule_get("legacy-rule")?
@@ -365,6 +372,18 @@ mod tests {
             conn.execute_batch(sql_migration(index)?)?;
         }
         conn.pragma_update(None, "user_version", 3_u32)?;
+        Ok(conn)
+    }
+
+    /// Builds a v6 database by applying migrations 0..=5 (SQL scripts 0001-0004 and
+    /// 0006 plus the EnsureColumn step) and setting `user_version = 6`, so that
+    /// `Store::open` applies only migration 0007.
+    fn create_v6_database(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+        let conn = create_v3_database(path)?;
+        conn.execute_batch(sql_migration(3)?)?;
+        ensure_column(&conn, "acp_harnesses", "model", "TEXT")?;
+        conn.execute_batch(sql_migration(5)?)?;
+        conn.pragma_update(None, "user_version", 6_u32)?;
         Ok(conn)
     }
 
@@ -420,7 +439,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
         assert_eq!(
             store.router_config_get()?.default_harness.as_deref(),
             Some("omp")
@@ -484,6 +503,10 @@ mod tests {
             audit: config.audit,
         })?;
         assert!(fresh.router_rule_delete("system-ask-agent")?);
+        // The 0007-seeded rows are origin = 'user' (decision D1), so they are
+        // deletable; system-origin rows would return Forbidden here.
+        assert!(fresh.router_rule_delete("system-mcp-clarify")?);
+        assert!(fresh.router_rule_delete("system-mcp-ship")?);
         assert!(!fresh.harness_set_enabled("agy", false)?.enabled);
         Ok(())
     }
@@ -500,7 +523,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model, None);
         Ok(())
@@ -521,7 +544,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-medium"));
         Ok(())
@@ -559,7 +582,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
 
         let sys_rule = store
             .router_rule_get("legacy-sys")?
@@ -644,7 +667,7 @@ mod tests {
 
         drop(store);
         let reopened = Store::open(&path)?;
-        assert_eq!(reopened.schema_version()?, 6);
+        assert_eq!(reopened.schema_version()?, 7);
         let mcp_ids: Vec<String> = reopened
             .router_rule_list()?
             .into_iter()
@@ -660,6 +683,104 @@ mod tests {
                 "system-mcp-search",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v6_to_v7_seeds_clarify_and_ship_acp_route_rules() -> TestResult {
+        // (a) Fresh database: both rows are seeded with the exact expected values.
+        let fresh = Store::open_in_memory()?;
+        assert_eq!(fresh.schema_version()?, 7);
+        for (id, keyword) in [
+            ("system-mcp-clarify", "clarify"),
+            ("system-mcp-ship", "ship"),
+        ] {
+            let rule = fresh
+                .router_rule_get(id)?
+                .ok_or_else(|| format!("expected seeded rule {id}"))?;
+            assert_eq!(rule.origin, RuleOrigin::User);
+            assert_eq!(rule.execution_mode, ExecutionMode::AcpRoute);
+            assert_eq!(rule.position, 0);
+            assert_eq!(rule.target_harness.as_deref(), Some("agy"));
+            assert!(rule.match_domains.is_empty());
+            assert_eq!(rule.match_keywords, vec![keyword]);
+            assert!(rule.match_mime_types.is_empty());
+            assert!(rule.fallback_harnesses.is_empty());
+            assert_eq!(rule.timeout_secs, None);
+            assert_eq!(rule.permission_override, None);
+        }
+
+        // (d) Idempotency: executing the 0007 script a second time leaves exactly
+        // the two rows (INSERT OR IGNORE) and adds no other rows.
+        let script = sql_migration(6)?;
+        fresh.with_conn(|conn| {
+            conn.execute_batch(script)?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM router_rules WHERE id IN ('system-mcp-clarify', 'system-mcp-ship')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 2);
+            Ok(())
+        })?;
+        assert_eq!(fresh.router_rule_list()?.len(), 7);
+
+        let dir = tempfile::tempdir()?;
+
+        // (b) Upgrade path: a v6 database gets only migration 0007 applied; the
+        // pre-existing rows are untouched.
+        let path = dir.path().join("v6.db");
+        {
+            let conn = create_v6_database(&path)?;
+            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, 6);
+        }
+        let upgraded = Store::open(&path)?;
+        assert_eq!(upgraded.schema_version()?, 7);
+        let ids: Vec<String> = upgraded
+            .router_rule_list()?
+            .into_iter()
+            .map(|rule| rule.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "system-ask-agent",
+                "system-mcp-clarify",
+                "system-mcp-forget",
+                "system-mcp-note",
+                "system-mcp-recall",
+                "system-mcp-search",
+                "system-mcp-ship",
+            ]
+        );
+        let clarify = upgraded
+            .router_rule_get("system-mcp-clarify")?
+            .ok_or("expected system-mcp-clarify")?;
+        assert_eq!(clarify.origin, RuleOrigin::User);
+        assert_eq!(clarify.execution_mode, ExecutionMode::AcpRoute);
+        assert_eq!(clarify.target_harness.as_deref(), Some("agy"));
+        let ask_agent = upgraded
+            .router_rule_get("system-ask-agent")?
+            .ok_or("expected system-ask-agent")?;
+        assert_eq!(ask_agent.origin, RuleOrigin::User);
+        assert_eq!(ask_agent.target_harness.as_deref(), Some("agy"));
+
+        // (c) Guard semantics: a v6 database with default_harness = NULL gets no
+        // new rows, while the pre-existing rows remain.
+        let guard_path = dir.path().join("v6-null-default.db");
+        {
+            let conn = create_v6_database(&guard_path)?;
+            conn.execute(
+                "UPDATE router_config SET default_harness = NULL WHERE id = 1",
+                [],
+            )?;
+        }
+        let guarded = Store::open(&guard_path)?;
+        assert_eq!(guarded.schema_version()?, 7);
+        assert!(guarded.router_rule_get("system-mcp-clarify")?.is_none());
+        assert!(guarded.router_rule_get("system-mcp-ship")?.is_none());
+        assert!(guarded.router_rule_get("system-ask-agent")?.is_some());
         Ok(())
     }
 

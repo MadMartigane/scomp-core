@@ -3,8 +3,9 @@
 use tokio::sync::broadcast;
 
 use super::{
-    ASK_TIMEOUT, EXPECTED_MCP_TOOLS, ScenarioContext, ScenarioOutcome, ask_turn,
-    is_conversation_id, sorted_tool_names, step, with_http_target, with_sandbox,
+    ASK_TIMEOUT, EXPECTED_MCP_TOOL_DESCRIPTIONS, EXPECTED_MCP_TOOLS, ScenarioContext,
+    ScenarioOutcome, ask_turn, is_conversation_id, sorted_tool_names, step, with_http_target,
+    with_sandbox,
 };
 use crate::mcp_client::{McpEndpoint, list_tools, probe_http_auth};
 use crate::model::{
@@ -24,14 +25,38 @@ async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> Scenari
     let endpoint = McpEndpoint::http(mcp_url, bearer_token);
     let tools = list_tools(&endpoint).await?;
     let names = sorted_tool_names(tools.iter().map(|t| t.name.as_str()));
-    let passed = names == EXPECTED_MCP_TOOLS;
+    let mut advertised: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.as_str(),
+                tool.description.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect();
+    advertised.sort_unstable();
+
+    let names_ok = names == EXPECTED_MCP_TOOLS;
+    let descriptions_ok = advertised.as_slice() == EXPECTED_MCP_TOOL_DESCRIPTIONS;
+    let passed = names_ok && descriptions_ok;
+
     let detail = format!("advertised tools: {names:?}");
     let summary = if passed {
-        format!("tools/list returned exact contract {EXPECTED_MCP_TOOLS:?}")
+        format!(
+            "tools/list returned exact contract {EXPECTED_MCP_TOOLS:?} with verbatim descriptions"
+        )
     } else {
-        format!("expected {EXPECTED_MCP_TOOLS:?}, got {names:?}")
+        format!("expected {EXPECTED_MCP_TOOLS:?} with verbatim descriptions, got {names:?}")
     };
-    Ok((summary, vec![step("Verify tools/list", passed, detail)]))
+    let steps = vec![
+        step("Verify tools/list", names_ok, detail),
+        step(
+            "Verify verbatim tool descriptions",
+            descriptions_ok,
+            format!("advertised descriptions: {advertised:?}"),
+        ),
+    ];
+    Ok((summary, steps))
 }
 
 pub(super) async fn run_http_auth(ctx: &ScenarioContext) -> ScenarioOutcome {

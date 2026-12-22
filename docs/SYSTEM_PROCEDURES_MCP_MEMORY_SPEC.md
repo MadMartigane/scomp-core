@@ -10,7 +10,7 @@ This specification translates the functional requirements for:
    - `user` (personal) procedures support full lifecycle management (create, read, update, delete) via the Admin API and Admin UI.
    - `system` procedures are readable/visible in the Admin API and Admin UI, but MUST NOT be created, modified, edited, or deleted by users (`403 Forbidden` in backend, read-only in UI).
 4. **Direct MCP Exposure of Memory Procedures**: Expose the 4 canonical shared-memory operations (`recall`, `note`, `search`, `forget`) directly on both the public MCP server (`AssistantServer`) and the internal loopback `scomp-memory` server, and persist them as real read-only `origin = 'system'`, `execution_mode = 'mcp_direct'` rows in `router_rules`.
-5. **Explicit Execution Mode Separation**: Distinguish ACP-routed rules (`execution_mode = 'acp_route'`) from direct in-process MCP procedures (`execution_mode = 'mcp_direct'`). Future ACP router evaluators MUST filter to `execution_mode = 'acp_route'` so `mcp_direct` rows are skipped during ACP routing. `system-ask-agent` remains `origin = 'user'`, `execution_mode = 'acp_route'`.
+5. **Explicit Execution Mode Separation**: Distinguish ACP-routed rules (`execution_mode = 'acp_route'`) from direct in-process MCP procedures (`execution_mode = 'mcp_direct'`). Future ACP router evaluators MUST filter to `execution_mode = 'acp_route'` so `mcp_direct` rows are skipped during ACP routing. `system-ask-agent` remains `origin = 'user'`, `execution_mode = 'acp_route'`; migration 0007 seeds `system-mcp-clarify` and `system-mcp-ship` with the same `origin = 'user'`, `execution_mode = 'acp_route'`.
 
 ## 2. Data Model & Storage (`crates/storage`)
 
@@ -82,6 +82,31 @@ Rebuilds `router_rules` inside `migrate()`'s `IMMEDIATE` transaction to:
   - `RuleOrigin::User` -> deletes row and returns `Ok(true)`.
 - Internal Rust storage methods keep their `Store::memory_*` names unchanged.
 
+### 2.4 Migration `0007_system_mcp_clarify_ship_rules.sql`
+
+Seeds the two ACP-routed MCP tools (`clarify`, `ship`) as `router_rules` rows so they surface in the Admin API and Admin UI next to the existing tools. The migration is registered as the 7th `MIGRATIONS` entry, so `PRAGMA user_version` advances from `6` to `7`.
+
+It contains two guarded `INSERT OR IGNORE ... SELECT ... FROM router_config` statements (one per tool), mirroring 0004's `system-ask-agent` seed pattern: the rows are skipped when no enabled default harness is set (guard: `id = 1 AND default_harness IS NOT NULL AND EXISTS (SELECT 1 FROM acp_harnesses WHERE name = router_config.default_harness AND enabled = 1)`).
+
+Exact row values:
+
+| column | `system-mcp-clarify` row | `system-mcp-ship` row |
+| --- | --- | --- |
+| `id` | `system-mcp-clarify` | `system-mcp-ship` |
+| `origin` | `user` (coordinator decision D1) | `user` |
+| `execution_mode` | `acp_route` | `acp_route` |
+| `position` | `0` | `0` |
+| `match_domains_json` | `[]` | `[]` |
+| `match_keywords_json` | `["clarify"]` | `["ship"]` |
+| `match_mime_types_json` | `[]` | `[]` |
+| `target_harness` | `router_config.default_harness` at migration time (guarded SELECT) | same |
+| `fallback_harnesses_json` | `[]` | `[]` |
+| `timeout_secs` | `NULL` | `NULL` |
+| `permission_override` | `NULL` | `NULL` |
+| `created_at` / `updated_at` | `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` | same |
+
+`origin = 'user'` (decision D1): a `system`-origin `acp_route` row would be read-only (`check_rule_mutable_tx`) and would permanently block disable/delete of its target harness (`ensure_harness_unreferenced_tx`); with `origin = 'user'` the rows remain manageable exactly like `system-ask-agent`.
+
 ## 3. Admin API (`crates/admin-api`)
 
 - `ApiError::forbidden(message)` maps `StoreError::Forbidden` to HTTP `403 Forbidden` with JSON `{"error": "<message>"}`.
@@ -101,9 +126,13 @@ Rebuilds `router_rules` inside `migrate()`'s `IMMEDIATE` transaction to:
 ## 5. Direct MCP Exposure & Tool Descriptions (`crates/server-core`)
 
 - The shared `tool_router::<S>()` in `crates/server-core/src/mcp/memory.rs` serves both the public `AssistantServer` (`/mcp` HTTP and `stdio`) and the internal loopback `scomp-memory` server.
-- All 5 public MCP tools and their exact agreed descriptions:
+- All 7 public MCP tools and their exact agreed descriptions:
   - `ask_assistant`:
-    > Ask the user's technical coding and operations assistant. Call this in priority whenever the user mentions a personal project, code, a repository, debugging, architecture, or system operations. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.
+    > Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.
+  - `clarify`:
+    > Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it.
+  - `ship`:
+    > Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first.
   - `recall` (replaces `memory_get`):
     > Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory.
   - `note` (replaces `memory_set`):
@@ -112,13 +141,13 @@ Rebuilds `router_rules` inside `migrate()`'s `IMMEDIATE` transaction to:
     > Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves.
   - `forget` (replaces `memory_delete`):
     > Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.
-- Both HTTP (`/mcp`) and `stdio` MCP clients discover all 5 tools (`ask_assistant`, `forget`, `note`, `recall`, `search`) via `tools/list` and can read, write, browse, and delete shared `global` memory directly.
+- Both HTTP (`/mcp`) and `stdio` MCP clients discover all 7 tools (`ask_assistant`, `clarify`, `forget`, `note`, `recall`, `search`, `ship`) via `tools/list` and can read, write, browse, and delete shared `global` memory directly.
 - The internal loopback `scomp-memory` server continues to work identically for ACP harnesses, sharing the same `Store` and validation logic.
 
 ## 6. Verification Plan
 
-- Storage unit tests: migrations v3 and v6 (fresh and v5->v6 upgrade), `RuleOrigin` and `ExecutionMode` serialization, `CHECK` constraints, `idx_router_rules_position`, `Forbidden` on system rule update/delete, and `harness_references` ignoring `mcp_direct` rows.
-- Admin API integration tests: `origin`, `execution_mode`, and nullable `target_harness` on `GET`, `422` when forging `origin` or `execution_mode`, `403 Forbidden` on `PUT`/`DELETE` of all system rules including `system-mcp-*`, normal CRUD on user rules.
+- Storage unit tests: migrations v3, v6, and v7 (fresh and upgrade paths, including the v6->v7 seeding of `system-mcp-clarify`/`system-mcp-ship`), `RuleOrigin` and `ExecutionMode` serialization, `CHECK` constraints, `idx_router_rules_position`, `Forbidden` on system rule update/delete, and `harness_references` ignoring `mcp_direct` rows.
+- Admin API integration tests: `origin`, `execution_mode`, and nullable `target_harness` on `GET`, `422` when forging `origin` or `execution_mode`, `403 Forbidden` on `PUT`/`DELETE` of every `origin = "system"` rule (including the 4 seeded system-origin `system-mcp-*` rows), while the user-origin `system-mcp-clarify`/`system-mcp-ship` rows seeded by migration 0007 follow normal CRUD on user rules.
 - Admin UI unit tests & checks: `execution_badge`, `format_rule_target`, and `cargo xtask check-ui`.
-- E2E & workbench tests: `tools/list` exposes `ask_assistant`, `forget`, `note`, `recall`, and `search` with exact verbatim descriptions; direct MCP client calls to `note`, `recall`, `search`, and `forget` succeed end-to-end.
+- E2E & workbench tests: `tools/list` exposes `ask_assistant`, `clarify`, `forget`, `note`, `recall`, `search`, and `ship` with exact verbatim descriptions; direct MCP client calls to `note`, `recall`, `search`, and `forget` succeed end-to-end.
 - Full workspace validation: `just check` and `just ci`.

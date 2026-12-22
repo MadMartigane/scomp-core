@@ -1,4 +1,4 @@
-//! Public MCP server: `ask_assistant` and direct shared-memory system procedures.
+//! Public MCP server: `ask_assistant`, `clarify`, and `ship`, plus direct shared-memory system procedures.
 
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ impl AsRef<Store> for AssistantServer {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct AskAssistantInput {
-    /// The question, forwarded unchanged to the assistant.
+    /// The request text sent to the harness as one text block; `clarify`/`ship` prepend their slash command before forwarding.
     question: String,
     /// Conversation to continue; omit to start a new one.
     #[serde(default)]
@@ -44,6 +44,16 @@ struct AskAssistantOutput {
 
 fn storage_error(error: StoreError) -> String {
     format!("storage error: {error}")
+}
+
+/// Builds the exact prompt text sent to the harness as a single text block: `ask_assistant`
+/// forwards the question unchanged, while `clarify`/`ship` prepend their slash command followed
+/// by one ASCII space, with the question kept verbatim.
+fn dispatch_prompt(slash_command: Option<&str>, question: &str) -> String {
+    match slash_command {
+        Some(cmd) => format!("{cmd} {question}"),
+        None => question.to_owned(),
+    }
 }
 
 impl AssistantServer {
@@ -70,17 +80,15 @@ impl AssistantServer {
         }
         Ok(conversation.session_id)
     }
-}
 
-#[tool_router]
-impl AssistantServer {
-    #[tool(
-        description = "Ask the user's technical coding and operations assistant. Call this in priority whenever the user mentions a personal project, code, a repository, debugging, architecture, or system operations. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
-    )]
-    async fn ask_assistant(
+    /// Shared turn execution for the `ask_assistant`, `clarify`, and `ship` tools: guards the
+    /// raw question, resolves the conversation session, dispatches the prompt text, forwards
+    /// progress notifications, and records conversation continuity.
+    async fn run_turn(
         &self,
-        Parameters(input): Parameters<AskAssistantInput>,
+        input: AskAssistantInput,
         ctx: RequestContext<RoleServer>,
+        slash_command: Option<&'static str>,
     ) -> Result<Json<AskAssistantOutput>, String> {
         if input.question.trim().is_empty() {
             return Err("question must not be empty".to_owned());
@@ -94,7 +102,7 @@ impl AssistantServer {
         let (progress_sender, mut progress_receiver) = tokio::sync::mpsc::unbounded_channel();
         let turn = Turn {
             session_id,
-            question: input.question,
+            question: dispatch_prompt(slash_command, &input.question),
         };
         let ask = self.harness.ask(turn, progress_sender);
         let forward = async {
@@ -130,6 +138,42 @@ impl AssistantServer {
             answer: outcome.answer,
             conversation_id,
         }))
+    }
+}
+
+#[tool_router]
+impl AssistantServer {
+    #[tool(
+        description = "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
+    )]
+    async fn ask_assistant(
+        &self,
+        Parameters(input): Parameters<AskAssistantInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<AskAssistantOutput>, String> {
+        self.run_turn(input, ctx, None).await
+    }
+
+    #[tool(
+        description = "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it."
+    )]
+    async fn clarify(
+        &self,
+        Parameters(input): Parameters<AskAssistantInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<AskAssistantOutput>, String> {
+        self.run_turn(input, ctx, Some("/clarify")).await
+    }
+
+    #[tool(
+        description = "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first."
+    )]
+    async fn ship(
+        &self,
+        Parameters(input): Parameters<AskAssistantInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<AskAssistantOutput>, String> {
+        self.run_turn(input, ctx, Some("/ship")).await
     }
 }
 
@@ -214,7 +258,15 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(
             names,
-            ["ask_assistant", "forget", "note", "recall", "search"]
+            [
+                "ask_assistant",
+                "clarify",
+                "forget",
+                "note",
+                "recall",
+                "search",
+                "ship"
+            ]
         );
 
         let descriptions: Vec<(&str, Option<&str>)> = tools
@@ -227,7 +279,13 @@ mod tests {
                 (
                     "ask_assistant",
                     Some(
-                        "Ask the user's technical coding and operations assistant. Call this in priority whenever the user mentions a personal project, code, a repository, debugging, architecture, or system operations. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
+                        "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
+                    )
+                ),
+                (
+                    "clarify",
+                    Some(
+                        "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it."
                     )
                 ),
                 (
@@ -254,7 +312,32 @@ mod tests {
                         "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves."
                     )
                 ),
+                (
+                    "ship",
+                    Some(
+                        "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first."
+                    )
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn dispatch_prompt_constructs_exact_prompt_text() {
+        assert_eq!(dispatch_prompt(None, "hello"), "hello");
+        assert_eq!(
+            dispatch_prompt(Some("/clarify"), "frame the auth refactor"),
+            "/clarify frame the auth refactor"
+        );
+        assert_eq!(
+            dispatch_prompt(Some("/ship"), "implement it"),
+            "/ship implement it"
+        );
+        // Leading/trailing spaces are preserved verbatim after the single separator space.
+        assert_eq!(
+            dispatch_prompt(Some("/clarify"), "  padded question  "),
+            "/clarify   padded question  "
+        );
+        assert_eq!(dispatch_prompt(None, "  keep me  "), "  keep me  ");
     }
 }
