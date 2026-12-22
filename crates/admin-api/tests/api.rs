@@ -1491,7 +1491,16 @@ async fn router_rules_list_ordering_404_and_validation() -> Result<(), Box<dyn s
         .collect();
     assert_eq!(
         ids,
-        vec!["system-ask-agent", "rule-top", "rule-a", "rule-b"]
+        vec![
+            "system-ask-agent",
+            "system-mcp-forget",
+            "system-mcp-note",
+            "system-mcp-recall",
+            "system-mcp-search",
+            "rule-top",
+            "rule-a",
+            "rule-b",
+        ]
     );
 
     // 404 on GET / PUT / DELETE for missing rule ID
@@ -1597,11 +1606,12 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
         "sys-proc",
         scomp_storage::RuleOrigin::System,
         &scomp_storage::RouterRuleInput {
+            execution_mode: scomp_storage::ExecutionMode::AcpRoute,
             position: 0,
             match_domains: vec!["memory".to_owned()],
             match_keywords: vec![],
             match_mime_types: vec![],
-            target_harness: "h-sys".to_owned(),
+            target_harness: Some("h-sys".to_owned()),
             fallback_harnesses: vec![],
             timeout_secs: None,
             permission_override: None,
@@ -1618,8 +1628,9 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     .await?;
     assert_eq!(created_user.status, StatusCode::CREATED);
     assert_eq!(created_user.body["origin"], "user");
+    assert_eq!(created_user.body["execution_mode"], "acp_route");
 
-    // Clients cannot forge `"origin": "system"` on POST or PUT (rejected with 422).
+    // Clients cannot forge `"origin": "system"` or `"execution_mode": "mcp_direct"` on POST or PUT (rejected with 422).
     let forged_post = call(
         &app,
         "POST",
@@ -1629,6 +1640,16 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     )
     .await?;
     assert_eq!(forged_post.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let forged_mode_post = call(
+        &app,
+        "POST",
+        "/api/router/rules",
+        Some(&cookie),
+        Some(json!({ "id": "forged-mcp", "execution_mode": "mcp_direct", "position": 2, "target_harness": "h-sys" })),
+    )
+    .await?;
+    assert_eq!(forged_mode_post.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let mut forged_put_body = full_rule_put(2, "h-sys", json!([]));
     forged_put_body["origin"] = json!("system");
@@ -1642,17 +1663,48 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     .await?;
     assert_eq!(forged_put.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Both rules are readable via GET /api/router/rules and GET /api/router/rules/{id}.
+    let mut forged_mode_put_body = full_rule_put(2, "h-sys", json!([]));
+    forged_mode_put_body["execution_mode"] = json!("mcp_direct");
+    let forged_mode_put = call(
+        &app,
+        "PUT",
+        "/api/router/rules/user-proc",
+        Some(&cookie),
+        Some(forged_mode_put_body),
+    )
+    .await?;
+    assert_eq!(forged_mode_put.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // All 7 rules (sys-proc, system-ask-agent, 4 seeded system-mcp-*, user-proc) are readable in order.
     let list = call(&app, "GET", "/api/router/rules", Some(&cookie), None).await?;
     assert_eq!(list.status, StatusCode::OK);
     let rules = list.body.as_array().ok_or("expected array")?;
-    assert_eq!(rules.len(), 3);
+    assert_eq!(rules.len(), 7);
     assert_eq!(rules[0]["id"], "sys-proc");
     assert_eq!(rules[0]["origin"], "system");
+    assert_eq!(rules[0]["execution_mode"], "acp_route");
     assert_eq!(rules[1]["id"], "system-ask-agent");
     assert_eq!(rules[1]["origin"], "user");
-    assert_eq!(rules[2]["id"], "user-proc");
-    assert_eq!(rules[2]["origin"], "user");
+    assert_eq!(rules[1]["execution_mode"], "acp_route");
+    for (idx, expected_id) in [
+        "system-mcp-forget",
+        "system-mcp-note",
+        "system-mcp-recall",
+        "system-mcp-search",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rule = &rules[idx + 2];
+        assert_eq!(rule["id"], *expected_id);
+        assert_eq!(rule["origin"], "system");
+        assert_eq!(rule["execution_mode"], "mcp_direct");
+        assert_eq!(rule["target_harness"], Value::Null);
+        assert_eq!(rule["fallback_harnesses"], json!([]));
+    }
+    assert_eq!(rules[6]["id"], "user-proc");
+    assert_eq!(rules[6]["origin"], "user");
+    assert_eq!(rules[6]["execution_mode"], "acp_route");
 
     let get_sys = call(
         &app,
@@ -1664,38 +1716,47 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     .await?;
     assert_eq!(get_sys.status, StatusCode::OK);
     assert_eq!(get_sys.body["origin"], "system");
+    assert_eq!(get_sys.body["execution_mode"], "acp_route");
 
-    // Editing or deleting a system rule returns 403 Forbidden.
-    let put_sys = call(
-        &app,
-        "PUT",
-        "/api/router/rules/sys-proc",
-        Some(&cookie),
-        Some(json!({
-            "position": 10,
-            "match_domains": [],
-            "match_keywords": [],
-            "match_mime_types": [],
-            "target_harness": "h-sys",
-            "fallback_harnesses": [],
-            "timeout_secs": null,
-            "permission_override": null
-        })),
-    )
-    .await?;
-    assert_eq!(put_sys.status, StatusCode::FORBIDDEN);
+    // Editing or deleting any system rule (including seeded system-mcp-*) returns 403 Forbidden.
+    for sys_id in [
+        "sys-proc",
+        "system-mcp-forget",
+        "system-mcp-note",
+        "system-mcp-recall",
+        "system-mcp-search",
+    ] {
+        let put_sys = call(
+            &app,
+            "PUT",
+            &format!("/api/router/rules/{sys_id}"),
+            Some(&cookie),
+            Some(json!({
+                "position": 10,
+                "match_domains": [],
+                "match_keywords": [],
+                "match_mime_types": [],
+                "target_harness": "h-sys",
+                "fallback_harnesses": [],
+                "timeout_secs": null,
+                "permission_override": null
+            })),
+        )
+        .await?;
+        assert_eq!(put_sys.status, StatusCode::FORBIDDEN);
 
-    let del_sys = call(
-        &app,
-        "DELETE",
-        "/api/router/rules/sys-proc",
-        Some(&cookie),
-        None,
-    )
-    .await?;
-    assert_eq!(del_sys.status, StatusCode::FORBIDDEN);
+        let del_sys = call(
+            &app,
+            "DELETE",
+            &format!("/api/router/rules/{sys_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await?;
+        assert_eq!(del_sys.status, StatusCode::FORBIDDEN);
+    }
 
-    // Verify the system rule remained completely unchanged after rejected PUT/DELETE.
+    // Verify the system rules remained completely unchanged after rejected PUT/DELETE.
     let after_sys = call(
         &app,
         "GET",
@@ -1706,8 +1767,32 @@ async fn system_router_rules_are_readable_but_forbidden_to_edit_or_delete()
     .await?;
     assert_eq!(after_sys.status, StatusCode::OK);
     assert_eq!(after_sys.body["origin"], "system");
+    assert_eq!(after_sys.body["execution_mode"], "acp_route");
     assert_eq!(after_sys.body["position"], 0);
     assert_eq!(after_sys.body["match_domains"], json!(["memory"]));
+
+    for mcp_id in [
+        "system-mcp-forget",
+        "system-mcp-note",
+        "system-mcp-recall",
+        "system-mcp-search",
+    ] {
+        let after_mcp = call(
+            &app,
+            "GET",
+            &format!("/api/router/rules/{mcp_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await?;
+        assert_eq!(after_mcp.status, StatusCode::OK);
+        assert_eq!(after_mcp.body["origin"], "system");
+        assert_eq!(after_mcp.body["execution_mode"], "mcp_direct");
+        assert_eq!(after_mcp.body["target_harness"], Value::Null);
+        assert_eq!(after_mcp.body["fallback_harnesses"], json!([]));
+        assert_eq!(after_mcp.body["position"], 0);
+        assert_eq!(after_mcp.body["match_domains"], json!(["memory"]));
+    }
 
     // Deleting the personal rule succeeds.
     let del_user = call(
