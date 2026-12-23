@@ -46,6 +46,8 @@ First run:
 3. Run `scomp-core serve`.
 4. Open `http://127.0.0.1:8788/`, log in and create an API token.
 
+For production deployment on `scomp.baudchon.net` and `scomp.baudchon.me` (`just prod`), see [docs/deploy.md](docs/deploy.md).
+
 ## Connecting an MCP client
 
 Over stdio:
