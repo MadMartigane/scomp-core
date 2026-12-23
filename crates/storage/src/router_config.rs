@@ -1898,7 +1898,7 @@ mod tests {
             ]
         );
 
-        // System rules cannot be updated or deleted (including seeded system-mcp-* procedures).
+        // System rules cannot be updated or deleted (including the 4 origin=system system-mcp-* memory rows; system-mcp-clarify/system-mcp-ship are origin=user per D1).
         for sys_id in [
             "sys-memory",
             "system-mcp-forget",

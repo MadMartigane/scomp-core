@@ -38,16 +38,10 @@ async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> Scenari
 
     let names_ok = names == EXPECTED_MCP_TOOLS;
     let descriptions_ok = advertised.as_slice() == EXPECTED_MCP_TOOL_DESCRIPTIONS;
-    let passed = names_ok && descriptions_ok;
+    let (_passed, summary) =
+        contract_summary(names_ok, descriptions_ok, &names, advertised.as_slice());
 
     let detail = format!("advertised tools: {names:?}");
-    let summary = if passed {
-        format!(
-            "tools/list returned exact contract {EXPECTED_MCP_TOOLS:?} with verbatim descriptions"
-        )
-    } else {
-        format!("expected {EXPECTED_MCP_TOOLS:?} with verbatim descriptions, got {names:?}")
-    };
     let steps = vec![
         step("Verify tools/list", names_ok, detail),
         step(
@@ -57,6 +51,41 @@ async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> Scenari
         ),
     ];
     Ok((summary, steps))
+}
+
+fn contract_summary(
+    names_ok: bool,
+    descriptions_ok: bool,
+    names: &[&str],
+    advertised: &[(&str, &str)],
+) -> (bool, String) {
+    match (names_ok, descriptions_ok) {
+        (true, true) => (
+            true,
+            format!(
+                "tools/list returned exact contract {EXPECTED_MCP_TOOLS:?} with verbatim descriptions"
+            ),
+        ),
+        (true, false) => {
+            let mismatched: Vec<&str> = advertised
+                .iter()
+                .zip(EXPECTED_MCP_TOOL_DESCRIPTIONS.iter())
+                .filter_map(|((name, desc), (_, expected_desc))| {
+                    (desc != expected_desc).then_some(*name)
+                })
+                .collect();
+            (
+                false,
+                format!(
+                    "tools/list matched {EXPECTED_MCP_TOOLS:?} but description(s) mismatched for: {mismatched:?}"
+                ),
+            )
+        }
+        (false, _) => (
+            false,
+            format!("expected {EXPECTED_MCP_TOOLS:?} with verbatim descriptions, got {names:?}"),
+        ),
+    }
 }
 
 pub(super) async fn run_http_auth(ctx: &ScenarioContext) -> ScenarioOutcome {
@@ -181,4 +210,44 @@ async fn verify_ask_progress(
         "ask_assistant or progress assertions failed".to_owned()
     };
     Ok((summary, steps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_summary_reports_pass_description_mismatch_and_name_mismatch() {
+        let (passed, summary) = contract_summary(
+            true,
+            true,
+            &EXPECTED_MCP_TOOLS,
+            &EXPECTED_MCP_TOOL_DESCRIPTIONS,
+        );
+        assert!(passed);
+        assert!(summary.contains("returned exact contract"));
+
+        let mut advertised = EXPECTED_MCP_TOOL_DESCRIPTIONS;
+        advertised[1].1 = "drifted clarify description";
+        advertised[6].1 = "drifted ship description";
+        let (passed, summary) =
+            contract_summary(true, false, &EXPECTED_MCP_TOOLS, advertised.as_slice());
+        assert!(!passed);
+        assert_eq!(
+            summary,
+            format!(
+                "tools/list matched {EXPECTED_MCP_TOOLS:?} but description(s) mismatched for: [\"clarify\", \"ship\"]"
+            )
+        );
+
+        let wrong_names = ["ask_assistant"];
+        let (passed, summary) = contract_summary(false, false, &wrong_names, &[]);
+        assert!(!passed);
+        assert_eq!(
+            summary,
+            format!(
+                "expected {EXPECTED_MCP_TOOLS:?} with verbatim descriptions, got {wrong_names:?}"
+            )
+        );
+    }
 }

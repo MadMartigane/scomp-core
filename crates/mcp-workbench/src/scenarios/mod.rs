@@ -21,16 +21,17 @@ use crate::sandbox::{SandboxManager, require_fake_agent, resolve_external_mcp_ur
 pub(super) const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const BUSY_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Canonical sorted list of MCP tools advertised by `scomp-core`.
-pub const EXPECTED_MCP_TOOLS: [&str; 7] = [
-    "ask_assistant",
-    "clarify",
-    "forget",
-    "note",
-    "recall",
-    "search",
-    "ship",
-];
+/// Canonical sorted list of MCP tools advertised by `scomp-core`, derived from
+/// [`EXPECTED_MCP_TOOL_DESCRIPTIONS`].
+pub const EXPECTED_MCP_TOOLS: [&str; 7] = {
+    let mut names = [""; EXPECTED_MCP_TOOL_DESCRIPTIONS.len()];
+    let mut i = 0;
+    while i < EXPECTED_MCP_TOOL_DESCRIPTIONS.len() {
+        names[i] = EXPECTED_MCP_TOOL_DESCRIPTIONS[i].0;
+        i += 1;
+    }
+    names
+};
 
 /// Verbatim `tools/list` descriptions advertised by `scomp-core`, paired with the sorted tool
 /// names from [`EXPECTED_MCP_TOOLS`]. The four memory tool descriptions are unchanged; the
