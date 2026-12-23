@@ -4,13 +4,13 @@ A standalone MCP (Model Context Protocol) server written in Rust. It bridges MCP
 
 ## What it does
 
-Scomp Core exposes 5 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research) and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). Every `ask_assistant` question is forwarded unchanged to an agent harness that Scomp Core drives as an ACP client: Antigravity (`agy`) by default, or `omp`. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
+Scomp Core exposes 7 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research), `clarify` and `ship` (framing and end-to-end execution of approved coding tasks), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). `ask_assistant` forwards the question unchanged to an agent harness that Scomp Core drives as an ACP client — Antigravity (`agy`) by default, or `omp` — while `clarify` and `ship` prepend `/clarify` and `/ship` to the prompt before forwarding. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
 
 ## Design notes
 
 The original design brief planned for the server to discover skills itself (section 3.2) and a second milestone around that (milestone 2). Both are replaced by delegation to the harness, which discovers and reloads the files of `skills/` on its own.
 
-- MCP tools are coarse "macro" tools and have no relation to skills.
+- The three ACP tools relate to harness skills: `clarify` and `ship` dispatch the corresponding agy slash-command skills by prefixing the prompt with `/clarify` / `/ship`, while `ask_assistant` is a plain pass-through; the shared-memory tools remain unrelated to skills. `clarify`'s read-only exploration and `ship`'s validated-brief/approval gating are prompt-level skill conventions in the harness rather than server-enforced guarantees.
 - ACP is the only way to drive a harness.
 - The `Harness` trait keeps a future headless mode possible.
 
@@ -56,7 +56,7 @@ Over stdio:
 
 Over Streamable HTTP: endpoint `http://127.0.0.1:8787/mcp` with the header `Authorization: Bearer <token>`.
 
-The tool input is `{question, conversation_id?}` and its output is `{answer, conversation_id}`. Pass the returned `conversation_id` back to continue the conversation.
+The input of the three ACP tools (`ask_assistant`, `clarify`, `ship`) is `{question, conversation_id?}` and their output is `{answer, conversation_id}`. Pass the returned `conversation_id` back to continue the conversation.
 
 ### Conversation history
 
@@ -92,7 +92,7 @@ Hot runtime configuration (ACP harnesses, default harness, router policy, and ro
 
 Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent; `SCOMP_LOG` (`error`, `warn`, `info`, `debug`, `trace`; default `info`) sets the log level.
 
-`assistant.permission_default` is the only security knob: the answer given to the harness's `session/request_permission`, `reject` by default. Everything else is up to the harness.
+`assistant.permission_default` is the only security knob: the answer given to the harness's `session/request_permission`, `reject` by default. The effective `permission_default` (per-harness or `assistant.permission_default`) applies uniformly to `ask_assistant`, `clarify`, and `ship` until per-session permission overrides (`docs/ACP_ROUTER_SPEC.md`) land. Everything else is up to the harness — including `clarify`'s read-only exploration and `ship`'s validated-brief/approval gating, which are prompt-level skill conventions rather than server-enforced guarantees.
 
 ## Harnesses
 
@@ -103,7 +103,7 @@ The session workdir `assistant/` is self-contained and holds `AGENTS.md`, `.agen
 
 ## Shared memory
 
-Scomp Core passes an internal MCP server named `scomp-memory` to every ACP session and exposes the same 4 shared-memory tools directly on the public MCP server: `recall`, `note`, `search` (prefix-only key filtering), and `forget` on the sector `global`. They are also persisted in SQLite as read-only `system` / `mcp_direct` procedures visible in the Admin UI (`MCP Tools & ACP Routing Rules`). The internal server listens on an ephemeral loopback port with a per-process token; external clients never see it.
+Scomp Core passes an internal MCP server named `scomp-memory` to every ACP session and exposes the same 4 shared-memory tools directly on the public MCP server: `recall`, `note`, `search` (prefix-only key filtering), and `forget` on the sector `global`. They are also persisted in SQLite as read-only `system` / `mcp_direct` procedures visible in the Admin UI (`MCP Tools & ACP Routing Rules`). The same panel also lists `system-mcp-clarify` and `system-mcp-ship` as editable user-origin (`origin = 'user'`) `acp_route` rows (seeded only when an enabled default harness is configured), unlike the 4 read-only `origin = 'system'` / `mcp_direct` memory rows. The internal server listens on an ephemeral loopback port with a per-process token; external clients never see it.
 
 ## Development
 
