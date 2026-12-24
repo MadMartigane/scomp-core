@@ -58,6 +58,10 @@ ui:
 dist:
     cargo xtask dist
 
+# Deploy to production on main (runs checks, bumps version, builds dist, syncs /opt/scomp-core, restarts systemd)
+prod *ARGS:
+    ./scripts/deploy.sh {{ARGS}}
+
 # Print the current workspace version
 version:
     cargo xtask version

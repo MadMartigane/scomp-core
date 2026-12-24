@@ -97,7 +97,7 @@ pub(super) async fn run_memory_roundtrip(ctx: &ScenarioContext) -> ScenarioOutco
                     .await?;
                     let answer_ok = resp.ok && resp.answer.as_deref() == Some("memory: fake-value");
                     steps.push(step(
-                        "Harness memory_set + memory_get",
+                        "Harness note + recall",
                         answer_ok,
                         format!("answer={:?}", resp.answer),
                     ));
@@ -136,7 +136,7 @@ pub(super) async fn run_memory_roundtrip(ctx: &ScenarioContext) -> ScenarioOutco
         TargetMode::External => {
             let mcp_url =
                 resolve_external_mcp_url(ctx.mcp_url.as_deref(), None, ctx.config_path.as_deref())?;
-            let prompt = "Store the key \"workbench-probe\" with content \"workbench-ok\" in shared memory using memory_set, then read it back with memory_get and reply with its content.";
+            let prompt = "Store the key \"workbench-probe\" with content \"workbench-ok\" in shared memory using note, then read it back with recall and reply with its content.";
             let resp = ask_turn(
                 &mcp_url,
                 ctx.bearer_token.as_deref(),

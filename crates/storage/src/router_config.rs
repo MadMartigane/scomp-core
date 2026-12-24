@@ -14,7 +14,7 @@ const ROUTER_CONFIG_COLUMNS: &str = "strategy, default_harness, allow_conversati
     audit_channel_capacity, audit_drop_policy, audit_block_timeout_ms, \
     audit_sinks_json, audit_batch_size, audit_flush_interval_ms, updated_at";
 
-const ROUTER_RULE_COLUMNS: &str = "id, origin, position, match_domains_json, match_keywords_json, \
+const ROUTER_RULE_COLUMNS: &str = "id, origin, execution_mode, position, match_domains_json, match_keywords_json, \
     match_mime_types_json, target_harness, fallback_harnesses_json, \
     timeout_secs, permission_override, created_at, updated_at";
 
@@ -40,6 +40,37 @@ impl RuleOrigin {
             "system" => Ok(Self::System),
             "user" => Ok(Self::User),
             _ => Err(StoreError::InvalidData(format!("unknown rule origin: {s}"))),
+        }
+    }
+}
+
+/// Execution mode of a routing rule/procedure.
+///
+/// Future ACP router evaluators MUST filter to `ExecutionMode::AcpRoute` so direct
+/// in-process MCP procedures (`ExecutionMode::McpDirect`) are skipped during ACP routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    AcpRoute,
+    McpDirect,
+}
+
+impl ExecutionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AcpRoute => "acp_route",
+            Self::McpDirect => "mcp_direct",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "acp_route" => Ok(Self::AcpRoute),
+            "mcp_direct" => Ok(Self::McpDirect),
+            _ => Err(StoreError::InvalidData(format!(
+                "unknown execution mode: {s}"
+            ))),
         }
     }
 }
@@ -338,11 +369,13 @@ pub struct RouterConfigRecord {
 /// Input payload for creating or updating an MCP -> ACP routing rule.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouterRuleInput {
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     pub position: i64,
     pub match_domains: Vec<String>,
     pub match_keywords: Vec<String>,
     pub match_mime_types: Vec<String>,
-    pub target_harness: String,
+    pub target_harness: Option<String>,
     pub fallback_harnesses: Vec<String>,
     pub timeout_secs: Option<u64>,
     pub permission_override: Option<PermissionMode>,
@@ -353,11 +386,12 @@ pub struct RouterRuleInput {
 pub struct RouterRuleRecord {
     pub id: String,
     pub origin: RuleOrigin,
+    pub execution_mode: ExecutionMode,
     pub position: i64,
     pub match_domains: Vec<String>,
     pub match_keywords: Vec<String>,
     pub match_mime_types: Vec<String>,
-    pub target_harness: String,
+    pub target_harness: Option<String>,
     pub fallback_harnesses: Vec<String>,
     pub timeout_secs: Option<u64>,
     pub permission_override: Option<PermissionMode>,
@@ -561,19 +595,21 @@ impl RouterRuleRecord {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Result<Self, StoreError>> {
         let id: String = row.get(0)?;
         let origin_raw: String = row.get(1)?;
-        let position: i64 = row.get(2)?;
-        let match_domains_json: String = row.get(3)?;
-        let match_keywords_json: String = row.get(4)?;
-        let match_mime_types_json: String = row.get(5)?;
-        let target_harness: String = row.get(6)?;
-        let fallback_harnesses_json: String = row.get(7)?;
-        let timeout_raw: Option<i64> = row.get(8)?;
-        let permission_raw: Option<String> = row.get(9)?;
-        let created_at: String = row.get(10)?;
-        let updated_at: String = row.get(11)?;
+        let execution_mode_raw: String = row.get(2)?;
+        let position: i64 = row.get(3)?;
+        let match_domains_json: String = row.get(4)?;
+        let match_keywords_json: String = row.get(5)?;
+        let match_mime_types_json: String = row.get(6)?;
+        let target_harness: Option<String> = row.get(7)?;
+        let fallback_harnesses_json: String = row.get(8)?;
+        let timeout_raw: Option<i64> = row.get(9)?;
+        let permission_raw: Option<String> = row.get(10)?;
+        let created_at: String = row.get(11)?;
+        let updated_at: String = row.get(12)?;
 
         Ok((|| {
             let origin = RuleOrigin::from_db(&origin_raw)?;
+            let execution_mode = ExecutionMode::from_db(&execution_mode_raw)?;
             let match_domains: Vec<String> = serde_json::from_str(&match_domains_json)?;
             let match_keywords: Vec<String> = serde_json::from_str(&match_keywords_json)?;
             let match_mime_types: Vec<String> = serde_json::from_str(&match_mime_types_json)?;
@@ -589,6 +625,7 @@ impl RouterRuleRecord {
             Ok(Self {
                 id,
                 origin,
+                execution_mode,
                 position,
                 match_domains,
                 match_keywords,
@@ -814,21 +851,44 @@ fn validate_enabled_harness_tx(
     Ok(())
 }
 
-fn validate_rule_harnesses_tx(
+fn validate_rule_target_tx(
     conn: &Connection,
-    target_harness: &str,
+    execution_mode: ExecutionMode,
+    target_harness: Option<&str>,
     fallback_harnesses: &[String],
 ) -> Result<(), StoreError> {
-    validate_enabled_harness_tx(conn, target_harness, "target_harness")?;
-    for fallback in fallback_harnesses {
-        if fallback == target_harness {
-            return Err(StoreError::InvalidInput(format!(
-                "fallback_harnesses must not include target_harness '{target_harness}'"
-            )));
+    match execution_mode {
+        ExecutionMode::AcpRoute => {
+            let Some(target) = target_harness else {
+                return Err(StoreError::InvalidInput(
+                    "target_harness is required for acp_route rules".to_owned(),
+                ));
+            };
+            validate_enabled_harness_tx(conn, target, "target_harness")?;
+            for fallback in fallback_harnesses {
+                if fallback == target {
+                    return Err(StoreError::InvalidInput(format!(
+                        "fallback_harnesses must not include target_harness '{target}'"
+                    )));
+                }
+                validate_enabled_harness_tx(conn, fallback, "fallback_harnesses")?;
+            }
+            Ok(())
         }
-        validate_enabled_harness_tx(conn, fallback, "fallback_harnesses")?;
+        ExecutionMode::McpDirect => {
+            if target_harness.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "target_harness must be null for mcp_direct procedures".to_owned(),
+                ));
+            }
+            if !fallback_harnesses.is_empty() {
+                return Err(StoreError::InvalidInput(
+                    "fallback_harnesses must be empty for mcp_direct procedures".to_owned(),
+                ));
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 fn harness_references_conn(conn: &Connection, name: &str) -> Result<HarnessReferences, StoreError> {
@@ -844,16 +904,17 @@ fn harness_references_conn(conn: &Connection, name: &str) -> Result<HarnessRefer
 
     let mut statement = conn.prepare(
         "SELECT id, target_harness, fallback_harnesses_json \
-         FROM router_rules ORDER BY position ASC, id ASC",
+         FROM router_rules WHERE execution_mode = 'acp_route' \
+         ORDER BY position ASC, id ASC",
     )?;
     let mut rows = statement.query([])?;
     let mut rule_ids = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let target_harness: String = row.get(1)?;
+        let target_harness: Option<String> = row.get(1)?;
         let fallback_json: String = row.get(2)?;
         let fallback_harnesses: Vec<String> = serde_json::from_str(&fallback_json)?;
-        if target_harness == name || fallback_harnesses.iter().any(|h| h == name) {
+        if target_harness.as_deref() == Some(name) || fallback_harnesses.iter().any(|h| h == name) {
             rule_ids.push(id);
         }
     }
@@ -1192,16 +1253,22 @@ impl Store {
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            validate_rule_harnesses_tx(&tx, &input.target_harness, &input.fallback_harnesses)?;
+            validate_rule_target_tx(
+                &tx,
+                input.execution_mode,
+                input.target_harness.as_deref(),
+                &input.fallback_harnesses,
+            )?;
             let created = tx
                 .query_row(
                     &format!(
                         "INSERT INTO router_rules (
-                             id, origin, position, match_domains_json, match_keywords_json,
-                             match_mime_types_json, target_harness, fallback_harnesses_json,
-                             timeout_secs, permission_override, created_at, updated_at
+                             id, origin, execution_mode, position, match_domains_json,
+                             match_keywords_json, match_mime_types_json, target_harness,
+                             fallback_harnesses_json, timeout_secs, permission_override,
+                             created_at, updated_at
                          ) VALUES (
-                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                              strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                              strftime('%Y-%m-%dT%H:%M:%fZ','now')
                          ) RETURNING {ROUTER_RULE_COLUMNS}"
@@ -1209,6 +1276,7 @@ impl Store {
                     params![
                         id,
                         origin.as_str(),
+                        input.execution_mode.as_str(),
                         input.position,
                         s.match_domains_json,
                         s.match_keywords_json,
@@ -1244,24 +1312,31 @@ impl Store {
             if !check_rule_mutable_tx(&tx, id)? {
                 return Err(StoreError::NotFound("routing rule not found".to_owned()));
             }
-            validate_rule_harnesses_tx(&tx, &input.target_harness, &input.fallback_harnesses)?;
+            validate_rule_target_tx(
+                &tx,
+                input.execution_mode,
+                input.target_harness.as_deref(),
+                &input.fallback_harnesses,
+            )?;
             let updated = tx.query_row(
                 &format!(
                     "UPDATE router_rules SET
-                         position = ?2,
-                         match_domains_json = ?3,
-                         match_keywords_json = ?4,
-                         match_mime_types_json = ?5,
-                         target_harness = ?6,
-                         fallback_harnesses_json = ?7,
-                         timeout_secs = ?8,
-                         permission_override = ?9,
+                         execution_mode = ?2,
+                         position = ?3,
+                         match_domains_json = ?4,
+                         match_keywords_json = ?5,
+                         match_mime_types_json = ?6,
+                         target_harness = ?7,
+                         fallback_harnesses_json = ?8,
+                         timeout_secs = ?9,
+                         permission_override = ?10,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                      WHERE id = ?1
                      RETURNING {ROUTER_RULE_COLUMNS}"
                 ),
                 params![
                     id,
+                    input.execution_mode.as_str(),
                     input.position,
                     s.match_domains_json,
                     s.match_keywords_json,
@@ -1327,11 +1402,12 @@ mod tests {
 
     fn sample_rule(position: i64, target: &str) -> RouterRuleInput {
         RouterRuleInput {
+            execution_mode: ExecutionMode::AcpRoute,
             position,
             match_domains: vec!["code".to_string()],
             match_keywords: vec!["refactor".to_string()],
             match_mime_types: vec!["text/rust".to_string()],
-            target_harness: target.to_string(),
+            target_harness: Some(target.to_string()),
             fallback_harnesses: vec!["fallback-1".to_string()],
             timeout_secs: Some(90),
             permission_override: Some(PermissionMode::Allow),
@@ -1546,7 +1622,18 @@ mod tests {
         let listed = store.router_rule_list()?;
         assert_eq!(
             listed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["system-ask-agent", "rule-top", "rule-a", "rule-b"]
+            vec![
+                "system-ask-agent",
+                "system-mcp-clarify",
+                "system-mcp-forget",
+                "system-mcp-note",
+                "system-mcp-recall",
+                "system-mcp-search",
+                "system-mcp-ship",
+                "rule-top",
+                "rule-a",
+                "rule-b",
+            ]
         );
 
         assert_eq!(store.router_rule_get("rule-a")?, Some(r_a.clone()));
@@ -1558,7 +1645,7 @@ mod tests {
         let updated = store.router_rule_update("rule-top", &update_input)?;
         assert_eq!(updated.created_at, r_top.created_at);
         assert_eq!(updated.position, 20);
-        assert_eq!(updated.target_harness, "claude");
+        assert_eq!(updated.target_harness.as_deref(), Some("claude"));
         assert_eq!(updated.permission_override, None);
         assert!(matches!(
             store.router_rule_update("missing", &update_input),
@@ -1671,9 +1758,45 @@ mod tests {
             store.router_rule_create("r-bad-target", &bad_target),
             Err(StoreError::InvalidInput(_))
         ));
-        bad_target.target_harness = "disabled-h".to_string();
+        bad_target.target_harness = Some("disabled-h".to_string());
         assert!(matches!(
             store.router_rule_create("r-disabled-target", &bad_target),
+            Err(StoreError::InvalidInput(_))
+        ));
+        bad_target.target_harness = None;
+        assert!(matches!(
+            store.router_rule_create("r-acp-null-target", &bad_target),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // McpDirect procedures accept null target & empty fallbacks and reject non-null / non-empty.
+        let mcp_valid = RouterRuleInput {
+            execution_mode: ExecutionMode::McpDirect,
+            position: 1,
+            match_domains: vec!["memory".to_string()],
+            match_keywords: vec!["custom".to_string()],
+            match_mime_types: vec![],
+            target_harness: None,
+            fallback_harnesses: vec![],
+            timeout_secs: None,
+            permission_override: None,
+        };
+        let created_mcp = store.router_rule_create("r-mcp-valid", &mcp_valid)?;
+        assert_eq!(created_mcp.execution_mode, ExecutionMode::McpDirect);
+        assert_eq!(created_mcp.target_harness, None);
+        assert!(store.harness_references("enabled-h")?.rule_ids.is_empty());
+
+        let mut mcp_bad_target = mcp_valid.clone();
+        mcp_bad_target.target_harness = Some("enabled-h".to_string());
+        assert!(matches!(
+            store.router_rule_create("r-mcp-bad-target", &mcp_bad_target),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        let mut mcp_bad_fb = mcp_valid.clone();
+        mcp_bad_fb.fallback_harnesses = vec!["enabled-h".to_string()];
+        assert!(matches!(
+            store.router_rule_create("r-mcp-bad-fb", &mcp_bad_fb),
             Err(StoreError::InvalidInput(_))
         ));
 
@@ -1695,13 +1818,13 @@ mod tests {
         store.router_rule_create("r-valid", &valid_rule)?;
 
         let mut update_disabled = valid_rule.clone();
-        update_disabled.target_harness = "disabled-h".to_string();
+        update_disabled.target_harness = Some("disabled-h".to_string());
         assert!(matches!(
             store.router_rule_update("r-valid", &update_disabled),
             Err(StoreError::InvalidInput(_))
         ));
 
-        // Direct SQLite writes violating FK constraints are also rejected by the schema.
+        // Direct SQLite writes violating FK or CHECK constraints are also rejected by the schema.
         store.with_conn(|conn| {
             let cfg_fk = conn.execute(
                 "UPDATE router_config SET default_harness = 'no-such-harness' WHERE id = 1",
@@ -1715,6 +1838,20 @@ mod tests {
                 [],
             );
             assert!(rule_fk.is_err());
+
+            let mcp_check_target = conn.execute(
+                "INSERT INTO router_rules (id, origin, execution_mode, position, target_harness, created_at, updated_at)
+                 VALUES ('sql-mcp-target', 'system', 'mcp_direct', 1, 'enabled-h', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            );
+            assert!(mcp_check_target.is_err());
+
+            let mcp_check_fb = conn.execute(
+                "INSERT INTO router_rules (id, origin, execution_mode, position, target_harness, fallback_harnesses_json, created_at, updated_at)
+                 VALUES ('sql-mcp-fb', 'system', 'mcp_direct', 1, NULL, '[\"enabled-h\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            );
+            assert!(mcp_check_fb.is_err());
 
             let del_fk = conn.execute(
                 "DELETE FROM acp_harnesses WHERE name = 'enabled-h'",
@@ -1746,17 +1883,38 @@ mod tests {
         // Router listing returns both system and user rules uniformly ordered by (position, id).
         let listed = store.router_rule_list()?;
         let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, vec!["sys-memory", "system-ask-agent", "user-custom"]);
+        assert_eq!(
+            ids,
+            vec![
+                "sys-memory",
+                "system-ask-agent",
+                "system-mcp-clarify",
+                "system-mcp-forget",
+                "system-mcp-note",
+                "system-mcp-recall",
+                "system-mcp-search",
+                "system-mcp-ship",
+                "user-custom",
+            ]
+        );
 
-        // System rules cannot be updated or deleted.
-        assert!(matches!(
-            store.router_rule_update("sys-memory", &sys_input),
-            Err(StoreError::Forbidden(_))
-        ));
-        assert!(matches!(
-            store.router_rule_delete("sys-memory"),
-            Err(StoreError::Forbidden(_))
-        ));
+        // System rules cannot be updated or deleted (including the 4 origin=system system-mcp-* memory rows; system-mcp-clarify/system-mcp-ship are origin=user per D1).
+        for sys_id in [
+            "sys-memory",
+            "system-mcp-forget",
+            "system-mcp-note",
+            "system-mcp-recall",
+            "system-mcp-search",
+        ] {
+            assert!(matches!(
+                store.router_rule_update(sys_id, &sys_input),
+                Err(StoreError::Forbidden(_))
+            ));
+            assert!(matches!(
+                store.router_rule_delete(sys_id),
+                Err(StoreError::Forbidden(_))
+            ));
+        }
 
         // User rules can be updated and deleted normally.
         let mut updated_user = user_input.clone();

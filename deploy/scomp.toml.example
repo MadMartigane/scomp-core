@@ -1,0 +1,29 @@
+# Scomp Core production cold-bootstrap configuration template.
+# Copy to /opt/scomp-core/scomp.toml (mode 0640, owned by mad:mad).
+# Hot runtime configuration (ACP harnesses, router policy, routing rules)
+# is stored in SQLite and managed via the Admin UI.
+
+# SQLite database file (relative to this file).
+database = "data/scomp.db"
+
+[assistant]
+# Session workdir holding AGENTS.md and .agents/ (agents and skills).
+workdir = "assistant"
+# Turn timeout in seconds (at least 1); the turn is cancelled after it.
+turn_timeout_secs = 600
+# Default answer to session/request_permission: "reject" or "allow".
+permission_default = "reject"
+
+[http]
+# Loopback bind address of the MCP endpoint (/mcp, /conversations/).
+bind = "127.0.0.1:8787"
+# Accepted Host header values (no SCOMP_* env override; list public domains).
+allowed_hosts = ["scomp.baudchon.net", "scomp.baudchon.me", "localhost", "127.0.0.1", "::1"]
+# Accepted Origin header values (empty: no browser origin accepted).
+allowed_origins = []
+
+[admin]
+# Loopback bind address of the admin UI and API (/).
+bind = "127.0.0.1:8788"
+# Paste the output of: /opt/scomp-core/scomp-core hash-password
+# password_hash = ""

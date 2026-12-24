@@ -99,8 +99,10 @@ fn storage_error(error: StoreError) -> String {
     format!("storage error: {error}")
 }
 
-#[tool(description = "Read one entry of the shared global memory by key.")]
-fn memory_get<S: AsRef<Store>>(
+#[tool(
+    description = "Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory."
+)]
+fn recall<S: AsRef<Store>>(
     service: &S,
     Parameters(input): Parameters<KeyInput>,
 ) -> Result<Json<MemoryRecord>, String> {
@@ -112,8 +114,10 @@ fn memory_get<S: AsRef<Store>>(
         .ok_or_else(|| format!("no memory entry for key {}", input.key))
 }
 
-#[tool(description = "Create or update one entry of the shared global memory.")]
-fn memory_set<S: AsRef<Store>>(
+#[tool(
+    description = "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session."
+)]
+fn note<S: AsRef<Store>>(
     service: &S,
     Parameters(input): Parameters<SetInput>,
 ) -> Result<Json<MemoryRecord>, String> {
@@ -128,8 +132,10 @@ fn memory_set<S: AsRef<Store>>(
         .map_err(storage_error)
 }
 
-#[tool(description = "List the keys of the shared global memory, optionally by prefix.")]
-fn memory_list<S: AsRef<Store>>(
+#[tool(
+    description = "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves."
+)]
+fn search<S: AsRef<Store>>(
     service: &S,
     Parameters(input): Parameters<ListInput>,
 ) -> Result<Json<MemoryKeys>, String> {
@@ -146,8 +152,10 @@ fn memory_list<S: AsRef<Store>>(
     Ok(Json(MemoryKeys { entries }))
 }
 
-#[tool(description = "Delete one entry of the shared global memory by key.")]
-fn memory_delete<S: AsRef<Store>>(
+#[tool(
+    description = "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context."
+)]
+fn forget<S: AsRef<Store>>(
     service: &S,
     Parameters(input): Parameters<KeyInput>,
 ) -> Result<Json<MemoryDeleted>, String> {
@@ -160,10 +168,10 @@ fn memory_delete<S: AsRef<Store>>(
 
 pub(crate) fn tool_router<S: AsRef<Store> + Send + Sync + 'static>() -> ToolRouter<S> {
     ToolRouter::new()
-        .with_route((memory_get_tool_attr(), memory_get::<S>))
-        .with_route((memory_set_tool_attr(), memory_set::<S>))
-        .with_route((memory_list_tool_attr(), memory_list::<S>))
-        .with_route((memory_delete_tool_attr(), memory_delete::<S>))
+        .with_route((recall_tool_attr(), recall::<S>))
+        .with_route((note_tool_attr(), note::<S>))
+        .with_route((search_tool_attr(), search::<S>))
+        .with_route((forget_tool_attr(), forget::<S>))
 }
 
 impl MemoryServer {
@@ -223,7 +231,7 @@ mod tests {
     fn memory_crud_and_prefix_listing() -> TestResult {
         let server = MemoryServer::new(Store::open_in_memory()?);
 
-        let created = memory_set(
+        let created = note(
             &server,
             Parameters(SetInput {
                 key: "beta/1".to_owned(),
@@ -234,21 +242,21 @@ mod tests {
         assert_eq!(created.0.key, "beta/1");
         assert_eq!(created.0.content, "b1");
 
-        memory_set(
+        note(
             &server,
             Parameters(SetInput {
                 key: "alpha/2".to_owned(),
                 content: "a2".to_owned(),
             }),
         )?;
-        memory_set(
+        note(
             &server,
             Parameters(SetInput {
                 key: "alpha/1".to_owned(),
                 content: "a1".to_owned(),
             }),
         )?;
-        memory_set(
+        note(
             &server,
             Parameters(SetInput {
                 key: "a%literal".to_owned(),
@@ -256,7 +264,7 @@ mod tests {
             }),
         )?;
 
-        let got = memory_get(
+        let got = recall(
             &server,
             Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
@@ -264,11 +272,11 @@ mod tests {
         )?;
         assert_eq!(got.0.content, "a1");
 
-        let all = memory_list(&server, Parameters(ListInput { prefix: None }))?;
+        let all = search(&server, Parameters(ListInput { prefix: None }))?;
         let all_keys: Vec<&str> = all.0.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(all_keys, ["a%literal", "alpha/1", "alpha/2", "beta/1"]);
 
-        let alpha = memory_list(
+        let alpha = search(
             &server,
             Parameters(ListInput {
                 prefix: Some("alpha/".to_owned()),
@@ -277,7 +285,7 @@ mod tests {
         let alpha_keys: Vec<&str> = alpha.0.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(alpha_keys, ["alpha/1", "alpha/2"]);
 
-        let literal = memory_list(
+        let literal = search(
             &server,
             Parameters(ListInput {
                 prefix: Some("a%".to_owned()),
@@ -286,7 +294,7 @@ mod tests {
         let literal_keys: Vec<&str> = literal.0.entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(literal_keys, ["a%literal"]);
 
-        let first_del = memory_delete(
+        let first_del = forget(
             &server,
             Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
@@ -294,7 +302,7 @@ mod tests {
         )?;
         assert!(first_del.0.deleted);
 
-        let second_del = memory_delete(
+        let second_del = forget(
             &server,
             Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
@@ -302,7 +310,7 @@ mod tests {
         )?;
         assert!(!second_del.0.deleted);
 
-        let missing = memory_get(
+        let missing = recall(
             &server,
             Parameters(KeyInput {
                 key: "alpha/1".to_owned(),
@@ -316,11 +324,11 @@ mod tests {
     }
 
     #[test]
-    fn memory_set_validates_key_length() -> TestResult {
+    fn note_validates_key_length() -> TestResult {
         let server = MemoryServer::new(Store::open_in_memory()?);
 
         for invalid_key in ["".to_owned(), "   ".to_owned(), "x".repeat(257)] {
-            let result = memory_set(
+            let result = note(
                 &server,
                 Parameters(SetInput {
                     key: invalid_key,
@@ -334,7 +342,7 @@ mod tests {
         }
 
         let max_key = "k".repeat(256);
-        let accepted = memory_set(
+        let accepted = note(
             &server,
             Parameters(SetInput {
                 key: max_key.clone(),

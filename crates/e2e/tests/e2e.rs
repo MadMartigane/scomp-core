@@ -11,7 +11,7 @@ use reqwest::Method;
 
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest,
-    ProgressNotificationParam, ProgressToken, ServerResult,
+    ProgressNotificationParam, ProgressToken, ServerResult, Tool,
 };
 use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -26,6 +26,40 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const FAKE_AGENT: &str = env!("CARGO_BIN_EXE_fake-acp-agent");
 const SCOMP_CORE: &str = env!("CARGO_BIN_EXE_scomp-core-e2e");
 const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+
+/// The 7 MCP tools exposed by the merged assistant + memory routers, sorted by name and
+/// paired with their verbatim descriptions. Shared contract pin for the stdio and HTTP
+/// `tools/list` tests.
+const EXPECTED_TOOLS: [(&str, &str); 7] = [
+    (
+        "ask_assistant",
+        "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.",
+    ),
+    (
+        "clarify",
+        "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it.",
+    ),
+    (
+        "forget",
+        "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.",
+    ),
+    (
+        "note",
+        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session.",
+    ),
+    (
+        "recall",
+        "Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory.",
+    ),
+    (
+        "search",
+        "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves.",
+    ),
+    (
+        "ship",
+        "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first.",
+    ),
+];
 
 async fn within<F: Future<Output = ()>>(test: F) {
     assert!(
@@ -176,13 +210,22 @@ async fn http_client(running: &Running, secret: &str, progress: &ProgressCounter
     progress.clone().serve(transport).await.unwrap()
 }
 
-fn ask_params(question: &str, conversation_id: Option<&str>) -> CallToolRequestParams {
+/// `CallToolRequestParams` for one of the ACP prompt tools (`ask_assistant`, `clarify`, `ship`),
+/// which share the `{question, conversation_id?}` input shape.
+fn acp_tool_params(
+    name: &'static str,
+    question: &str,
+    conversation_id: Option<&str>,
+) -> CallToolRequestParams {
     let mut arguments = serde_json::json!({ "question": question });
     if let Some(id) = conversation_id {
         arguments["conversation_id"] = id.into();
     }
-    CallToolRequestParams::new("ask_assistant")
-        .with_arguments(arguments.as_object().cloned().unwrap())
+    CallToolRequestParams::new(name).with_arguments(arguments.as_object().cloned().unwrap())
+}
+
+fn ask_params(question: &str, conversation_id: Option<&str>) -> CallToolRequestParams {
+    acp_tool_params("ask_assistant", question, conversation_id)
 }
 
 async fn start_ask(
@@ -246,6 +289,26 @@ fn session_id_of(answer: &str, resumed: bool) -> String {
     session.to_owned()
 }
 
+/// Asserts that `tools` lists exactly the 7 expected tools, sorted by name, each advertising
+/// its verbatim description from `EXPECTED_TOOLS`.
+fn assert_expected_tools(tools: &[Tool]) {
+    let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
+    names.sort();
+    assert_eq!(names, EXPECTED_TOOLS.map(|(name, _)| name));
+
+    let descriptions: std::collections::BTreeMap<_, _> = tools
+        .iter()
+        .map(|tool| (tool.name.as_ref(), tool.description.as_deref()))
+        .collect();
+    for (name, description) in EXPECTED_TOOLS {
+        assert_eq!(
+            descriptions.get(name).copied().flatten(),
+            Some(description),
+            "tool {name} must advertise its verbatim description"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
     within(async {
@@ -259,25 +322,14 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
         }
         let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
         let tools = client.list_all_tools().await.unwrap();
-        let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        names.sort();
-        assert_eq!(
-            names,
-            [
-                "ask_assistant",
-                "memory_delete",
-                "memory_get",
-                "memory_list",
-                "memory_set",
-            ]
-        );
+        assert_expected_tools(&tools);
 
         // Direct MCP memory procedures work without going through ask_assistant.
         let mut set_args = serde_json::Map::new();
         set_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
         set_args.insert("content".to_owned(), serde_json::json!("en"));
         let set_res = client
-            .call_tool(CallToolRequestParams::new("memory_set").with_arguments(set_args))
+            .call_tool(CallToolRequestParams::new("note").with_arguments(set_args))
             .await
             .unwrap();
         assert_ne!(set_res.is_error, Some(true));
@@ -285,7 +337,7 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
         let mut get_args = serde_json::Map::new();
         get_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
         let get_res = client
-            .call_tool(CallToolRequestParams::new("memory_get").with_arguments(get_args))
+            .call_tool(CallToolRequestParams::new("recall").with_arguments(get_args))
             .await
             .unwrap();
         assert_ne!(get_res.is_error, Some(true));
@@ -293,7 +345,7 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
         assert_eq!(get_json["content"], "en");
 
         let list_res = client
-            .call_tool(CallToolRequestParams::new("memory_list"))
+            .call_tool(CallToolRequestParams::new("search"))
             .await
             .unwrap();
         assert_ne!(list_res.is_error, Some(true));
@@ -303,7 +355,7 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
         let mut del_args = serde_json::Map::new();
         del_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
         let del_res = client
-            .call_tool(CallToolRequestParams::new("memory_delete").with_arguments(del_args))
+            .call_tool(CallToolRequestParams::new("forget").with_arguments(del_args))
             .await
             .unwrap();
         assert_ne!(del_res.is_error, Some(true));
@@ -315,6 +367,21 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
         let (answer, _) = answer_of(&ask(&client, "history", Some(&id)).await);
         assert_eq!(answer, "history: hello");
         let _ = client.cancel().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_lists_all_seven_tools_with_verbatim_descriptions() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let tools = client.list_all_tools().await.unwrap();
+        assert_expected_tools(&tools);
+        let _ = client.cancel().await;
+        running.shutdown().await;
     })
     .await;
 }
@@ -380,31 +447,31 @@ async fn http_memory_tools_crud_and_validation() {
             client.call_tool(params)
         };
 
-        // memory_set with multiple prefixes
+        // note with multiple prefixes
         for (key, content) in [("alpha/1", "a1"), ("alpha/2", "a2"), ("beta/1", "b1")] {
             let res = call_tool(
-                "memory_set",
+                "note",
                 serde_json::json!({ "key": key, "content": content }),
             )
             .await
             .unwrap();
-            assert_ne!(res.is_error, Some(true), "memory_set {key} failed: {res:?}");
+            assert_ne!(res.is_error, Some(true), "note {key} failed: {res:?}");
             let body = res.structured_content.unwrap();
             assert_eq!(body["key"], key);
             assert_eq!(body["content"], content);
             assert_eq!(body["sector_id"], "global");
         }
 
-        // memory_get existing key
-        let got = call_tool("memory_get", serde_json::json!({ "key": "alpha/1" }))
+        // recall existing key
+        let got = call_tool("recall", serde_json::json!({ "key": "alpha/1" }))
             .await
             .unwrap();
         assert_ne!(got.is_error, Some(true));
         assert_eq!(got.structured_content.unwrap()["content"], "a1");
 
-        // memory_list full
+        // search full
         let all = client
-            .call_tool(CallToolRequestParams::new("memory_list"))
+            .call_tool(CallToolRequestParams::new("search"))
             .await
             .unwrap();
         assert_ne!(all.is_error, Some(true));
@@ -416,8 +483,8 @@ async fn http_memory_tools_crud_and_validation() {
             .collect();
         assert_eq!(all_keys, ["alpha/1", "alpha/2", "beta/1"]);
 
-        // memory_list with prefix filter
-        let filtered = call_tool("memory_list", serde_json::json!({ "prefix": "alpha/" }))
+        // search with prefix filter
+        let filtered = call_tool("search", serde_json::json!({ "prefix": "alpha/" }))
             .await
             .unwrap();
         assert_ne!(filtered.is_error, Some(true));
@@ -429,29 +496,29 @@ async fn http_memory_tools_crud_and_validation() {
             .collect();
         assert_eq!(filtered_keys, ["alpha/1", "alpha/2"]);
 
-        // memory_delete existing -> deleted: true, missing -> deleted: false
-        let del_existing = call_tool("memory_delete", serde_json::json!({ "key": "alpha/1" }))
+        // forget existing -> deleted: true, missing -> deleted: false
+        let del_existing = call_tool("forget", serde_json::json!({ "key": "alpha/1" }))
             .await
             .unwrap();
         assert_ne!(del_existing.is_error, Some(true));
         assert_eq!(del_existing.structured_content.unwrap()["deleted"], true);
 
-        let del_missing = call_tool("memory_delete", serde_json::json!({ "key": "alpha/1" }))
+        let del_missing = call_tool("forget", serde_json::json!({ "key": "alpha/1" }))
             .await
             .unwrap();
         assert_ne!(del_missing.is_error, Some(true));
         assert_eq!(del_missing.structured_content.unwrap()["deleted"], false);
 
-        // Negative cases: memory_get missing key -> is_error: Some(true)
-        let missing_get = call_tool("memory_get", serde_json::json!({ "key": "alpha/1" }))
+        // Negative cases: recall missing key -> is_error: Some(true)
+        let missing_get = call_tool("recall", serde_json::json!({ "key": "alpha/1" }))
             .await
             .unwrap();
         assert_eq!(missing_get.is_error, Some(true));
 
-        // Negative cases: memory_set empty, whitespace, and >256-char key -> is_error: Some(true)
+        // Negative cases: note empty, whitespace, and >256-char key -> is_error: Some(true)
         for bad_key in [String::new(), "   ".to_owned(), "k".repeat(257)] {
             let bad_set = call_tool(
-                "memory_set",
+                "note",
                 serde_json::json!({ "key": bad_key, "content": "v" }),
             )
             .await
@@ -480,6 +547,57 @@ async fn conversation_resumes_in_same_process() {
             unknown.contains("unknown conversation_id: 0000"),
             "{unknown}"
         );
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clarify_then_ship_resume_same_acp_session_with_slash_prefixes() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let call_tool = |name: &'static str, question: &str, conversation_id: Option<&str>| {
+            client.call_tool(acp_tool_params(name, question, conversation_id))
+        };
+
+        // (a) `clarify` starts a new conversation; the harness receives "/clarify <question>".
+        let (answer, id) = answer_of(
+            &call_tool("clarify", "frame the auth refactor", None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(answer, "echo: /clarify frame the auth refactor");
+        assert!(is_conversation_id(&id), "bad id {id}");
+
+        // (b) `ship` continues the same conversation; the harness receives "/ship <question>".
+        let (answer, ship_id) =
+            answer_of(&call_tool("ship", "implement it", Some(&id)).await.unwrap());
+        assert_eq!(answer, "echo: /ship implement it");
+        assert_eq!(ship_id, id);
+
+        // (c) "history" joins the turns recorded in the SAME ACP session, proving both
+        // turns landed there and the exact slash prefixes reached the harness.
+        let (answer, _) = answer_of(
+            &call_tool("ask_assistant", "history", Some(&id))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            answer,
+            "history: /clarify frame the auth refactor | /ship implement it"
+        );
+
+        // (d) whitespace-only questions are refused by the new tools.
+        for name in ["clarify", "ship"] {
+            let err = error_text(&call_tool(name, "   ", None).await.unwrap());
+            assert!(err.contains("question must not be empty"), "{name}: {err}");
+        }
+
         let _ = client.cancel().await;
         running.shutdown().await;
     })

@@ -1223,16 +1223,7 @@ async fn web_tokens_stdio_scenarios_and_auto_start_serve() -> TestResult {
         let mut stdio_names: Vec<&str> =
             stdio_tools.tools.iter().map(|t| t.name.as_str()).collect();
         stdio_names.sort_unstable();
-        assert_eq!(
-            stdio_names,
-            vec![
-                "ask_assistant",
-                "memory_delete",
-                "memory_get",
-                "memory_list",
-                "memory_set",
-            ]
-        );
+        assert_eq!(stdio_names, EXPECTED_MCP_TOOLS);
 
         let stdio_ask: AskResponse = client
             .post(format!("{base}/api/mcp/ask"))
