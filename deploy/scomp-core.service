@@ -1,0 +1,29 @@
+# Systemd unit for scomp-core.
+# Install to /etc/systemd/system/scomp-core.service, then run:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable scomp-core
+
+[Unit]
+Description=Scomp Core MCP server and admin UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mad
+Group=mad
+WorkingDirectory=/opt/scomp-core
+Environment=HOME=/home/mad
+Environment=PATH=/home/mad/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SCOMP_LOG=info
+ExecStart=/opt/scomp-core/scomp-core --config /opt/scomp-core/scomp.toml serve
+# scomp-core waits on tokio::signal::ctrl_c() (SIGINT), not SIGTERM.
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
