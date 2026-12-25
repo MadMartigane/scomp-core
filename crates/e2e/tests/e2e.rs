@@ -30,7 +30,7 @@ const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params
 /// The 7 MCP tools exposed by the merged assistant + memory routers, sorted by name and
 /// paired with their verbatim descriptions. Shared contract pin for the stdio and HTTP
 /// `tools/list` tests.
-const EXPECTED_TOOLS: [(&str, &str); 7] = [
+const EXPECTED_TOOLS: [(&str, &str); 8] = [
     (
         "ask_assistant",
         "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.",
@@ -44,8 +44,12 @@ const EXPECTED_TOOLS: [(&str, &str); 7] = [
         "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.",
     ),
     (
+        "guide",
+        "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory.",
+    ),
+    (
         "note",
-        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session.",
+        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session. Prefer lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*), and call search first to reuse an existing key before inventing a new one. Canonical context keys: identity.assistant_name, identity.user_name, preferences.language, preferences.style.",
     ),
     (
         "recall",
@@ -289,7 +293,7 @@ fn session_id_of(answer: &str, resumed: bool) -> String {
     session.to_owned()
 }
 
-/// Asserts that `tools` lists exactly the 7 expected tools, sorted by name, each advertising
+/// Asserts that `tools` lists exactly the 8 expected tools, sorted by name, each advertising
 /// its verbatim description from `EXPECTED_TOOLS`.
 fn assert_expected_tools(tools: &[Tool]) {
     let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();

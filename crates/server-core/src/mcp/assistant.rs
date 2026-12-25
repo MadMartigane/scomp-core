@@ -1,16 +1,20 @@
-//! Public MCP server: `ask_assistant`, `clarify`, and `ship`, plus direct shared-memory system procedures.
+//! Public MCP server: `ask_assistant`, `clarify`, `guide`, and `ship`, plus direct shared-memory system procedures.
 
 use std::sync::Arc;
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::ProgressNotificationParam;
+use rmcp::model::{ProgressNotificationParam, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, schemars, tool, tool_handler, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
 use scomp_storage::{Store, StoreError, random_hex};
 use serde::{Deserialize, Serialize};
 
+use crate::mcp::memory::build_context_snapshot;
+
 const CONVERSATION_ID_BYTES: usize = 16;
+
+const WORKFLOW_GUIDE: &str = "Start a session by calling guide (or search/recall) to load the global workflow, user context, and canonical memory keys. Memory convention: use lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*) and call search before creating a key with note; use forget to remove stale entries. Tool routing: use ask_assistant for technical questions, code inspection, debugging, or operations; use clarify to frame a new feature, refactor, or bug fix before editing code and stop for user validation; use ship only after explicit user validation or go-ahead, passing the clarify conversation_id when available. Do not interrogate the user just to fill missing memory keys.";
 
 #[derive(Clone)]
 pub(crate) struct AssistantServer {
@@ -40,6 +44,16 @@ struct AskAssistantInput {
 struct AskAssistantOutput {
     answer: String,
     conversation_id: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct GuideOutput {
+    workflow_guide: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_hints: Option<String>,
 }
 
 fn storage_error(error: StoreError) -> String {
@@ -166,6 +180,18 @@ impl AssistantServer {
     }
 
     #[tool(
+        description = "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory."
+    )]
+    fn guide(&self) -> Result<Json<GuideOutput>, String> {
+        let snapshot = build_context_snapshot(&self.store).map_err(storage_error)?;
+        Ok(Json(GuideOutput {
+            workflow_guide: WORKFLOW_GUIDE,
+            user_context: snapshot.user_context,
+            memory_hints: snapshot.memory_hints,
+        }))
+    }
+
+    #[tool(
         description = "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first."
     )]
     async fn ship(
@@ -178,7 +204,12 @@ impl AssistantServer {
 }
 
 #[tool_handler(router = (Self::tool_router() + crate::mcp::memory::tool_router()))]
-impl rmcp::ServerHandler for AssistantServer {}
+impl rmcp::ServerHandler for AssistantServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(WORKFLOW_GUIDE)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -262,6 +293,7 @@ mod tests {
                 "ask_assistant",
                 "clarify",
                 "forget",
+                "guide",
                 "note",
                 "recall",
                 "search",
@@ -295,9 +327,15 @@ mod tests {
                     )
                 ),
                 (
+                    "guide",
+                    Some(
+                        "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory."
+                    )
+                ),
+                (
                     "note",
                     Some(
-                        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session."
+                        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session. Prefer lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*), and call search first to reuse an existing key before inventing a new one. Canonical context keys: identity.assistant_name, identity.user_name, preferences.language, preferences.style."
                     )
                 ),
                 (
@@ -339,5 +377,74 @@ mod tests {
             "/clarify   padded question  "
         );
         assert_eq!(dispatch_prompt(None, "  keep me  "), "  keep me  ");
+    }
+
+    #[test]
+    fn server_info_advertises_tools_and_workflow_guide() -> TestResult {
+        use rmcp::ServerHandler;
+
+        let server = test_server(Store::open_in_memory()?, "omp");
+        let info = server.get_info();
+        assert!(info.capabilities.tools.is_some());
+        assert_eq!(info.instructions.as_deref(), Some(WORKFLOW_GUIDE));
+        Ok(())
+    }
+
+    #[test]
+    fn guide_returns_workflow_context_and_missing_hints() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let server = test_server(store.clone(), "omp");
+
+        let empty = server.guide()?;
+        assert_eq!(empty.0.workflow_guide, WORKFLOW_GUIDE);
+        assert_eq!(empty.0.user_context, None);
+        assert_eq!(
+            empty.0.memory_hints.as_deref(),
+            Some(
+                "If the user mentions these details, store them with note using: identity.assistant_name (assistant name), identity.user_name (user name), preferences.language (preferred language), preferences.style (tone or style). Do not ask proactively just to fill them."
+            )
+        );
+
+        store.memory_set(
+            scomp_storage::GLOBAL_SECTOR,
+            "identity.assistant_name",
+            "Friday (American pronunciation)",
+        )?;
+        store.memory_set(
+            scomp_storage::GLOBAL_SECTOR,
+            "identity.user_name",
+            "Michaël",
+        )?;
+
+        let partial = server.guide()?;
+        assert_eq!(
+            partial.0.user_context.as_deref(),
+            Some(
+                "Respond as \"Friday (American pronunciation)\" and address the user as \"Michaël\"."
+            )
+        );
+        assert_eq!(
+            partial.0.memory_hints.as_deref(),
+            Some(
+                "If the user mentions these details, store them with note using: preferences.language (preferred language), preferences.style (tone or style). Do not ask proactively just to fill them."
+            )
+        );
+
+        store.memory_set(
+            scomp_storage::GLOBAL_SECTOR,
+            "preferences.language",
+            "French",
+        )?;
+        store.memory_set(scomp_storage::GLOBAL_SECTOR, "preferences.style", "concise")?;
+
+        let full = server.guide()?;
+        assert_eq!(
+            full.0.user_context.as_deref(),
+            Some(
+                "Respond as \"Friday (American pronunciation)\", address the user as \"Michaël\", respond in \"French\", and follow style \"concise\"."
+            )
+        );
+        assert_eq!(full.0.memory_hints, None);
+        Ok(())
     }
 }

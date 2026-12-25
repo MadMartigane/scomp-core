@@ -18,7 +18,124 @@ use crate::RunError;
 use crate::mcp::auth::require_internal_token;
 
 const MAX_KEY_CHARS: usize = 256;
+const MAX_CONTEXT_VALUE_CHARS: usize = 120;
 const INTERNAL_TOKEN_BYTES: usize = 32;
+
+struct CanonicalContextKey {
+    key: &'static str,
+    label: &'static str,
+}
+
+const CANONICAL_CONTEXT_KEYS: [CanonicalContextKey; 4] = [
+    CanonicalContextKey {
+        key: "identity.assistant_name",
+        label: "assistant name",
+    },
+    CanonicalContextKey {
+        key: "identity.user_name",
+        label: "user name",
+    },
+    CanonicalContextKey {
+        key: "preferences.language",
+        label: "preferred language",
+    },
+    CanonicalContextKey {
+        key: "preferences.style",
+        label: "tone or style",
+    },
+];
+
+pub(crate) struct ContextSnapshot {
+    pub user_context: Option<String>,
+    pub memory_hints: Option<String>,
+}
+
+fn sanitize_context_value(raw: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_CONTEXT_VALUE_CHARS).collect();
+    Some(truncated)
+}
+
+fn format_context_clause(key: &str, value: &str) -> Option<String> {
+    let clause = match key {
+        "identity.assistant_name" => format!("respond as \"{value}\""),
+        "identity.user_name" => format!("address the user as \"{value}\""),
+        "preferences.language" => format!("respond in \"{value}\""),
+        "preferences.style" => format!("follow style \"{value}\""),
+        _ => return None,
+    };
+    Some(clause)
+}
+
+fn join_clauses(clauses: &[String]) -> Option<String> {
+    let sentence = match clauses {
+        [] => return None,
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    };
+    let mut chars = sentence.chars();
+    let first = chars.next()?;
+    let mut out = String::with_capacity(sentence.len() + 1);
+    for upper in first.to_uppercase() {
+        out.push(upper);
+    }
+    out.push_str(chars.as_str());
+    out.push('.');
+    Some(out)
+}
+
+/// Builds a compact, sanitized user context sentence from the canonical allowlist keys present in
+/// `global` memory, plus hints naming any missing canonical keys.
+pub(crate) fn build_context_snapshot(store: &Store) -> Result<ContextSnapshot, StoreError> {
+    let mut clauses = Vec::new();
+    let mut missing = Vec::new();
+
+    for spec in CANONICAL_CONTEXT_KEYS {
+        let value = store
+            .memory_get(GLOBAL_SECTOR, spec.key)?
+            .and_then(|entry| sanitize_context_value(&entry.content));
+        match value {
+            Some(cleaned) => {
+                if let Some(clause) = format_context_clause(spec.key, &cleaned) {
+                    clauses.push(clause);
+                }
+            }
+            None => missing.push(format!("{} ({})", spec.key, spec.label)),
+        }
+    }
+
+    let user_context = join_clauses(&clauses);
+    let memory_hints = if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "If the user mentions these details, store them with note using: {}. Do not ask proactively just to fill them.",
+            missing.join(", ")
+        ))
+    };
+
+    Ok(ContextSnapshot {
+        user_context,
+        memory_hints,
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct MemoryServer {
@@ -115,7 +232,7 @@ fn recall<S: AsRef<Store>>(
 }
 
 #[tool(
-    description = "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session."
+    description = "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session. Prefer lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*), and call search first to reuse an existing key before inventing a new one. Canonical context keys: identity.assistant_name, identity.user_name, preferences.language, preferences.style."
 )]
 fn note<S: AsRef<Store>>(
     service: &S,
@@ -366,6 +483,42 @@ mod tests {
 
         cancel.cancel();
         mcp.task.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_context_value_collapses_controls_and_truncates_utf8() {
+        assert_eq!(sanitize_context_value("   \n\t\r  "), None);
+        assert_eq!(
+            sanitize_context_value("  Friday\n\t(American\rpronunciation)  ").as_deref(),
+            Some("Friday (American pronunciation)")
+        );
+        let long = "é".repeat(MAX_CONTEXT_VALUE_CHARS + 10);
+        let truncated = sanitize_context_value(&long);
+        assert_eq!(
+            truncated.as_deref().map(|s| s.chars().count()),
+            Some(MAX_CONTEXT_VALUE_CHARS)
+        );
+    }
+
+    #[test]
+    fn build_context_snapshot_handles_empty_partial_and_ignored_keys() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.memory_set(GLOBAL_SECTOR, "my_assistant_name", "Legacy")?;
+        store.memory_set(GLOBAL_SECTOR, "identity.assistant_name", "Friday")?;
+        store.memory_set(GLOBAL_SECTOR, "identity.user_name", "   \n  ")?;
+
+        let snapshot = build_context_snapshot(&store)?;
+        assert_eq!(
+            snapshot.user_context.as_deref(),
+            Some("Respond as \"Friday\".")
+        );
+        assert_eq!(
+            snapshot.memory_hints.as_deref(),
+            Some(
+                "If the user mentions these details, store them with note using: identity.user_name (user name), preferences.language (preferred language), preferences.style (tone or style). Do not ask proactively just to fill them."
+            )
+        );
         Ok(())
     }
 }
