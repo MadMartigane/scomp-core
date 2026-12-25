@@ -102,8 +102,20 @@ pub(crate) fn bump_in(root: &Path, cargo: &OsString, target: &str) -> Result<()>
 
 /// Writes `contents` to `path` atomically by creating a unique sibling temp file,
 /// syncing its contents, and renaming it over the target.
-fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+///
+/// On Unix, when `path` already exists as a regular file, its permission mode is
+/// preserved on the replacement file.
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    let existing_mode = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o7777)
+        }
+        _ => None,
+    };
 
     let parent = path
         .parent()
@@ -119,12 +131,25 @@ fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     for _ in 0..32 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        match options.open(&temp_path) {
             Ok(mut file) => {
+                #[cfg(unix)]
+                let write_result = if let Some(mode) = existing_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(mode))
+                        .and_then(|()| file.write_all(contents))
+                        .and_then(|()| file.sync_all())
+                } else {
+                    file.write_all(contents).and_then(|()| file.sync_all())
+                };
+                #[cfg(not(unix))]
                 let write_result = file.write_all(contents).and_then(|()| file.sync_all());
                 drop(file);
                 if let Err(error) = write_result {
@@ -319,5 +344,22 @@ mod tests {
         let err = bump_in(dir.path(), &cargo, "0.0.1").unwrap_err();
         assert!(err.to_string().contains("not greater"));
         assert_eq!(fs::read_to_string(&manifest).unwrap(), TEST_MANIFEST);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("atomic-mode");
+        let target = dir.path().join("scomp.toml");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_file_atomic(&target, b"new").unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let mode = fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640, "expected mode 0640, got {mode:o}");
     }
 }

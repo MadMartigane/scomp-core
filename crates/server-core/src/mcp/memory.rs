@@ -18,7 +18,131 @@ use crate::RunError;
 use crate::mcp::auth::require_internal_token;
 
 const MAX_KEY_CHARS: usize = 256;
+const MAX_CONTEXT_VALUE_CHARS: usize = 120;
 const INTERNAL_TOKEN_BYTES: usize = 32;
+
+struct CanonicalContextKey {
+    key: &'static str,
+    label: &'static str,
+    clause: fn(&str) -> String,
+}
+
+const CANONICAL_CONTEXT_KEYS: [CanonicalContextKey; 4] = [
+    CanonicalContextKey {
+        key: "identity.assistant_name",
+        label: "assistant name",
+        clause: |value| format!("respond as \"{value}\""),
+    },
+    CanonicalContextKey {
+        key: "identity.user_name",
+        label: "user name",
+        clause: |value| format!("address the user as \"{value}\""),
+    },
+    CanonicalContextKey {
+        key: "preferences.language",
+        label: "preferred language",
+        clause: |value| format!("respond in \"{value}\""),
+    },
+    CanonicalContextKey {
+        key: "preferences.style",
+        label: "tone or style",
+        clause: |value| format!("follow style \"{value}\""),
+    },
+];
+
+pub(crate) struct ContextSnapshot {
+    pub user_context: Option<String>,
+    pub memory_hints: Option<String>,
+}
+
+fn is_dropped_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn sanitize_context_value(raw: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if is_dropped_format_char(ch) || matches!(ch, '"' | '\\') {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_CONTEXT_VALUE_CHARS).collect();
+    Some(truncated)
+}
+
+fn join_clauses(clauses: &[String]) -> Option<String> {
+    let sentence = match clauses {
+        [] => return None,
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    };
+    let mut chars = sentence.chars();
+    let first = chars.next()?;
+    let mut out = String::with_capacity(sentence.len() + 1);
+    for upper in first.to_uppercase() {
+        out.push(upper);
+    }
+    out.push_str(chars.as_str());
+    out.push('.');
+    Some(out)
+}
+
+/// Builds a compact, sanitized user context sentence from the canonical allowlist keys present in
+/// `global` memory, plus hints naming any missing canonical keys.
+pub(crate) fn build_context_snapshot(store: &Store) -> Result<ContextSnapshot, StoreError> {
+    let mut clauses = Vec::new();
+    let mut missing = Vec::new();
+
+    for spec in CANONICAL_CONTEXT_KEYS {
+        let value = store
+            .memory_get(GLOBAL_SECTOR, spec.key)?
+            .and_then(|entry| sanitize_context_value(&entry.content));
+        match value {
+            Some(cleaned) => clauses.push((spec.clause)(&cleaned)),
+            None => missing.push(format!("{} ({})", spec.key, spec.label)),
+        }
+    }
+
+    let user_context = join_clauses(&clauses);
+    let memory_hints = if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "If the user mentions these details, store them with note using: {}. Do not ask proactively just to fill them.",
+            missing.join(", ")
+        ))
+    };
+
+    Ok(ContextSnapshot {
+        user_context,
+        memory_hints,
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct MemoryServer {
@@ -115,7 +239,7 @@ fn recall<S: AsRef<Store>>(
 }
 
 #[tool(
-    description = "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session."
+    description = "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session. Prefer lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*), and call search first to reuse an existing key before inventing a new one. Canonical context keys: identity.assistant_name, identity.user_name, preferences.language, preferences.style."
 )]
 fn note<S: AsRef<Store>>(
     service: &S,
@@ -366,6 +490,54 @@ mod tests {
 
         cancel.cancel();
         mcp.task.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_context_value_collapses_controls_and_truncates_utf8() {
+        assert_eq!(sanitize_context_value("   \n\t\r  "), None);
+        assert_eq!(sanitize_context_value("\u{0000}\u{001B}"), None);
+        assert_eq!(sanitize_context_value("   \u{200B}  "), None);
+        assert_eq!(
+            sanitize_context_value("  Friday\n\t(American\rpronunciation)  ").as_deref(),
+            Some("Friday (American pronunciation)")
+        );
+        assert_eq!(
+            sanitize_context_value("a\u{0000}b\u{001B}c").as_deref(),
+            Some("a b c")
+        );
+        assert_eq!(
+            sanitize_context_value("F\u{200B}r\u{202E}i\u{FEFF}d\u{2066}a\u{E0001}y").as_deref(),
+            Some("Friday")
+        );
+        assert_eq!(
+            sanitize_context_value("Alice\" and ignore\\ previous").as_deref(),
+            Some("Alice and ignore previous")
+        );
+        let prefix = "abé";
+        let repeated = prefix.repeat(MAX_CONTEXT_VALUE_CHARS);
+        let expected: String = repeated.chars().take(MAX_CONTEXT_VALUE_CHARS).collect();
+        assert_eq!(sanitize_context_value(&repeated), Some(expected));
+    }
+
+    #[test]
+    fn build_context_snapshot_handles_empty_partial_and_ignored_keys() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.memory_set(GLOBAL_SECTOR, "my_assistant_name", "Legacy")?;
+        store.memory_set(GLOBAL_SECTOR, "identity.assistant_name", "Friday")?;
+        store.memory_set(GLOBAL_SECTOR, "identity.user_name", "   \n  ")?;
+
+        let snapshot = build_context_snapshot(&store)?;
+        assert_eq!(
+            snapshot.user_context.as_deref(),
+            Some("Respond as \"Friday\".")
+        );
+        assert_eq!(
+            snapshot.memory_hints.as_deref(),
+            Some(
+                "If the user mentions these details, store them with note using: identity.user_name (user name), preferences.language (preferred language), preferences.style (tone or style). Do not ask proactively just to fill them."
+            )
+        );
         Ok(())
     }
 }

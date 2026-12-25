@@ -1,0 +1,5 @@
+# Runtime directories created by `just init`; not tracked in Git
+# and excluded from `deploy.sh` syncs.
+/projects/
+/harnesses/
+/memory/

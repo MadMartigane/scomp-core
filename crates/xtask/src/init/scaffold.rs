@@ -1,0 +1,280 @@
+//! Filesystem scaffolding for `just init`: runtime directories and the
+//! one-time legacy `assistant/` migration.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use crate::Result;
+
+use super::prompt;
+
+/// Runtime directories created under the workspace directory (idempotent).
+pub const RUNTIME_DIRS: [&str; 3] = ["projects", "harnesses", "memory"];
+
+/// Idempotently create `<workspace>/{projects,harnesses,memory}`.
+pub fn create_runtime_dirs(workspace_dir: &Path) -> Result<()> {
+    for name in RUNTIME_DIRS {
+        fs::create_dir_all(workspace_dir.join(name))?;
+    }
+    Ok(())
+}
+
+/// Outcome of the legacy `assistant/` migration check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyMigration {
+    /// No legacy directory was present.
+    NotNeeded,
+    /// The user declined the rename; the legacy directory was left untouched.
+    Declined,
+    /// The legacy directory was renamed to the workspace directory.
+    Renamed,
+    /// A legacy directory exists but the workspace directory already exists;
+    /// the rename was skipped and manual migration steps were printed.
+    WorkspaceExists,
+}
+
+/// One-time migration from a legacy sibling `assistant/` directory (D8).
+///
+/// Triggers when `<workspace-dir>/../assistant` exists as a directory.
+/// When `<workspace-dir>` does not exist yet, the rename is offered after an
+/// explicit confirmation (default: no). When `<workspace-dir>` already exists
+/// (e.g. pre-created by `deploy.sh` on the production upgrade path), the
+/// rename is skipped and a warning with manual migration steps is printed.
+/// The caller updates the config file's `assistant.workdir` via
+/// [`super::config::process_config`] only when this returns
+/// [`LegacyMigration::Renamed`]. On [`LegacyMigration::WorkspaceExists`] the
+/// caller leaves `scomp.toml` untouched so the user merges `assistant/` before
+/// repointing it.
+pub fn migrate_legacy_assistant<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    workspace_dir: &Path,
+) -> Result<LegacyMigration> {
+    let Some(parent) = workspace_dir.parent() else {
+        return Ok(LegacyMigration::NotNeeded);
+    };
+    let legacy_dir = parent.join("assistant");
+    if !legacy_dir.is_dir() {
+        return Ok(LegacyMigration::NotNeeded);
+    }
+    if workspace_dir.exists() {
+        writeln!(
+            writer,
+            "xtask: warning: legacy directory '{}' detected alongside existing workspace '{}'.",
+            legacy_dir.display(),
+            workspace_dir.display()
+        )?;
+        writeln!(
+            writer,
+            "  Manual migration required: review and merge contents, then update assistant.workdir in scomp.toml."
+        )?;
+        return Ok(LegacyMigration::WorkspaceExists);
+    }
+    let question = format!(
+        "Legacy directory '{}' found. Rename it to '{}'?",
+        legacy_dir.display(),
+        workspace_dir.display()
+    );
+    if !prompt::confirm(reader, writer, &question)? {
+        writeln!(
+            writer,
+            "xtask: keeping legacy directory '{}'; migration skipped.",
+            legacy_dir.display()
+        )?;
+        return Ok(LegacyMigration::Declined);
+    }
+    fs::rename(&legacy_dir, workspace_dir)?;
+    writeln!(
+        writer,
+        "xtask: renamed '{}' -> '{}'.",
+        legacy_dir.display(),
+        workspace_dir.display()
+    )?;
+    Ok(LegacyMigration::Renamed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::super::config::{ConfigStatus, process_config};
+    use super::*;
+
+    fn write_config(dir: &Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, content).expect("write config");
+        path
+    }
+
+    #[test]
+    fn create_runtime_dirs_is_idempotent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        create_runtime_dirs(&workspace).expect("first run");
+        create_runtime_dirs(&workspace).expect("second run");
+        for name in RUNTIME_DIRS {
+            assert!(workspace.join(name).is_dir(), "missing directory {name}");
+        }
+    }
+
+    #[test]
+    fn legacy_migration_renames_after_explicit_yes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("assistant");
+        fs::create_dir(&legacy).expect("mkdir legacy");
+        fs::write(legacy.join("marker.txt"), "keep me").expect("marker");
+        let workspace = temp.path().join("workspace");
+
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let outcome =
+            migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+        assert_eq!(outcome, LegacyMigration::Renamed);
+        assert!(workspace.join("marker.txt").is_file(), "marker preserved");
+        assert!(!legacy.exists(), "legacy directory renamed away");
+    }
+
+    #[test]
+    fn legacy_migration_declined_by_default_leaves_everything() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("assistant");
+        fs::create_dir(&legacy).expect("mkdir legacy");
+        let workspace = temp.path().join("workspace");
+
+        // Empty line (and EOF) default to "no" for destructive steps.
+        for input in [&b"\n"[..], &b""[..], &b"no\n"[..]] {
+            let mut reader = input;
+            let mut output = Vec::new();
+            let outcome =
+                migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+            assert_eq!(outcome, LegacyMigration::Declined, "input: {input:?}");
+            assert!(legacy.is_dir(), "legacy directory kept");
+            assert!(!workspace.exists(), "workspace not created");
+        }
+    }
+
+    #[test]
+    fn legacy_migration_warns_when_workspace_already_exists() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("assistant");
+        fs::create_dir(&legacy).expect("mkdir legacy");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).expect("mkdir workspace");
+
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let outcome =
+            migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+        assert_eq!(outcome, LegacyMigration::WorkspaceExists);
+        assert!(legacy.is_dir(), "legacy directory untouched");
+        assert!(workspace.is_dir(), "existing workspace untouched");
+        let printed = String::from_utf8(output).expect("utf8");
+        assert!(
+            printed.contains("Manual migration required"),
+            "output: {printed}"
+        );
+        assert!(printed.contains("assistant.workdir"), "output: {printed}");
+    }
+
+    #[test]
+    fn legacy_migration_skips_without_legacy_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let outcome =
+            migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+        assert_eq!(outcome, LegacyMigration::NotNeeded);
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn legacy_migration_then_config_update_full_flow() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("assistant");
+        fs::create_dir(&legacy).expect("mkdir legacy");
+        fs::write(legacy.join("marker.txt"), "keep me").expect("marker");
+        let workspace = temp.path().join("workspace");
+        let original = "[assistant]\nworkdir = \"assistant\"\n";
+        let config = write_config(temp.path(), "scomp.toml", original);
+
+        // "yes" renames the legacy directory; process_config then updates the
+        // workdir directly because legacy workdir is not treated as obsolete.
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let migration =
+            migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+        assert_eq!(migration, LegacyMigration::Renamed);
+        let status =
+            process_config(&mut reader, &mut output, &config, Some("workspace")).expect("config");
+        assert_eq!(status, ConfigStatus::Parsed);
+
+        assert!(workspace.join("marker.txt").is_file(), "marker preserved");
+        assert!(!legacy.exists(), "legacy directory renamed away");
+        let text = fs::read_to_string(&config).expect("read config");
+        assert!(text.contains("workdir = \"workspace\""), "config: {text}");
+    }
+
+    #[test]
+    fn legacy_migration_workspace_exists_leaves_config_untouched() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("assistant");
+        fs::create_dir(&legacy).expect("mkdir legacy");
+        fs::write(legacy.join("marker.txt"), "keep me").expect("marker");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).expect("mkdir workspace");
+        let original = "[assistant]\nworkdir = \"assistant\"\n";
+        let config = write_config(temp.path(), "scomp.toml", original);
+
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let migration =
+            migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+        assert_eq!(migration, LegacyMigration::WorkspaceExists);
+        let mut config_reader = &b""[..];
+        let status =
+            process_config(&mut config_reader, &mut output, &config, None).expect("config");
+        assert_eq!(status, ConfigStatus::Parsed);
+
+        assert!(legacy.is_dir(), "legacy directory untouched");
+        assert!(workspace.is_dir(), "existing workspace untouched");
+        let text = fs::read_to_string(&config).expect("read config");
+        assert_eq!(text, original, "config left untouched until manual merge");
+        let printed = String::from_utf8(output).expect("utf8");
+        assert!(
+            printed.contains("Manual migration required"),
+            "output: {printed}"
+        );
+        assert!(
+            !printed.contains("updated assistant.workdir"),
+            "output: {printed}"
+        );
+    }
+
+    #[test]
+    fn legacy_migration_warns_and_continues_on_unparseable_config() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("assistant");
+        fs::create_dir(&legacy).expect("mkdir legacy");
+        let workspace = temp.path().join("workspace");
+        let config = write_config(temp.path(), "scomp.toml", "this is [ not toml");
+
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let migration =
+            migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
+        assert_eq!(migration, LegacyMigration::Renamed);
+        let mut config_reader = &b""[..];
+        let status = process_config(&mut config_reader, &mut output, &config, Some("workspace"))
+            .expect("config");
+        assert_eq!(status, ConfigStatus::Unparseable);
+
+        assert!(workspace.is_dir(), "rename still happened");
+        let text = fs::read_to_string(&config).expect("read config");
+        assert_eq!(text, "this is [ not toml", "config left untouched");
+        let printed = String::from_utf8(output).expect("utf8");
+        assert!(printed.contains("manually"), "output: {printed}");
+    }
+}

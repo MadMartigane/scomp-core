@@ -126,7 +126,7 @@ Exact row values:
 ## 5. Direct MCP Exposure & Tool Descriptions (`crates/server-core`)
 
 - The shared `tool_router::<S>()` in `crates/server-core/src/mcp/memory.rs` serves both the public `AssistantServer` (`/mcp` HTTP and `stdio`) and the internal loopback `scomp-memory` server.
-- All 7 public MCP tools and their exact agreed descriptions:
+- All 8 public MCP tools and their exact agreed descriptions:
   - `ask_assistant`:
     > Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.
   - `clarify`:
@@ -135,13 +135,15 @@ Exact row values:
     > Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first.
   - `recall` (replaces `memory_get`):
     > Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory.
+  - `guide` (public-only on `AssistantServer`; not exposed on `scomp-memory` or stored in `router_rules`):
+    > Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory.
   - `note` (replaces `memory_set`):
-    > Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session.
+    > Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session. Prefer lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*), and call search first to reuse an existing key before inventing a new one. Canonical context keys: identity.assistant_name, identity.user_name, preferences.language, preferences.style.
   - `search` (replaces `memory_list`, prefix-only key filtering):
     > Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves.
   - `forget` (replaces `memory_delete`):
     > Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.
-- Both HTTP (`/mcp`) and `stdio` MCP clients discover all 7 tools (`ask_assistant`, `clarify`, `forget`, `note`, `recall`, `search`, `ship`) via `tools/list` and can read, write, browse, and delete shared `global` memory directly.
+- Both HTTP (`/mcp`) and `stdio` MCP clients discover all 8 tools (`ask_assistant`, `clarify`, `forget`, `guide`, `note`, `recall`, `search`, `ship`) via `tools/list` and can read, write, browse, and delete shared `global` memory directly (`guide` is public-only on `AssistantServer`, not on `scomp-memory` or `router_rules`).
 - The internal loopback `scomp-memory` server continues to work identically for ACP harnesses, sharing the same `Store` and validation logic.
 
 ## 6. Verification Plan
@@ -149,5 +151,5 @@ Exact row values:
 - Storage unit tests: migrations v3, v6, and v7 (fresh and upgrade paths, including the v6->v7 seeding of `system-mcp-clarify`/`system-mcp-ship`), `RuleOrigin` and `ExecutionMode` serialization, `CHECK` constraints, `idx_router_rules_position`, `Forbidden` on system rule update/delete, and `harness_references` ignoring `mcp_direct` rows.
 - Admin API integration tests: `origin`, `execution_mode`, and nullable `target_harness` on `GET`, `422` when forging `origin` or `execution_mode`, `403 Forbidden` on `PUT`/`DELETE` of every `origin = "system"` rule (including the 4 seeded system-origin `system-mcp-*` rows), while the user-origin `system-mcp-clarify`/`system-mcp-ship` rows seeded by migration 0007 follow normal CRUD on user rules.
 - Admin UI unit tests & checks: `execution_badge`, `format_rule_target`, and `cargo xtask check-ui`.
-- E2E & workbench tests: `tools/list` exposes `ask_assistant`, `clarify`, `forget`, `note`, `recall`, `search`, and `ship` with exact verbatim descriptions; direct MCP client calls to `note`, `recall`, `search`, and `forget` succeed end-to-end.
+- E2E & workbench tests: `tools/list` exposes `ask_assistant`, `clarify`, `forget`, `guide`, `note`, `recall`, `search`, and `ship` with exact verbatim descriptions; direct MCP client calls to `note`, `recall`, `search`, and `forget` succeed end-to-end.
 - Full workspace validation: `just check` and `just ci`.

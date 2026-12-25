@@ -17,12 +17,18 @@ All repository artifacts MUST be written in **English**, regardless of chat lang
 | Architecture, ACP bridge, storage & replay (`crates/acp-bridge/`, `crates/storage/`, `crates/server-core/`, `crates/mcp-workbench/`) | [docs/rules/architecture.md](docs/rules/architecture.md) | Read before adding storage, caching, fallback logic, or harness protocol emulation. |
 | Admin UI, static assets & UI guardrails (`crates/admin-ui/`, `crates/admin-api/src/assets.rs`, `crates/xtask/`) | [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) | Read before editing Admin UI CSS, DOM/WASM, CSP, static assets, or `cargo xtask check-ui`. |
 
+## Command Entry Point Policy (Strict)
+
+**`just` is the single entry point for all repo operations.** Every command an operator or agent might run MUST have a corresponding `just` recipe in the `justfile`. Do not document or use bare `cargo xtask <subcommand>`, `cargo run -p <crate>`, `./scripts/<script>.sh`, or direct binary invocations as the primary interface — wrap them in a `just` recipe instead. When adding a new tool, script, or subcommand, add its `just` recipe in the same change. Internal/implementation-detail commands may be marked `[private]` in the justfile but must still be reachable through `just`.
+
 ## Verification & Quality
 
 - `just check-ui` — runs `cargo xtask check-ui` (CSS tokens, WCAG AA contrast, accessibility, DOM/CSP hygiene, doc parity)
 - `just check` — runs `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo xtask check-ui`, and `cargo test --locked --workspace`
 - `just ci` — adds `cargo deny --locked check` and `cargo xtask dist` (WASM build and embedded binary packaging)
 - `just deny` — runs `cargo deny --locked check` (dependency advisories, licenses, bans, sources)
-- `./scripts/verify.sh fast` / `full` — harness-agnostic verification entrypoint for any agent hook or local shell
+- `just verify fast` / `just verify full` — harness-agnostic verification entrypoint for any agent hook or local shell (wraps `scripts/verify.sh`)
+- `just hash-password` — hashes a password for `admin.password_hash` (wraps `scomp-core hash-password`)
+- `just config-init` — creates or updates `scomp.toml` (wraps `scomp-core init`)
 - Optional Git hook: `git config core.hooksPath .githooks` (runs `scripts/verify.sh fast` on `pre-commit`)
 - `rust-analyzer` — `rust-toolchain.toml` pins `rust-analyzer` on `1.100.1` (MCP server wiring is deferred until a canonical upstream package/version is standardized)
