@@ -4,7 +4,7 @@
 //! It never installs or executes anything.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::Result;
 
@@ -78,6 +78,16 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     {
         true
     }
+}
+
+/// Return `true` when the deployed `scomp-core` binary exists at
+/// `dest/scomp-core` (a regular file).
+///
+/// `scripts/deploy.sh` installs the binary at `$DEST/scomp-core`, with `$DEST`
+/// defaulting to `/opt/scomp-core`; `init` uses this to detect a deployed
+/// instance (priority 2 of the context-aware default chain).
+pub fn deployed_binary_exists(dest: &Path) -> bool {
+    dest.join(crate::BINARY_NAME).is_file()
 }
 
 /// Parse `path_var` into non-empty search directories (empty `PATH` entries
@@ -205,5 +215,13 @@ mod tests {
         assert_eq!(HarnessKind::Agy.command(), "agy");
         assert_eq!(HarnessKind::Vibe.command(), "vibe-acp");
         assert_eq!(HarnessKind::ALL.len(), 2);
+    }
+
+    #[test]
+    fn deployed_binary_exists_matches_deployed_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!deployed_binary_exists(dir.path()));
+        fs::write(dir.path().join(crate::BINARY_NAME), "binary").expect("write binary");
+        assert!(deployed_binary_exists(dir.path()));
     }
 }

@@ -26,7 +26,7 @@ pub(crate) const UI_STATIC_FILES: [&str; 5] = [
     "favicon.svg",
     "help.svg",
 ];
-const BINARY_NAME: &str = "scomp-core";
+pub(crate) const BINARY_NAME: &str = "scomp-core";
 const WASM_OPT_FLAGS: [&str; 7] = [
     "-Oz",
     "--enable-bulk-memory",

@@ -1,10 +1,12 @@
 //! `just init` orchestrator.
 //!
-//! Steps: tool detection (`git` required), harness menu, one-time legacy
-//! `assistant/` migration, config-file inspection, runtime directory
-//! scaffolding, harness config checkouts with SQLite env seeding, and
-//! Holocron initialization, all consuming [`InitContext`].
+//! Steps: context-aware default paths (deploy destination detection), tool
+//! detection (`git` required), harness menu, one-time legacy `assistant/`
+//! migration, config-file inspection, runtime directory scaffolding, harness
+//! config checkouts with SQLite env seeding, and Holocron initialization, all
+//! consuming [`InitContext`].
 
+use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -24,41 +26,211 @@ use scaffold::{ConfigStatus, LegacyMigration};
 pub const INIT_USAGE: &str =
     "usage: just init [--workspace-dir <path>] [--database <path>] [--config <path>]";
 
+/// Default deploy destination of `scripts/deploy.sh` (`DEFAULT_DEST`).
+/// `init` probes `<DEFAULT_DEPLOY_DEST>/scomp-core` to detect a deployed
+/// instance (priority 2 of the context-aware default chain).
+pub const DEFAULT_DEPLOY_DEST: &str = "/opt/scomp-core";
+
+/// Environment variable overriding the deploy destination; the same variable
+/// `scripts/deploy.sh` honors (priority 1 of the context-aware default chain).
+pub const DEPLOY_DEST_ENV: &str = "SCOMP_DEPLOY_DEST";
+
+/// Which `init` paths were given explicitly on the command line.
+///
+/// Explicit flags always win over context-aware defaults: a path given
+/// explicitly is never replaced by a detected default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExplicitPaths {
+    pub workspace_dir: bool,
+    pub database: bool,
+    pub config: bool,
+}
+
+impl ExplicitPaths {
+    /// `true` when every path was given explicitly; no default is left to
+    /// resolve, so detection and prompting are skipped entirely.
+    fn is_fully_explicit(&self) -> bool {
+        self.workspace_dir && self.database && self.config
+    }
+}
+
 /// Parsed `init` arguments; defaults derive from the repository root (P6).
 #[derive(Debug, Clone)]
 pub struct InitArgs {
     pub workspace_dir: PathBuf,
     pub database: PathBuf,
     pub config: PathBuf,
+    /// Paths given explicitly on the command line (see [`ExplicitPaths`]).
+    pub explicit: ExplicitPaths,
 }
 
 impl InitArgs {
     /// Parse `init` arguments. Unknown arguments or missing values are errors;
     /// the caller prints [`INIT_USAGE`] and exits with code 2.
+    ///
+    /// Paths not given explicitly default to the repository root; the
+    /// context-aware priority chain (see [`InitArgs::with_context_defaults`])
+    /// may replace those defaults later, but explicit flags always win.
     pub fn parse(args: &[String]) -> std::result::Result<InitArgs, String> {
         let root = crate::workspace_root().map_err(|error| error.to_string())?;
         let mut workspace_dir = root.join("workspace");
         let mut database = root.join("data").join("scomp.db");
         let mut config = root.join("scomp.toml");
+        let mut explicit = ExplicitPaths::default();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            let slot = match arg.as_str() {
-                "--workspace-dir" => &mut workspace_dir,
-                "--database" => &mut database,
-                "--config" => &mut config,
+            let (slot, explicit_flag) = match arg.as_str() {
+                "--workspace-dir" => (&mut workspace_dir, &mut explicit.workspace_dir),
+                "--database" => (&mut database, &mut explicit.database),
+                "--config" => (&mut config, &mut explicit.config),
                 other => return Err(format!("unknown argument '{other}'")),
             };
             let value = iter
                 .next()
                 .ok_or_else(|| format!("missing value for '{arg}'"))?;
             *slot = PathBuf::from(value);
+            *explicit_flag = true;
         }
         Ok(InitArgs {
             workspace_dir,
             database,
             config,
+            explicit,
         })
     }
+
+    /// Return a copy of these arguments with context-aware defaults applied to
+    /// every path that was NOT given explicitly on the command line.
+    ///
+    /// Priority chain (explicit flags always win):
+    /// 1. [`DEPLOY_DEST_ENV`] is set: all defaults derive from it and no
+    ///    prompt is shown — an explicit environment variable means explicit
+    ///    intent.
+    /// 2. Otherwise, when the deployed `scomp-core` binary exists at
+    ///    [`DEFAULT_DEPLOY_DEST`], ask whether to target `/opt/scomp-core`
+    ///    (default yes: detection is strong evidence).
+    /// 3. Otherwise keep the repo-local defaults from `workspace_root()`.
+    ///
+    /// When every path was given explicitly there is nothing to resolve, so
+    /// no detection and no prompt happens at all.
+    pub fn with_context_defaults<R: BufRead, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<InitArgs> {
+        let deploy_dest = deploy_dest_from_env(std::env::var_os(DEPLOY_DEST_ENV));
+        let deployed_binary = detect::deployed_binary_exists(Path::new(DEFAULT_DEPLOY_DEST));
+        Ok(resolve_context_defaults(
+            reader,
+            writer,
+            self,
+            deploy_dest.as_deref(),
+            deployed_binary,
+        )?)
+    }
+}
+
+/// Resolve the [`DEPLOY_DEST_ENV`] override to a path; an empty value counts
+/// as unset, matching the `:-` fallback of `scripts/deploy.sh`.
+///
+/// Pure helper so tests can exercise it without mutating environment
+/// variables.
+fn deploy_dest_from_env(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Default paths derived from a deploy destination (priorities 1 and 2 of the
+/// context-aware default chain).
+#[derive(Debug)]
+struct DefaultPaths {
+    workspace_dir: PathBuf,
+    database: PathBuf,
+    config: PathBuf,
+}
+
+impl DefaultPaths {
+    fn from_deploy_dest(dest: &Path) -> DefaultPaths {
+        DefaultPaths {
+            workspace_dir: dest.join("workspace"),
+            database: dest.join("data").join("scomp.db"),
+            config: dest.join("scomp.toml"),
+        }
+    }
+}
+
+/// Pure core of [`InitArgs::with_context_defaults`]: pick the default paths
+/// from the execution context and apply them to `parsed`.
+///
+/// * `deploy_dest` is the [`DEPLOY_DEST_ENV`] value when set (priority 1).
+/// * `deployed_binary` reports whether the `scomp-core` binary exists at
+///   [`DEFAULT_DEPLOY_DEST`] (priority 2 detection).
+/// * `parsed` carries the explicit flags and values plus the repo-local
+///   defaults that `parse` filled in for the other paths (priority 3).
+///
+/// Split from [`InitArgs::with_context_defaults`] so tests can inject the
+/// environment and filesystem facts; environment variables must not be
+/// mutated in tests.
+fn resolve_context_defaults<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    parsed: &InitArgs,
+    deploy_dest: Option<&Path>,
+    deployed_binary: bool,
+) -> std::io::Result<InitArgs> {
+    if parsed.explicit.is_fully_explicit() {
+        // Every path is explicit: no default is left to resolve, so skip
+        // detection and prompting entirely (piped stdin stays untouched).
+        return Ok(parsed.clone());
+    }
+    let dest = match deploy_dest {
+        // Priority 1: an explicit environment variable means explicit intent.
+        Some(dest) => {
+            writeln!(
+                writer,
+                "xtask: {}={}; defaulting to the deploy destination",
+                DEPLOY_DEST_ENV,
+                dest.display()
+            )?;
+            Some(dest)
+        }
+        // Priority 2: a deployed instance at the default destination.
+        None if deployed_binary => {
+            let dest = Path::new(DEFAULT_DEPLOY_DEST);
+            let question = format!(
+                "Deployed instance detected at {}. Target it?",
+                dest.display()
+            );
+            if prompt::confirm_with_default(reader, writer, &question, true)? {
+                Some(dest)
+            } else {
+                None
+            }
+        }
+        // Priority 3: no deployment context; keep the repo-local defaults.
+        None => None,
+    };
+    let Some(dest) = dest else {
+        return Ok(parsed.clone());
+    };
+    let defaults = DefaultPaths::from_deploy_dest(dest);
+    Ok(InitArgs {
+        workspace_dir: if parsed.explicit.workspace_dir {
+            parsed.workspace_dir.clone()
+        } else {
+            defaults.workspace_dir
+        },
+        database: if parsed.explicit.database {
+            parsed.database.clone()
+        } else {
+            defaults.database
+        },
+        config: if parsed.explicit.config {
+            parsed.config.clone()
+        } else {
+            defaults.config
+        },
+        explicit: parsed.explicit,
+    })
 }
 
 /// Shared state for the init orchestration, consumed by the later steps
@@ -79,6 +251,9 @@ pub fn run(args: &InitArgs) -> Result<()> {
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
+
+    step("resolve context-aware default paths");
+    let args = args.with_context_defaults(&mut reader, &mut writer)?;
 
     step("detect required tools");
     let detection = detect::detect()?;
@@ -296,6 +471,175 @@ mod tests {
         assert_eq!(parsed.workspace_dir, root.join("workspace"));
         assert_eq!(parsed.database, root.join("data").join("scomp.db"));
         assert_eq!(parsed.config, root.join("scomp.toml"));
+    }
+
+    #[test]
+    fn deploy_dest_env_empty_counts_as_unset() {
+        assert_eq!(deploy_dest_from_env(None), None);
+        assert_eq!(deploy_dest_from_env(Some(OsString::new())), None);
+        assert_eq!(
+            deploy_dest_from_env(Some(OsString::from("/tmp/prod"))),
+            Some(PathBuf::from("/tmp/prod"))
+        );
+    }
+
+    #[test]
+    fn context_defaults_env_var_derives_deploy_paths_without_prompt() -> Result<()> {
+        // Priority 1: SCOMP_DEPLOY_DEST set -> every default derives from it,
+        // no prompt is shown.
+        let parsed = InitArgs::parse(&[]).expect("parse");
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        let resolved = resolve_context_defaults(
+            &mut reader,
+            &mut output,
+            &parsed,
+            Some(Path::new("/tmp/prod")),
+            false,
+        )?;
+        assert_eq!(resolved.workspace_dir, PathBuf::from("/tmp/prod/workspace"));
+        assert_eq!(resolved.database, PathBuf::from("/tmp/prod/data/scomp.db"));
+        assert_eq!(resolved.config, PathBuf::from("/tmp/prod/scomp.toml"));
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains("SCOMP_DEPLOY_DEST=/tmp/prod"),
+            "output: {printed}"
+        );
+        assert!(!printed.contains("Target it?"), "output: {printed}");
+        Ok(())
+    }
+
+    #[test]
+    fn context_defaults_explicit_flags_win_over_env_var() -> Result<()> {
+        let parsed = InitArgs::parse(&[
+            "--workspace-dir".to_owned(),
+            "/tmp/ws".to_owned(),
+            "--database".to_owned(),
+            "/tmp/db.sqlite".to_owned(),
+        ])
+        .expect("parse");
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        let resolved = resolve_context_defaults(
+            &mut reader,
+            &mut output,
+            &parsed,
+            Some(Path::new("/tmp/prod")),
+            false,
+        )?;
+        assert_eq!(resolved.workspace_dir, PathBuf::from("/tmp/ws"));
+        assert_eq!(resolved.database, PathBuf::from("/tmp/db.sqlite"));
+        assert_eq!(resolved.config, PathBuf::from("/tmp/prod/scomp.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn context_defaults_detected_binary_defaults_to_yes_on_eof() -> Result<()> {
+        // Priority 2: the deployed binary is detected; EOF answers the prompt
+        // with the default: yes.
+        let parsed = InitArgs::parse(&[]).expect("parse");
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        let resolved = resolve_context_defaults(&mut reader, &mut output, &parsed, None, true)?;
+        let dest = Path::new(DEFAULT_DEPLOY_DEST);
+        assert_eq!(resolved.workspace_dir, dest.join("workspace"));
+        assert_eq!(resolved.database, dest.join("data").join("scomp.db"));
+        assert_eq!(resolved.config, dest.join("scomp.toml"));
+        let printed = String::from_utf8(output)?;
+        let expected = format!(
+            "Deployed instance detected at {}. Target it? [Y/n]",
+            DEFAULT_DEPLOY_DEST
+        );
+        assert!(printed.contains(&expected), "output: {printed}");
+        Ok(())
+    }
+
+    #[test]
+    fn context_defaults_detected_binary_declined_keeps_repo_local() -> Result<()> {
+        // Priority 2 declined: fall through to the repo-local defaults.
+        let parsed = InitArgs::parse(&[]).expect("parse");
+        let mut reader = &b"no\n"[..];
+        let mut output = Vec::new();
+        let resolved = resolve_context_defaults(&mut reader, &mut output, &parsed, None, true)?;
+        assert_eq!(resolved.workspace_dir, parsed.workspace_dir);
+        assert_eq!(resolved.database, parsed.database);
+        assert_eq!(resolved.config, parsed.config);
+        let root = crate::workspace_root().expect("workspace root");
+        assert_eq!(resolved.workspace_dir, root.join("workspace"));
+        assert_eq!(resolved.database, root.join("data").join("scomp.db"));
+        assert_eq!(resolved.config, root.join("scomp.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn context_defaults_no_context_keeps_repo_local_without_output() -> Result<()> {
+        // Priority 3: no env var, no deployed binary -> repo-local defaults,
+        // no prompt and no output.
+        let parsed = InitArgs::parse(&[]).expect("parse");
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        let resolved = resolve_context_defaults(&mut reader, &mut output, &parsed, None, false)?;
+        assert_eq!(resolved.workspace_dir, parsed.workspace_dir);
+        assert_eq!(resolved.database, parsed.database);
+        assert_eq!(resolved.config, parsed.config);
+        assert!(output.is_empty(), "expected no output: {output:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn context_defaults_fully_explicit_skips_detection_and_prompt() -> Result<()> {
+        // Every path explicit: no default is left to resolve, so neither the
+        // env var nor a detected binary triggers output or consumes input.
+        let parsed = InitArgs::parse(&[
+            "--workspace-dir".to_owned(),
+            "/tmp/ws".to_owned(),
+            "--database".to_owned(),
+            "/tmp/db.sqlite".to_owned(),
+            "--config".to_owned(),
+            "/tmp/scomp.toml".to_owned(),
+        ])
+        .expect("parse");
+        let mut reader = &b"no\n"[..];
+        let mut output = Vec::new();
+        let resolved = resolve_context_defaults(
+            &mut reader,
+            &mut output,
+            &parsed,
+            Some(Path::new("/tmp/prod")),
+            true,
+        )?;
+        assert_eq!(resolved.workspace_dir, parsed.workspace_dir);
+        assert_eq!(resolved.database, parsed.database);
+        assert_eq!(resolved.config, parsed.config);
+        assert!(output.is_empty(), "expected no output: {output:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn context_defaults_are_idempotent() -> Result<()> {
+        let parsed = InitArgs::parse(&[]).expect("parse");
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        let once = resolve_context_defaults(
+            &mut reader,
+            &mut output,
+            &parsed,
+            Some(Path::new("/tmp/prod")),
+            false,
+        )?;
+        let mut reader2 = &b""[..];
+        let mut output2 = Vec::new();
+        let twice = resolve_context_defaults(
+            &mut reader2,
+            &mut output2,
+            &once,
+            Some(Path::new("/tmp/prod")),
+            false,
+        )?;
+        assert_eq!(once.workspace_dir, twice.workspace_dir);
+        assert_eq!(once.database, twice.database);
+        assert_eq!(once.config, twice.config);
+        Ok(())
     }
 
     #[test]
