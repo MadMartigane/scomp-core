@@ -81,6 +81,18 @@ ci: lint check-ui deny test dist
 deny:
     cargo deny --locked check
 
+# Run harness-agnostic verification (fast|full) — wraps scripts/verify.sh
+verify MODE="fast":
+    ./scripts/verify.sh {{MODE}}
+
+# Hash a password for admin.password_hash — wraps scomp-core hash-password
+hash-password:
+    cargo run --locked -q -p scomp-core -- hash-password
+
+# Create or update the scomp.toml config file — wraps scomp-core init
+config-init *ARGS:
+    cargo run --locked -q -p scomp-core -- init {{ARGS}}
+
 # Update dependencies in Cargo.lock to the latest SemVer-compatible versions (respects pins in Cargo.toml)
 update:
     cargo update
