@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 const DEFAULT_CONFIG_FILE: &str = "scomp.toml";
 const DEFAULT_DATABASE: &str = "data/scomp.db";
-const DEFAULT_WORKDIR: &str = "assistant";
+const DEFAULT_WORKDIR: &str = "workspace";
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_HTTP_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 const DEFAULT_ADMIN_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788);
@@ -443,7 +443,7 @@ mod tests {
     fn defaults_without_file() -> TestResult {
         let config = parse_with("", &no_env)?;
         assert_eq!(config.database, Path::new("/base/data/scomp.db"));
-        assert_eq!(config.assistant.workdir, Path::new("/base/assistant"));
+        assert_eq!(config.assistant.workdir, Path::new("/base/workspace"));
         assert_eq!(config.assistant.turn_timeout_secs, 600);
         assert_eq!(
             config.assistant.permission_default,

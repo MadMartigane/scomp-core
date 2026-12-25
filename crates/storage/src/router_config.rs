@@ -1496,7 +1496,7 @@ mod tests {
         let listed = store.harness_list()?;
         assert_eq!(
             listed.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
-            vec!["agy", "alpha", "codex", "omp"]
+            vec!["agy", "alpha", "codex", "omp", "vibe"]
         );
 
         // Update preserves created_at

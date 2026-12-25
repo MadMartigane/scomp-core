@@ -1879,14 +1879,14 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
 }
 
 #[test]
-fn assistant_workspace_is_standalone_without_symlinks() {
+fn workspace_workspace_is_standalone_without_symlinks() {
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap();
-    let assistant_dir = workspace_root.join("assistant");
-    let skills_dir = assistant_dir.join(".agents/skills");
+    let workspace_dir = workspace_root.join("workspace");
+    let skills_dir = workspace_dir.join(".agents/skills");
     let skills_meta = std::fs::symlink_metadata(&skills_dir).unwrap();
     assert!(
         skills_meta.is_dir(),
@@ -1910,7 +1910,7 @@ fn assistant_workspace_is_standalone_without_symlinks() {
         ".agents/agents/reviewer.md",
     ];
     for rel in expected_files {
-        let path = assistant_dir.join(rel);
+        let path = workspace_dir.join(rel);
         let meta = std::fs::symlink_metadata(&path)
             .unwrap_or_else(|err| panic!("missing {}: {err}", path.display()));
         assert!(

@@ -54,6 +54,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(include_str!(
         "../migrations/0007_system_mcp_clarify_ship_rules.sql"
     )),
+    Migration::Sql(include_str!("../migrations/0008_seed_vibe_harness.sql")),
 ];
 
 /// Errors raised by the storage layer.
@@ -206,6 +207,7 @@ pub fn hash_secret(secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -239,6 +241,10 @@ mod tests {
         (
             "0007_system_mcp_clarify_ship_rules.sql",
             "3954cb6f27f6ea5d30a3ca41dc0407240d028d4c90d9208d517dd81fc8a74d3f",
+        ),
+        (
+            "0008_seed_vibe_harness.sql",
+            "355ef59fd1c6ce6d80ab94c465714182195c0a02f00bcbc95146700332723bd6",
         ),
     ];
 
@@ -279,7 +285,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 7);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 8);
         Ok(())
     }
 
@@ -288,7 +294,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 7);
+        assert_eq!(Store::open(&path)?.schema_version()?, 8);
         Ok(())
     }
 
@@ -333,7 +339,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
 
         let migrated = store
             .router_rule_get("legacy-rule")?
@@ -384,6 +390,16 @@ mod tests {
         ensure_column(&conn, "acp_harnesses", "model", "TEXT")?;
         conn.execute_batch(sql_migration(5)?)?;
         conn.pragma_update(None, "user_version", 6_u32)?;
+        Ok(conn)
+    }
+
+    /// Builds a v7 database by applying migrations 0..=6 (all migrations except the
+    /// 0008 seed) and setting `user_version = 7`, so that `Store::open` applies only
+    /// migration 0008.
+    fn create_v7_database(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+        let conn = create_v6_database(path)?;
+        conn.execute_batch(sql_migration(6)?)?;
+        conn.pragma_update(None, "user_version", 7_u32)?;
         Ok(conn)
     }
 
@@ -439,7 +455,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
         assert_eq!(
             store.router_config_get()?.default_harness.as_deref(),
             Some("omp")
@@ -523,7 +539,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model, None);
         Ok(())
@@ -544,7 +560,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-medium"));
         Ok(())
@@ -582,7 +598,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
 
         let sys_rule = store
             .router_rule_get("legacy-sys")?
@@ -667,7 +683,7 @@ mod tests {
 
         drop(store);
         let reopened = Store::open(&path)?;
-        assert_eq!(reopened.schema_version()?, 7);
+        assert_eq!(reopened.schema_version()?, 8);
         let mcp_ids: Vec<String> = reopened
             .router_rule_list()?
             .into_iter()
@@ -690,7 +706,7 @@ mod tests {
     fn migration_v6_to_v7_seeds_clarify_and_ship_acp_route_rules() -> TestResult {
         // (a) Fresh database: both rows are seeded with the exact expected values.
         let fresh = Store::open_in_memory()?;
-        assert_eq!(fresh.schema_version()?, 7);
+        assert_eq!(fresh.schema_version()?, 8);
         for (id, keyword) in [
             ("system-mcp-clarify", "clarify"),
             ("system-mcp-ship", "ship"),
@@ -736,7 +752,7 @@ mod tests {
             assert_eq!(version, 6);
         }
         let upgraded = Store::open(&path)?;
-        assert_eq!(upgraded.schema_version()?, 7);
+        assert_eq!(upgraded.schema_version()?, 8);
         let ids: Vec<String> = upgraded
             .router_rule_list()?
             .into_iter()
@@ -777,10 +793,77 @@ mod tests {
             )?;
         }
         let guarded = Store::open(&guard_path)?;
-        assert_eq!(guarded.schema_version()?, 7);
+        assert_eq!(guarded.schema_version()?, 8);
         assert!(guarded.router_rule_get("system-mcp-clarify")?.is_none());
         assert!(guarded.router_rule_get("system-mcp-ship")?.is_none());
         assert!(guarded.router_rule_get("system-ask-agent")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v7_to_v8_seeds_vibe_harness() -> TestResult {
+        // (a) Fresh database: the 0008 seed row is present with the placeholder
+        // VIBE_HOME env, and the router default harness stays `agy`.
+        let fresh = Store::open_in_memory()?;
+        assert_eq!(fresh.schema_version()?, 8);
+        let vibe = fresh
+            .harness_get("vibe")?
+            .ok_or("expected seeded vibe harness")?;
+        assert_eq!(vibe.command, "vibe-acp");
+        assert!(vibe.args.is_empty());
+        assert_eq!(
+            vibe.env,
+            BTreeMap::from([(
+                "VIBE_HOME".to_owned(),
+                "__VIBE_HOME_PENDING_INIT__".to_owned()
+            )])
+        );
+        assert!(vibe.enabled);
+        assert_eq!(
+            fresh.router_config_get()?.default_harness.as_deref(),
+            Some("agy")
+        );
+
+        // (b) Idempotency: re-executing the 0008 script leaves exactly one vibe row.
+        let script = sql_migration(7)?;
+        fresh.with_conn(|conn| {
+            conn.execute_batch(script)?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM acp_harnesses WHERE name = 'vibe'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 1);
+            Ok(())
+        })?;
+
+        // (c) Upgrade path: a v7 database gains exactly the vibe row when opened;
+        // the pre-existing sentinel harness row is untouched.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v7.db");
+        {
+            let conn = create_v7_database(&path)?;
+            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, 7);
+            insert_v3_harness(&conn, "sentinel", "sentinel-cmd", "[]", "{}", true)?;
+        }
+        let upgraded = Store::open(&path)?;
+        assert_eq!(upgraded.schema_version()?, 8);
+        let sentinel = upgraded
+            .harness_get("sentinel")?
+            .ok_or("expected sentinel harness")?;
+        assert_eq!(sentinel.command, "sentinel-cmd");
+        assert!(sentinel.enabled);
+        let vibe = upgraded
+            .harness_get("vibe")?
+            .ok_or("expected seeded vibe harness")?;
+        assert_eq!(vibe.command, "vibe-acp");
+        assert!(vibe.args.is_empty());
+        assert_eq!(
+            vibe.env.get("VIBE_HOME").map(String::as_str),
+            Some("__VIBE_HOME_PENDING_INIT__")
+        );
+        assert!(vibe.enabled);
         Ok(())
     }
 

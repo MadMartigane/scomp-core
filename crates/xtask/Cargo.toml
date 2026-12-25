@@ -12,6 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 wasm-bindgen-cli-support = { workspace = true }
+toml = { workspace = true }
+scomp-storage = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

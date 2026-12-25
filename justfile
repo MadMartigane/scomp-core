@@ -4,15 +4,15 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Interactive initialization (required before the first `just dev`, safe to re-run anytime)
+# Interactive workspace initialization: harness detection, config checkouts, SQLite seed, Holocron setup; safe to re-run
 init:
-    ./scripts/init.sh
+    cargo xtask init
 
-# Verify that `just init` has been run
+# Verify that the configuration file exists (created by `cargo xtask init` or `scomp-core init`)
 [private]
 require-init:
     @if [ ! -f scomp.toml ]; then \
-        echo "Error: scomp.toml is missing. Run 'just init' first." >&2; \
+        echo "Error: scomp.toml is missing. Run 'cargo xtask init' for workspace setup or 'scomp-core init' to create the config file." >&2; \
         exit 1; \
     fi
 

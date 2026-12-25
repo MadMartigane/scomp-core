@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod bump;
+mod init;
 mod ui_guard;
 
 use std::env;
@@ -15,7 +16,7 @@ use wasm_bindgen_cli_support::Bindgen;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "usage: cargo xtask <dist|ui|check-ui|bump|version>";
+const USAGE: &str = "usage: cargo xtask <dist|ui|check-ui|bump|version|init>";
 const UI_PACKAGE: &str = "scomp-admin-ui";
 const UI_WASM_NAME: &str = "scomp_admin_ui";
 pub(crate) const UI_STATIC_FILES: [&str; 5] = [
@@ -46,6 +47,14 @@ fn main() -> ExitCode {
         [cmd, target] if cmd == "bump" && !matches!(target.as_str(), "-h" | "--help") => {
             bump(target)
         }
+        [cmd, rest @ ..] if cmd == "init" => match init::InitArgs::parse(rest) {
+            Ok(args) => init::run(&args),
+            Err(message) => {
+                eprintln!("xtask: error: {message}");
+                eprintln!("{}", init::INIT_USAGE);
+                return ExitCode::from(2);
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -60,7 +69,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn workspace_root() -> Result<PathBuf> {
+pub(crate) fn workspace_root() -> Result<PathBuf> {
     Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?)

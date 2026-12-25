@@ -12,7 +12,7 @@
 | Deploy directory | `/opt/scomp-core/` |
 | Binary | `/opt/scomp-core/scomp-core` (atomically replaced on deploy) |
 | Persistent state | `/opt/scomp-core/scomp.toml`, `/opt/scomp-core/data/scomp.db` (never overwritten by deploy) |
-| Synced harness workdir | `/opt/scomp-core/assistant/` (synced with `--delete`) |
+| Synced harness workdir | `/opt/scomp-core/workspace/` (synced with `--delete`; runtime dirs `harnesses/`, `memory/`, `projects/` excluded) |
 | MCP HTTP listener | `127.0.0.1:8787` (`= /mcp`, `/mcp/`, `/conversations/`) |
 | Admin UI & API listener | `127.0.0.1:8788` (`/`) |
 | Systemd unit | `scomp-core.service` (`User=mad`, `Group=mad`, `KillSignal=SIGINT`) |
@@ -32,9 +32,19 @@ Run these steps once on the production host, in order.
 1. **Create the deployment directories** owned by `mad`:
 
    ```sh
-   sudo mkdir -p /opt/scomp-core/data /opt/scomp-core/assistant
+   sudo mkdir -p /opt/scomp-core/data /opt/scomp-core/workspace
    sudo chown -R mad:mad /opt/scomp-core
    ```
+
+   > **Workspace initialization**: next to the versioned seed content (`AGENTS.md`, `.agents/`,
+   > `.gitignore`) synced by `deploy.sh`, the target `workspace/` holds runtime directories
+   > `projects/`, `harnesses/`, and `memory/`. They are created on the target by
+   > `cargo xtask init`, are not tracked in Git, and are excluded from deploy syncs, so
+   > deploys never delete or overwrite them. From a repo clone on the host, run:
+   >
+   > ```sh
+   > cargo xtask init --workspace-dir /opt/scomp-core/workspace --database /opt/scomp-core/data/scomp.db --config /opt/scomp-core/scomp.toml
+   > ```
 
 2. **Install the production config file**:
 
@@ -43,7 +53,9 @@ Run these steps once on the production host, in order.
    chmod 0640 /opt/scomp-core/scomp.toml
    ```
 
-   > Do **not** use `scripts/init.sh` for production bootstrap. It still passes the deprecated `--default-harness` flag that `scomp-core init` no longer accepts.
+   > The old bootstrap shell script has been removed (it was out of sync with the current
+   > CLI). Workspace initialization is now done with `cargo xtask init` — see the note in
+   > step 1. The config file itself is managed with `scomp-core init` or the copy above.
 
    Once the binary is installed (either after your first deploy with `--no-restart` or from a local build), generate an Argon2 password hash and paste it into `admin.password_hash` in `/opt/scomp-core/scomp.toml`:
 
@@ -106,8 +118,8 @@ just prod
 2. Runs `just check` (formatting, Clippy with `-D warnings`, `cargo xtask check-ui`, and workspace tests).
 3. Bumps the workspace version with `cargo xtask bump <patch|minor|major>` (default `patch`), commits `Cargo.toml` and `Cargo.lock` as `chore: release vX.Y.Z`, creates the annotated tag `vX.Y.Z`, and pushes `main` and `refs/tags/vX.Y.Z` atomically to `origin`.
 4. Builds `target/dist/scomp-core` with `just dist` and smoke-checks `target/dist/scomp-core --version`.
-5. Ensures `/opt/scomp-core`, `/opt/scomp-core/data`, and `/opt/scomp-core/assistant` exist and are writable.
-6. Atomically installs the binary via a sibling temp file, `chmod 0755`, and `mv -f` (avoiding `ETXTBSY` while the service runs), and syncs `assistant/` with `rsync -a --delete` (or a staged copy fallback). `scomp.toml` and `data/` are never modified or deleted.
+5. Ensures `/opt/scomp-core`, `/opt/scomp-core/data`, and `/opt/scomp-core/workspace` exist and are writable.
+6. Atomically installs the binary via a sibling temp file, `chmod 0755`, and `mv -f` (avoiding `ETXTBSY` while the service runs), and syncs `workspace/` with `rsync -a --delete --exclude='/harnesses/' --exclude='/memory/' --exclude='/projects/'` (or a staged copy fallback with identical exclusions). The runtime directories `harnesses/`, `memory/`, and `projects/` are created on the target by `cargo xtask init` and are preserved by the sync. `scomp.toml` and `data/` are never modified or deleted.
 7. Runs `sudo systemctl restart scomp-core` (unless `--no-restart` is passed).
 8. Prints the deployed version, commit SHA, destination directory, public URLs, a reminder if `scomp.toml` is missing, a `CHANGELOG.md` reminder, and the `main -> develop` pull request URL.
 

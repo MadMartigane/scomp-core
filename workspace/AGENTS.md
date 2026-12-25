@@ -12,8 +12,12 @@
 
 This directory is a self-contained agent workspace:
 
-- `.agents/skills/`: shared skills (`scomp-memory`, `execute`, `spec-it`, `code-review`)
-- `.agents/agents/`: specialized sub-agent definitions (`coder`, `planner`, `reviewer`)
+- `.agents/`: shared skills (`scomp-memory`, `execute`, `spec-it`, `code-review` under `skills/`) and specialized sub-agent definitions (`coder`, `planner`, `reviewer` under `agents/`); tracked in Git
+- `projects/`: user project checkouts
+- `harnesses/`: per-harness isolated homes and config checkouts — `agy/` is the agy-config repo checkout, `agy-home/` is the `HOME` override holding `.gemini/`, and `vibe/` is the vibe-config repo checkout used as `VIBE_HOME`
+- `memory/`: Holocron — `holocron/` is the tooling checkout and `data/` is the markdown memory store
+
+`projects/`, `harnesses/`, and `memory/` are runtime directories created by `cargo xtask init`. They are not tracked in Git (see `.gitignore`) and are excluded from `deploy.sh` syncs.
 
 ## Sub-agents
 

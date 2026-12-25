@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-pub const SUPPORTED_HARNESS_COMMANDS: &[&str] = &["agy", "omp"];
+pub const SUPPORTED_HARNESS_COMMANDS: &[&str] = &["agy", "omp", "vibe-acp"];
 pub const DEFAULT_HARNESS_WORKDIR: &str = ".";
 
 const WORKDIR_MAX_CHARS: usize = 4096;
