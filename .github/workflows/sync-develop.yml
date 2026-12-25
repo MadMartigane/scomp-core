@@ -1,0 +1,60 @@
+name: Sync main into develop
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-develop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Sync main into develop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch origin main develop
+
+          ahead_count="$(git rev-list --count origin/develop..origin/main)"
+          if [ "$ahead_count" -eq 0 ]; then
+            echo "develop is already up to date with main."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git merge --no-ff origin/main -m "chore: sync main into develop"; then
+            echo "Merge conflict detected while syncing main into develop." >&2
+            git merge --abort || true
+            exit 1
+          fi
+
+          if git push origin develop; then
+            echo "Pushed synced develop branch directly."
+            exit 0
+          fi
+
+          echo "Direct push to develop rejected (likely branch protection); falling back to PR."
+          existing_pr="$(gh pr list --base develop --head main --state open --json number --jq '.[0].number // empty')"
+          if [ -z "$existing_pr" ]; then
+            pr_url="$(gh pr create \
+              --base develop \
+              --head main \
+              --title "chore: sync main into develop" \
+              --body "Automated back-merge of \`main\` into \`develop\`.")"
+            echo "Created PR: $pr_url"
+            gh pr merge "$pr_url" --auto --merge || true
+          else
+            echo "Open PR #$existing_pr already exists; enabling auto-merge."
+            gh pr merge "$existing_pr" --auto --merge || true
+          fi
