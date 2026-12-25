@@ -176,16 +176,30 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_recording_bun(dir: &Path, name: &str, record: &Path, exit_code: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '{}'\nexit {exit_code}\n",
+                record.display()
+            ),
+        )
+        .expect("write fake bun");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fake bun");
+        script
+    }
+
+    #[cfg(unix)]
     #[test]
     fn install_dependencies_runs_bun_and_propagates_failure() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
         let checkout = temp.path().join("holocron");
         fs::create_dir_all(&checkout)?;
 
-        let ok_bun = temp.path().join("bun-ok");
-        fs::write(&ok_bun, "#!/bin/sh\nexit 0\n")?;
-        fs::set_permissions(&ok_bun, fs::Permissions::from_mode(0o755))?;
+        let record = temp.path().join("bun-ok-record.txt");
+        let ok_bun = write_recording_bun(temp.path(), "bun-ok", &record, 0);
         let mut output = Vec::new();
         install_dependencies(&mut output, Some(&ok_bun), &checkout)?;
         let printed = String::from_utf8(output)?;
@@ -193,10 +207,19 @@ mod tests {
             printed.contains("bun install --frozen-lockfile"),
             "output: {printed}"
         );
+        let recorded = fs::read_to_string(&record)?;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                checkout.to_str().ok_or("non-utf8 checkout")?,
+                "install",
+                "--frozen-lockfile"
+            ]
+        );
 
-        let err_bun = temp.path().join("bun-err");
-        fs::write(&err_bun, "#!/bin/sh\nexit 5\n")?;
-        fs::set_permissions(&err_bun, fs::Permissions::from_mode(0o755))?;
+        let err_record = temp.path().join("bun-err-record.txt");
+        let err_bun = write_recording_bun(temp.path(), "bun-err", &err_record, 5);
         let mut output = Vec::new();
         assert!(install_dependencies(&mut output, Some(&err_bun), &checkout).is_err());
         Ok(())
@@ -205,32 +228,35 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_with_repo_clones_and_runs_bun_on_ready_checkout() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
         let bare =
             super::super::checkout::tests::init_bare_repo_with_commit(temp.path(), "holocron");
-        let ok_bun = temp.path().join("bun-ok");
-        fs::write(&ok_bun, "#!/bin/sh\nexit 0\n")?;
-        fs::set_permissions(&ok_bun, fs::Permissions::from_mode(0o755))?;
+        let record = temp.path().join("bun-run-record.txt");
+        let ok_bun = write_recording_bun(temp.path(), "bun-ok", &record, 0);
 
         let workspace = temp.path().join("workspace");
+        let checkout = workspace.join("memory").join("holocron");
         let context = context_for(&workspace, Some(ok_bun));
         let repo_url = bare.to_str().ok_or("non-utf8 temp path")?;
         let mut output = Vec::new();
         run_with_repo(&mut output, &context, repo_url)?;
 
-        assert!(
-            workspace
-                .join("memory")
-                .join("holocron")
-                .join("README.md")
-                .is_file()
-        );
+        assert!(checkout.join("README.md").is_file());
         assert!(workspace.join("memory").join("data").is_dir());
         let printed = String::from_utf8(output)?;
         assert!(
             printed.contains("bun install --frozen-lockfile"),
             "output: {printed}"
+        );
+        let recorded = fs::read_to_string(&record)?;
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                checkout.to_str().ok_or("non-utf8 checkout")?,
+                "install",
+                "--frozen-lockfile"
+            ]
         );
         Ok(())
     }

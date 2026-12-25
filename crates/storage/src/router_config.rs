@@ -1076,6 +1076,52 @@ impl Store {
         })
     }
 
+    /// Atomically sets a single environment variable `key = value` on harness `name`.
+    ///
+    /// When `enable_if_eq` is `Some(expected)` and the current value of `key` equals `expected`,
+    /// also sets `enabled = true`. Leaves all other environment keys and non-env fields untouched.
+    /// Returns `true` if `enabled` was flipped from `false` to `true`, or `StoreError::NotFound`
+    /// if the harness does not exist.
+    pub fn harness_set_env_key(
+        &self,
+        name: &str,
+        key: &str,
+        value: &str,
+        enable_if_eq: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT env_json, enabled FROM acp_harnesses WHERE name = ?1",
+                    params![name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((env_json, enabled_raw)) = row else {
+                return Err(StoreError::NotFound("harness not found".to_owned()));
+            };
+            let mut env: BTreeMap<String, String> = serde_json::from_str(&env_json)?;
+            let currently_enabled = from_sqlite_bool(enabled_raw, "enabled")?;
+            let should_enable = enable_if_eq
+                .is_some_and(|expected| env.get(key).map(String::as_str) == Some(expected));
+            let flipped = should_enable && !currently_enabled;
+            let next_enabled = currently_enabled || should_enable;
+            env.insert(key.to_owned(), value.to_owned());
+            let next_env_json = serde_json::to_string(&env)?;
+            tx.execute(
+                "UPDATE acp_harnesses SET
+                     env_json = ?2,
+                     enabled = ?3,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE name = ?1",
+                params![name, next_env_json, i64::from(next_enabled)],
+            )?;
+            tx.commit()?;
+            Ok(flipped)
+        })
+    }
+
     /// Enables or disables an ACP harness by `name`.
     ///
     /// Returns `StoreError::NotFound` if missing, or `StoreError::Conflict` if disabling a
@@ -1589,6 +1635,89 @@ mod tests {
         // Unknown harness returns NotFound.
         assert!(matches!(
             store.harness_update_with_env("missing", &keep_input, &HarnessEnvUpdate::KeepAll),
+            Err(StoreError::NotFound(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn harness_set_env_key_preserves_other_fields_and_flips_enabled_conditionally() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let mut initial = sample_harness();
+        initial.enabled = false;
+        initial.model = Some("keep-model".to_string());
+        initial.args = vec!["--flag".to_string()];
+        initial.env = BTreeMap::from([
+            ("API_KEY".to_string(), "secret-1".to_string()),
+            (
+                "VIBE_HOME".to_string(),
+                crate::VIBE_HOME_PLACEHOLDER.to_string(),
+            ),
+        ]);
+        store.harness_create("custom-vibe", &initial)?;
+
+        // Mismatched sentinel leaves enabled = false.
+        let flipped_wrong = store.harness_set_env_key(
+            "custom-vibe",
+            "VIBE_HOME",
+            crate::VIBE_HOME_PLACEHOLDER,
+            Some("OTHER_SENTINEL"),
+        )?;
+        assert!(!flipped_wrong);
+        let after_wrong = store
+            .harness_get("custom-vibe")?
+            .ok_or("expected harness")?;
+        assert!(!after_wrong.enabled);
+
+        // Matching sentinel updates key, preserves other keys & non-env fields, and enables.
+        let flipped = store.harness_set_env_key(
+            "custom-vibe",
+            "VIBE_HOME",
+            "/abs/vibe",
+            Some(crate::VIBE_HOME_PLACEHOLDER),
+        )?;
+        assert!(flipped);
+        let updated = store
+            .harness_get("custom-vibe")?
+            .ok_or("expected harness")?;
+        assert!(updated.enabled);
+        assert_eq!(updated.model.as_deref(), Some("keep-model"));
+        assert_eq!(updated.args, vec!["--flag"]);
+        assert_eq!(updated.command, "codex-acp");
+        assert_eq!(
+            updated.env,
+            BTreeMap::from([
+                ("API_KEY".to_string(), "secret-1".to_string()),
+                ("VIBE_HOME".to_string(), "/abs/vibe".to_string()),
+            ])
+        );
+
+        // Manual disable + subsequent update does not re-enable because sentinel no longer matches.
+        store.harness_set_enabled("custom-vibe", false)?;
+        let flipped_again = store.harness_set_env_key(
+            "custom-vibe",
+            "VIBE_HOME",
+            "/abs/vibe-2",
+            Some(crate::VIBE_HOME_PLACEHOLDER),
+        )?;
+        assert!(!flipped_again);
+        let after_rerun = store
+            .harness_get("custom-vibe")?
+            .ok_or("expected harness")?;
+        assert!(!after_rerun.enabled);
+        assert_eq!(
+            after_rerun.env.get("VIBE_HOME").map(String::as_str),
+            Some("/abs/vibe-2")
+        );
+        assert_eq!(
+            after_rerun.env.get("API_KEY").map(String::as_str),
+            Some("secret-1")
+        );
+
+        // Unknown harness returns NotFound.
+        assert!(matches!(
+            store.harness_set_env_key("missing", "K", "V", None),
             Err(StoreError::NotFound(_))
         ));
 

@@ -382,6 +382,52 @@ fn validate_env(env: BTreeMap<String, String>) -> Result<BTreeMap<String, String
     })
 }
 
+fn validate_env_for_enabled_harness(env: &BTreeMap<String, String>) -> Result<(), ApiError> {
+    for (key, value) in env {
+        if value == scomp_storage::VIBE_HOME_PLACEHOLDER {
+            return Err(ApiError::bad_request(format!(
+                "env key '{key}' still contains the pending-init placeholder '{value}'; run 'just init' or replace it before enabling the harness"
+            )));
+        }
+    }
+    if let Some(vibe_home) = env.get("VIBE_HOME")
+        && !std::path::Path::new(vibe_home).is_absolute()
+    {
+        return Err(ApiError::bad_request(
+            "env key 'VIBE_HOME' must be an absolute path when enabling the harness",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_effective_env(
+    existing: &BTreeMap<String, String>,
+    env_update: &HarnessEnvUpdate,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    match env_update {
+        HarnessEnvUpdate::KeepAll => Ok(existing.clone()),
+        HarnessEnvUpdate::Replace(entries) => {
+            let mut resolved = BTreeMap::new();
+            for (key, entry) in entries {
+                match entry {
+                    HarnessEnvEntry::Set(value) => {
+                        resolved.insert(key.clone(), value.clone());
+                    }
+                    HarnessEnvEntry::Preserve => {
+                        let existing_val = existing.get(key).ok_or_else(|| {
+                            ApiError::bad_request(format!(
+                                "cannot preserve unknown env key '{key}'"
+                            ))
+                        })?;
+                        resolved.insert(key.clone(), existing_val.clone());
+                    }
+                }
+            }
+            Ok(resolved)
+        }
+    }
+}
+
 fn validate_env_update(
     env: Option<BTreeMap<String, EnvEntryInput>>,
 ) -> Result<HarnessEnvUpdate, ApiError> {
@@ -718,6 +764,9 @@ async fn create_harness(
 ) -> Result<(StatusCode, Json<HarnessResponse>), ApiError> {
     let name = validate_identifier(&body.name, "name")?;
     let env = validate_env(body.env)?;
+    if body.enabled {
+        validate_env_for_enabled_harness(&env)?;
+    }
     let command = validate_command(&body.command)?;
     let input = build_harness_input(
         &state.base_workdir,
@@ -759,6 +808,10 @@ async fn update_harness(
         .store
         .harness_get(&name)?
         .ok_or_else(harness_not_found)?;
+    if body.enabled {
+        let effective_env = resolve_effective_env(&existing.env, &env_update)?;
+        validate_env_for_enabled_harness(&effective_env)?;
+    }
     let command = validate_command_update(&body.command, &existing.command)?;
     let input = build_harness_input(
         &state.base_workdir,
@@ -785,6 +838,11 @@ async fn enable_harness(
     State(state): State<AdminState>,
     Path(name): Path<String>,
 ) -> Result<Json<HarnessResponse>, ApiError> {
+    let existing = state
+        .store
+        .harness_get(&name)?
+        .ok_or_else(harness_not_found)?;
+    validate_env_for_enabled_harness(&existing.env)?;
     Ok(Json(state.store.harness_set_enabled(&name, true)?.into()))
 }
 

@@ -21,7 +21,7 @@ The original design brief planned for the server to discover skills itself (sect
 - `crates/storage`: SQLite storage (memory, conversations, API tokens).
 - `crates/admin-api`: Axum admin API and embedded UI.
 - `crates/admin-ui`: WASM admin UI.
-- `crates/xtask`: `cargo xtask dist`, `just init` (workspace initializer).
+- `crates/xtask`: `just dist`, `just init` (workspace initializer).
 - `crates/e2e`: fake ACP agent and end-to-end tests.
 - `workspace/`: session workdir of the harness — tracked seed content (`AGENTS.md`, `.agents/`) plus the runtime directories `projects/`, `harnesses/`, `memory/` created by `just init`.
 - `skills/`: skills of the harness, in Agent Skills form.
@@ -114,14 +114,14 @@ Scomp Core passes an internal MCP server named `scomp-memory` to every ACP sessi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo xtask dist
+just dist
 ```
 
-The tests use the in-repo fake ACP agent: no network and no real harness. `cargo xtask dist` writes `target/dist/scomp-core`; `wasm-opt` from binaryen is needed only for the optional size step.
+The tests use the in-repo fake ACP agent: no network and no real harness. `just dist` writes `target/dist/scomp-core`; `wasm-opt` from binaryen is needed only for the optional size step.
 
 ### Dev MCP Client Simulator
 
-`crates/mcp-workbench` provides a strictly development-only **MCP Client Simulator** and automated verification suite (`127.0.0.1:8790` by default). It is never linked into `scomp-core` or included in `cargo xtask dist`.
+`crates/mcp-workbench` provides a strictly development-only **MCP Client Simulator** and automated verification suite (`127.0.0.1:8790` by default). It is never linked into `scomp-core` or included in `just dist`.
 
 - `just box`: start the MCP Client Simulator with the Fake Agent (`fake-acp-agent`).
 - `just dev-all`: start the Real Server (`scomp-core` from `scomp.toml`) and the MCP Client Simulator together.
@@ -141,7 +141,7 @@ Prerequisites:
 
 To cut a release:
 
-1. Bump the workspace version with `just bump major`, `just bump minor`, `just bump patch`, or an explicit `just bump X.Y.Z` (an explicit version must be strictly greater than the current one). The command rewrites only the `[workspace.package]` version line of `Cargo.toml` and lets Cargo regenerate `Cargo.lock`. `just version` (or `cargo xtask version`) prints the current version.
+1. Bump the workspace version with `just bump major`, `just bump minor`, `just bump patch`, or an explicit `just bump X.Y.Z` (an explicit version must be strictly greater than the current one). The command rewrites only the `[workspace.package]` version line of `Cargo.toml` and lets Cargo regenerate `Cargo.lock`. `just version` prints the current version.
 2. Inspect `git diff`: only `Cargo.toml` and `Cargo.lock` must have changed.
 3. Update `CHANGELOG.md` manually: move the entries under `## [Unreleased]` into a new `## [X.Y.Z]` section dated with the release day (Keep a Changelog format).
 4. Run the full local CI suite: `just ci`.

@@ -26,6 +26,9 @@ pub use tokens::ApiToken;
 /// Sector holding the memory shared by the whole assistant in V1.
 pub const GLOBAL_SECTOR: &str = "global";
 
+/// Placeholder `VIBE_HOME` value seeded by migration 0008 until `just init` runs.
+pub const VIBE_HOME_PLACEHOLDER: &str = "__VIBE_HOME_PENDING_INIT__";
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WAL_MODE: &str = "wal";
 enum Migration {

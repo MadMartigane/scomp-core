@@ -1,10 +1,13 @@
 //! Shared git checkout helpers for `just init` (harness configs and Holocron).
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::Command;
 
 use crate::{Result, run_checked};
+
+/// Git protocols allowed during `git clone` and `git pull`.
+const GIT_ALLOW_PROTOCOL: &str = "file:https:ssh:git";
 
 /// Outcome of the checkout step for one repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +31,12 @@ pub(super) fn repo_url_from(override_value: Option<String>, default: &str) -> St
     }
 }
 
-/// Reject empty URLs, option-like values starting with `-`, and git's `ext::`
-/// remote helper transport (case-insensitive). Local paths and `file://` URLs
-/// remain allowed for offline rehearsals (P8).
+/// Allowlist validator for repository URLs.
+///
+/// Permits `https://`, `ssh://`, `file://`, SCP-style `git@<host>:<path>`, and
+/// plain local filesystem paths (without `://` schemes or `::` remote-helper
+/// syntax). Rejects empty values, leading `-`, `http://`, `ext::`, `fd::`, and
+/// any other transport.
 pub(super) fn validate_repo_url(repo_url: &str) -> Result<()> {
     if repo_url.is_empty() {
         return Err("repository URL must not be empty".into());
@@ -38,22 +44,75 @@ pub(super) fn validate_repo_url(repo_url: &str) -> Result<()> {
     if repo_url.starts_with('-') {
         return Err(format!("repository URL '{repo_url}' must not start with '-'").into());
     }
-    if repo_url
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext::"))
-    {
+    if repo_url.contains("::") {
         return Err(
-            format!("repository URL '{repo_url}' uses disallowed 'ext::' transport").into(),
+            format!("repository URL '{repo_url}' uses disallowed remote-helper syntax").into(),
+        );
+    }
+    if let Some(rest) = repo_url.strip_prefix("https://")
+        && !rest.is_empty()
+    {
+        return Ok(());
+    }
+    if let Some(rest) = repo_url.strip_prefix("ssh://")
+        && !rest.is_empty()
+    {
+        return Ok(());
+    }
+    if let Some(rest) = repo_url.strip_prefix("file://")
+        && !rest.is_empty()
+    {
+        return Ok(());
+    }
+    if let Some(after_at) = repo_url.strip_prefix("git@")
+        && let Some((host, path)) = after_at.split_once(':')
+        && !host.is_empty()
+        && !path.is_empty()
+        && !repo_url.chars().any(char::is_whitespace)
+    {
+        return Ok(());
+    }
+    if repo_url.contains("://") {
+        return Err(
+            format!("repository URL '{repo_url}' uses a disallowed protocol scheme").into(),
         );
     }
     Ok(())
 }
 
+/// Read and validate the `origin` remote URL of an existing checkout before
+/// running `git pull`.
+fn validate_origin_remote(git: &Path, dir: &Path) -> Result<()> {
+    let output = Command::new(git)
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "failed to read origin remote URL for '{}': {}",
+            dir.display(),
+            stderr.trim()
+        )
+        .into());
+    }
+    let origin_url = String::from_utf8(output.stdout).map_err(|_| {
+        format!(
+            "origin remote URL for '{}' is not valid UTF-8",
+            dir.display()
+        )
+    })?;
+    validate_repo_url(origin_url.trim())
+}
+
 /// Ensure the config checkout at `dir` tracks `repo_url`:
 ///
-/// * existing git repository (`.git` present) -> `git -C <dir> pull --ff-only`;
-/// * existing non-repo directory or symlink (including dangling symlinks) ->
-///   warning + skip (init never deletes or overwrites user content);
+/// * existing symlink or non-directory -> warning + skip (never follows
+///   symlinks, never deletes or overwrites user content);
+/// * existing real git repository (`.git` present) -> validate `origin` remote
+///   URL, then `git -C <dir> pull --ff-only`;
+/// * existing real non-repo directory -> warning + skip;
 /// * missing path -> validate `repo_url`, then `git clone -- <repo_url> <dir>`.
 pub(super) fn ensure_checkout<W: Write>(
     writer: &mut W,
@@ -61,32 +120,47 @@ pub(super) fn ensure_checkout<W: Write>(
     repo_url: &str,
     dir: &Path,
 ) -> Result<CheckoutOutcome> {
-    if dir.join(".git").exists() {
-        writeln!(
-            writer,
-            "xtask: updating checkout {} (git pull --ff-only)",
-            dir.display()
-        )?;
-        run_checked(
-            Command::new(git)
-                .arg("-C")
-                .arg(dir)
-                .args(["pull", "--ff-only"]),
-        )?;
-        return Ok(CheckoutOutcome::Ready);
-    }
-    if dir.symlink_metadata().is_ok() {
-        writeln!(
-            writer,
-            "xtask: warning: '{}' exists but is not a git repository; skipping the checkout. Move or remove the directory manually if the initializer should manage it.",
-            dir.display()
-        )?;
-        return Ok(CheckoutOutcome::Skipped);
+    match dir.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                writeln!(
+                    writer,
+                    "xtask: warning: '{}' exists but is not a git repository; skipping the checkout. Move or remove the directory manually if the initializer should manage it.",
+                    dir.display()
+                )?;
+                return Ok(CheckoutOutcome::Skipped);
+            }
+            if dir.join(".git").symlink_metadata().is_ok() {
+                validate_origin_remote(git, dir)?;
+                writeln!(
+                    writer,
+                    "xtask: updating checkout {} (git pull --ff-only)",
+                    dir.display()
+                )?;
+                run_checked(
+                    Command::new(git)
+                        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
+                        .arg("-C")
+                        .arg(dir)
+                        .args(["pull", "--ff-only"]),
+                )?;
+                return Ok(CheckoutOutcome::Ready);
+            }
+            writeln!(
+                writer,
+                "xtask: warning: '{}' exists but is not a git repository; skipping the checkout. Move or remove the directory manually if the initializer should manage it.",
+                dir.display()
+            )?;
+            return Ok(CheckoutOutcome::Skipped);
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     validate_repo_url(repo_url)?;
     writeln!(writer, "xtask: cloning {repo_url} into {}", dir.display())?;
     run_checked(
         Command::new(git)
+            .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
             .arg("clone")
             .arg("--")
             .arg(repo_url)
@@ -205,16 +279,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn validate_repo_url_rejects_empty_dash_and_ext() {
+    fn validate_repo_url_enforces_allowlist() {
         assert!(validate_repo_url("").is_err());
         assert!(validate_repo_url("--upload-pack=sh").is_err());
         assert!(validate_repo_url("-c").is_err());
         assert!(validate_repo_url("ext::sh -c id").is_err());
         assert!(validate_repo_url("EXT::sh -c id").is_err());
         assert!(validate_repo_url("Ext::foo").is_err());
+        assert!(validate_repo_url("fd::3").is_err());
+        assert!(validate_repo_url("http://example.invalid/repo.git").is_err());
+        assert!(validate_repo_url("git://example.invalid/repo.git").is_err());
+        assert!(validate_repo_url("ftp://example.invalid/repo.git").is_err());
 
         assert!(validate_repo_url("git@github.com:org/repo.git").is_ok());
         assert!(validate_repo_url("https://example.invalid/repo.git").is_ok());
+        assert!(validate_repo_url("ssh://git@example.invalid/org/repo.git").is_ok());
         assert!(validate_repo_url("file:///tmp/repo.git").is_ok());
         assert!(validate_repo_url("/tmp/local-repo.git").is_ok());
     }
@@ -257,6 +336,32 @@ pub(super) mod tests {
         )?;
         assert_eq!(outcome, CheckoutOutcome::Skipped);
         assert!(dir.symlink_metadata().is_ok(), "symlink left untouched");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_checkout_skips_symlink_to_git_repo() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = init_bare_repo_with_commit(temp.path(), "real-target");
+        let real_checkout = temp.path().join("real-checkout");
+        let repo_url = bare.to_str().ok_or("non-utf8 temp path")?;
+        let mut setup_out = Vec::new();
+        assert_eq!(
+            ensure_checkout(&mut setup_out, Path::new("git"), repo_url, &real_checkout)?,
+            CheckoutOutcome::Ready
+        );
+
+        let link = temp.path().join("linked-checkout");
+        std::os::unix::fs::symlink(&real_checkout, &link)?;
+        let mut output = Vec::new();
+        let outcome = ensure_checkout(&mut output, Path::new("git"), repo_url, &link)?;
+        assert_eq!(outcome, CheckoutOutcome::Skipped);
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains("not a git repository"),
+            "output: {printed}"
+        );
         Ok(())
     }
 

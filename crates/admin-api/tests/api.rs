@@ -680,6 +680,98 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
 }
 
 #[tokio::test]
+async fn enabling_harness_rejects_placeholder_and_relative_vibe_home()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    // Seeded `vibe` starts disabled with `__VIBE_HOME_PENDING_INIT__`.
+    let res = call(
+        &app,
+        "POST",
+        "/api/router/harnesses/vibe/enable",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // Updating a disabled row with relative VIBE_HOME is allowed (staging/fixing while disabled).
+    let staged = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/vibe",
+        cookie,
+        Some(full_harness_put(
+            "vibe-acp",
+            false,
+            json!({ "VIBE_HOME": "relative/vibe" }),
+        )),
+    )
+    .await?;
+    assert_eq!(staged.status, StatusCode::OK);
+
+    // Enabling with relative VIBE_HOME is rejected.
+    let res = call(
+        &app,
+        "POST",
+        "/api/router/harnesses/vibe/enable",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // Creating an enabled harness with placeholder or relative VIBE_HOME is rejected.
+    for env_val in [scomp_storage::VIBE_HOME_PLACEHOLDER, "relative/vibe"] {
+        let res = call(
+            &app,
+            "POST",
+            "/api/router/harnesses",
+            cookie,
+            Some(json!({
+                "name": "bad-vibe",
+                "command": "vibe-acp",
+                "args": [],
+                "env": { "VIBE_HOME": env_val },
+                "enabled": true
+            })),
+        )
+        .await?;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Updating enabled `vibe` with absolute VIBE_HOME succeeds, and enable succeeds.
+    let updated = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/vibe",
+        cookie,
+        Some(full_harness_put(
+            "vibe-acp",
+            false,
+            json!({ "VIBE_HOME": "/opt/scomp-core/workspace/harnesses/vibe" }),
+        )),
+    )
+    .await?;
+    assert_eq!(updated.status, StatusCode::OK);
+
+    let enabled = call(
+        &app,
+        "POST",
+        "/api/router/harnesses/vibe/enable",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.body["enabled"], true);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn router_config_and_rules_validation_and_referential_protection()
 -> Result<(), Box<dyn std::error::Error>> {
     let app = app(&Store::open_in_memory()?)?;

@@ -13,14 +13,16 @@ use std::path::{Path, PathBuf};
 use crate::{Result, step};
 
 mod checkout;
+mod config;
 mod detect;
 mod harnesses;
 mod holocron;
 mod prompt;
 mod scaffold;
 
+use config::ConfigStatus;
 use detect::{Detection, HarnessKind};
-use scaffold::{ConfigStatus, LegacyMigration};
+use scaffold::LegacyMigration;
 
 /// Usage line printed when `init` arguments are invalid.
 pub const INIT_USAGE: &str =
@@ -282,7 +284,7 @@ pub fn run(args: &InitArgs) -> Result<()> {
         LegacyMigration::Renamed => Some(resolve_workdir_value(&args.workspace_dir, &args.config)?),
         _ => None,
     };
-    let config_status = scaffold::process_config(
+    let config_status = config::process_config(
         &mut reader,
         &mut writer,
         &args.config,

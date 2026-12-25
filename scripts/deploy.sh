@@ -316,7 +316,9 @@ sync_by_copy() {
 
   if (( ! dry_run )); then
     printf -v quoted_stage '%q' "$stage_dir"
-    trap "rm -rf -- $quoted_stage" EXIT INT TERM
+    trap "rm -rf -- $quoted_stage" EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
   fi
 
   run rm -rf "$stage_dir"
