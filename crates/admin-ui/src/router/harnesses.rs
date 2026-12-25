@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn build_harness_payload_handles_select_commands_dot_workdir_and_empty_command() {
-        for cmd in ["agy", "omp"] {
+        for cmd in ["agy", "omp", "vibe-acp"] {
             let mut values = sample_values();
             values.command = format!(" {cmd} ");
             values.workdir = ".".to_owned();

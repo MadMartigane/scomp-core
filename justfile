@@ -4,15 +4,16 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Interactive initialization (required before the first `just dev`, safe to re-run anytime)
-init:
-    ./scripts/init.sh
+# Interactive workspace initialization: harness detection, config checkouts, SQLite seed, Holocron setup; safe to re-run
+[positional-arguments]
+init *ARGS:
+    cargo xtask init "$@"
 
-# Verify that `just init` has been run
+# Verify that the configuration file exists (created by `just config-init`)
 [private]
 require-init:
     @if [ ! -f scomp.toml ]; then \
-        echo "Error: scomp.toml is missing. Run 'just init' first." >&2; \
+        echo "Error: scomp.toml is missing. Run 'just config-init' to create the config file (or 'just init' for workspace setup)." >&2; \
         exit 1; \
     fi
 
@@ -80,6 +81,20 @@ ci: lint check-ui deny test dist
 # Check dependency advisories, licenses, bans, and sources
 deny:
     cargo deny --locked check
+
+# Run harness-agnostic verification (fast|full) — wraps scripts/verify.sh
+[positional-arguments]
+verify MODE="fast":
+    ./scripts/verify.sh "$1"
+
+# Hash a password for admin.password_hash — wraps scomp-core hash-password
+hash-password:
+    cargo run --locked -q -p scomp-core -- hash-password
+
+# Create or update the scomp.toml config file — wraps scomp-core init
+[positional-arguments]
+config-init *ARGS:
+    cargo run --locked -q -p scomp-core -- init "$@"
 
 # Update dependencies in Cargo.lock to the latest SemVer-compatible versions (respects pins in Cargo.toml)
 update:

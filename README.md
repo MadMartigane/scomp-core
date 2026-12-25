@@ -4,7 +4,7 @@ A standalone MCP (Model Context Protocol) server written in Rust. It bridges MCP
 
 ## What it does
 
-Scomp Core exposes 8 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research), `clarify` and `ship` (framing and end-to-end execution of approved coding tasks), read-only `guide` (returning the global workflow guide, compact user context, and hints for missing canonical memory keys), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). `ask_assistant` forwards the question unchanged to an agent harness that Scomp Core drives as an ACP client — Antigravity (`agy`) by default, or `omp` — while `clarify` and `ship` prepend `/clarify` and `/ship` to the prompt before forwarding. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
+Scomp Core exposes 8 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research), `clarify` and `ship` (framing and end-to-end execution of approved coding tasks), read-only `guide` (returning the global workflow guide, compact user context, and hints for missing canonical memory keys), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). `ask_assistant` forwards the question unchanged to an agent harness that Scomp Core drives as an ACP client — Antigravity (`agy`) by default, `omp`, or Vibe (`vibe-acp`) — while `clarify` and `ship` prepend `/clarify` and `/ship` to the prompt before forwarding. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
 
 ## Design notes
 
@@ -21,9 +21,9 @@ The original design brief planned for the server to discover skills itself (sect
 - `crates/storage`: SQLite storage (memory, conversations, API tokens).
 - `crates/admin-api`: Axum admin API and embedded UI.
 - `crates/admin-ui`: WASM admin UI.
-- `crates/xtask`: `cargo xtask dist`.
+- `crates/xtask`: `cargo xtask dist`, `just init` (workspace initializer).
 - `crates/e2e`: fake ACP agent and end-to-end tests.
-- `assistant/`: session workdir of the harness.
+- `workspace/`: session workdir of the harness — tracked seed content (`AGENTS.md`, `.agents/`) plus the runtime directories `projects/`, `harnesses/`, `memory/` created by `just init`.
 - `skills/`: skills of the harness, in Agent Skills form.
 
 ## Running
@@ -81,7 +81,7 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | Key                           | Default                              | Variable                      |
 | ----------------------------- | ------------------------------------ | ----------------------------- |
 | `database`                    | `"data/scomp.db"`                    | `SCOMP_DATABASE`              |
-| `assistant.workdir`           | `"assistant"`                        | `SCOMP_WORKDIR`               |
+| `assistant.workdir`           | `"workspace"`                        | `SCOMP_WORKDIR`               |
 | `assistant.turn_timeout_secs` | `600` (at least 1)                   | `SCOMP_TURN_TIMEOUT_SECS`     |
 | `assistant.permission_default`| `"reject"` (or `"allow"`)            | `SCOMP_PERMISSION_DEFAULT`    |
 | `http.bind`                   | `"127.0.0.1:8787"`                   | `SCOMP_HTTP_BIND`             |
@@ -100,8 +100,9 @@ Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent;
 
 - Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in the harness record in the admin UI (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option` when a session is created or resumed.
 - omp: `omp acp`.
+- Vibe: `vibe-acp`. Isolated via `VIBE_HOME`, which `just init` sets to `<workspace>/harnesses/vibe` (the vibe-config checkout); the harness record is seeded by migration `0008_seed_vibe_harness.sql` (disabled) with a `__VIBE_HOME_PENDING_INIT__` placeholder until init runs.
 
-The session workdir `assistant/` is self-contained and holds `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`). If a harness ignores these paths, pass its own options through the harness `args` field in the Admin UI (stored in SQLite).
+The session workdir `workspace/` is self-contained and holds the tracked seed content `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`), plus the runtime directories `projects/` (user project checkouts), `harnesses/` (per-harness config checkouts and isolated homes: `agy/`, `agy-home/`, `vibe/`), and `memory/` (Holocron: `holocron/` tooling checkout, `data/` markdown memory store). These runtime directories are created by `just init`, the workspace initializer, which also checks out the harness configs and seeds SQLite; the harness binaries themselves (`agy`, `vibe-acp`, `omp`) are a manual prerequisite — they must be installed and available on `PATH`, because init detects them but never installs them. If a harness ignores these paths, pass its own options through the harness `args` field in the Admin UI (stored in SQLite).
 
 ## Shared memory
 

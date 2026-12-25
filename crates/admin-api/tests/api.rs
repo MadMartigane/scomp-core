@@ -438,7 +438,7 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         .iter()
         .filter_map(|item| item["name"].as_str())
         .collect();
-    assert_eq!(initial_names, vec!["agy", "omp"]);
+    assert_eq!(initial_names, vec!["agy", "omp", "vibe"]);
 
     let invalid_name = call(
         &app,
