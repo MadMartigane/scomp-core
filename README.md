@@ -4,7 +4,7 @@ A standalone MCP (Model Context Protocol) server written in Rust. It bridges MCP
 
 ## What it does
 
-Scomp Core exposes 7 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research), `clarify` and `ship` (framing and end-to-end execution of approved coding tasks), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). `ask_assistant` forwards the question unchanged to an agent harness that Scomp Core drives as an ACP client — Antigravity (`agy`) by default, or `omp` — while `clarify` and `ship` prepend `/clarify` and `/ship` to the prompt before forwarding. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
+Scomp Core exposes 8 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research), `clarify` and `ship` (framing and end-to-end execution of approved coding tasks), read-only `guide` (returning the global workflow guide, compact user context, and hints for missing canonical memory keys), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). `ask_assistant` forwards the question unchanged to an agent harness that Scomp Core drives as an ACP client — Antigravity (`agy`) by default, or `omp` — while `clarify` and `ship` prepend `/clarify` and `/ship` to the prompt before forwarding. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
 
 ## Design notes
 

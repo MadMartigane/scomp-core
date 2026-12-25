@@ -229,7 +229,7 @@ mod tests {
 
         let mut advertised = EXPECTED_MCP_TOOL_DESCRIPTIONS;
         advertised[1].1 = "drifted clarify description";
-        advertised[6].1 = "drifted ship description";
+        advertised[7].1 = "drifted ship description";
         let (passed, summary) =
             contract_summary(true, false, &EXPECTED_MCP_TOOLS, advertised.as_slice());
         assert!(!passed);
