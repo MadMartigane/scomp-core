@@ -107,8 +107,12 @@ pub fn run(args: &InitArgs) -> Result<()> {
         LegacyMigration::Renamed => Some(resolve_workdir_value(&args.workspace_dir, &args.config)?),
         _ => None,
     };
-    let config_status =
-        scaffold::process_config(&mut writer, &args.config, workdir_value.as_deref())?;
+    let config_status = scaffold::process_config(
+        &mut reader,
+        &mut writer,
+        &args.config,
+        workdir_value.as_deref(),
+    )?;
     if config_status == ConfigStatus::Missing {
         writeln!(
             writer,
