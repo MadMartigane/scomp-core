@@ -27,7 +27,7 @@ const FAKE_AGENT: &str = env!("CARGO_BIN_EXE_fake-acp-agent");
 const SCOMP_CORE: &str = env!("CARGO_BIN_EXE_scomp-core-e2e");
 const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
 
-/// The 7 MCP tools exposed by the merged assistant + memory routers, sorted by name and
+/// The 8 MCP tools exposed by the merged assistant + memory routers, sorted by name and
 /// paired with their verbatim descriptions. Shared contract pin for the stdio and HTTP
 /// `tools/list` tests.
 const EXPECTED_TOOLS: [(&str, &str); 8] = [
@@ -376,7 +376,7 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn http_lists_all_seven_tools_with_verbatim_descriptions() {
+async fn http_lists_all_eight_tools_with_verbatim_descriptions() {
     within(async {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
@@ -431,6 +431,93 @@ async fn http_answers_with_progress() {
         let (answer, _) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(answer, "echo: hello");
         assert!(progress.count() >= 1);
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_guide_returns_workflow_context_hints_and_schema() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let tools = client.list_all_tools().await.unwrap();
+        let guide_tool = tools.iter().find(|tool| tool.name == "guide").unwrap();
+        let schema = guide_tool.output_schema.as_ref().unwrap();
+        let properties = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .unwrap();
+        for field in ["workflow_guide", "user_context", "memory_hints"] {
+            assert!(
+                properties.contains_key(field),
+                "guide output_schema missing {field}"
+            );
+        }
+
+        // Empty store: workflow_guide present, user_context omitted, memory_hints lists all 4 keys.
+        let empty_res = client
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        assert_ne!(empty_res.is_error, Some(true));
+        let empty_body = empty_res.structured_content.unwrap();
+        let empty_obj = empty_body.as_object().unwrap();
+        assert!(!empty_obj["workflow_guide"].as_str().unwrap().is_empty());
+        assert!(empty_obj.get("user_context").is_none());
+        let empty_hints = empty_obj["memory_hints"].as_str().unwrap();
+        for key in [
+            "identity.assistant_name",
+            "identity.user_name",
+            "preferences.language",
+            "preferences.style",
+        ] {
+            assert!(empty_hints.contains(key), "missing {key} in {empty_hints}");
+        }
+
+        // Partial store: both user_context and memory_hints present.
+        let store = env.store();
+        store
+            .memory_set("global", "identity.assistant_name", "Friday")
+            .unwrap();
+        store
+            .memory_set("global", "preferences.language", "English")
+            .unwrap();
+        let partial_res = client
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        assert_ne!(partial_res.is_error, Some(true));
+        let partial_body = partial_res.structured_content.unwrap();
+        let partial_obj = partial_body.as_object().unwrap();
+        let partial_ctx = partial_obj["user_context"].as_str().unwrap();
+        assert!(partial_ctx.contains("Friday"));
+        assert!(partial_ctx.contains("English"));
+        let partial_hints = partial_obj["memory_hints"].as_str().unwrap();
+        assert!(partial_hints.contains("identity.user_name"));
+        assert!(partial_hints.contains("preferences.style"));
+
+        // Full store: user_context present, memory_hints omitted.
+        store
+            .memory_set("global", "identity.user_name", "Alice")
+            .unwrap();
+        store
+            .memory_set("global", "preferences.style", "concise")
+            .unwrap();
+        let full_res = client
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        assert_ne!(full_res.is_error, Some(true));
+        let full_body = full_res.structured_content.unwrap();
+        let full_obj = full_body.as_object().unwrap();
+        assert!(full_obj.get("user_context").is_some());
+        assert!(full_obj.get("memory_hints").is_none());
+
         let _ = client.cancel().await;
         running.shutdown().await;
     })
