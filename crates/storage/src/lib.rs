@@ -244,7 +244,7 @@ mod tests {
         ),
         (
             "0008_seed_vibe_harness.sql",
-            "355ef59fd1c6ce6d80ab94c465714182195c0a02f00bcbc95146700332723bd6",
+            "c97a5add0f2513a7f1aac85997aa3a8e7c07b990ffc6324d72d29ab3c0c9879d",
         ),
     ];
 
@@ -818,13 +818,27 @@ mod tests {
                 "__VIBE_HOME_PENDING_INIT__".to_owned()
             )])
         );
-        assert!(vibe.enabled);
+        assert!(!vibe.enabled);
         assert_eq!(
             fresh.router_config_get()?.default_harness.as_deref(),
             Some("agy")
         );
 
-        // (b) Idempotency: re-executing the 0008 script leaves exactly one vibe row.
+        // (b) Idempotency: customizing vibe and re-executing 0008 leaves
+        // exactly one row with every customized field intact.
+        let mut custom_input = HarnessInput {
+            command: "custom-vibe".to_owned(),
+            args: vec!["--flag".to_owned()],
+            env: BTreeMap::from([("VIBE_HOME".to_owned(), "/custom/vibe".to_owned())]),
+            model: Some("custom-model".to_owned()),
+            enabled: true,
+            workdir: None,
+            turn_timeout_secs: None,
+            permission_default: None,
+            capabilities: HarnessCapabilities::default(),
+            health_check: HarnessHealthCheck::default(),
+        };
+        fresh.harness_update("vibe", &custom_input)?;
         let script = sql_migration(7)?;
         fresh.with_conn(|conn| {
             conn.execute_batch(script)?;
@@ -836,6 +850,17 @@ mod tests {
             assert_eq!(count, 1);
             Ok(())
         })?;
+        let after_rerun = fresh
+            .harness_get("vibe")?
+            .ok_or("expected vibe row after re-run")?;
+        assert_eq!(after_rerun.command, "custom-vibe");
+        assert_eq!(after_rerun.args, vec!["--flag".to_owned()]);
+        assert_eq!(
+            after_rerun.env.get("VIBE_HOME").map(String::as_str),
+            Some("/custom/vibe")
+        );
+        assert_eq!(after_rerun.model.as_deref(), Some("custom-model"));
+        assert!(after_rerun.enabled);
 
         // (c) Upgrade path: a v7 database gains exactly the vibe row when opened;
         // the pre-existing sentinel harness row is untouched.
@@ -863,7 +888,35 @@ mod tests {
             vibe.env.get("VIBE_HOME").map(String::as_str),
             Some("__VIBE_HOME_PENDING_INIT__")
         );
-        assert!(vibe.enabled);
+        assert!(!vibe.enabled);
+
+        // (d) Upgrade path with a pre-existing customized vibe row: all fields
+        // survive v7 -> v8 unchanged.
+        let custom_path = dir.path().join("v7-custom-vibe.db");
+        {
+            let conn = create_v7_database(&custom_path)?;
+            insert_v3_harness(
+                &conn,
+                "vibe",
+                "my-vibe",
+                "[\"--custom\"]",
+                "{\"VIBE_HOME\":\"/opt/vibe\"}",
+                true,
+            )?;
+        }
+        custom_input.args = vec!["--custom".to_owned()];
+        let upgraded_custom = Store::open(&custom_path)?;
+        assert_eq!(upgraded_custom.schema_version()?, 8);
+        let preserved = upgraded_custom
+            .harness_get("vibe")?
+            .ok_or("expected preserved vibe harness")?;
+        assert_eq!(preserved.command, "my-vibe");
+        assert_eq!(preserved.args, custom_input.args);
+        assert_eq!(
+            preserved.env.get("VIBE_HOME").map(String::as_str),
+            Some("/opt/vibe")
+        );
+        assert!(preserved.enabled);
         Ok(())
     }
 

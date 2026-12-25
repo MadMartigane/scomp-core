@@ -1,4 +1,4 @@
-//! Filesystem scaffolding for `cargo xtask init`: runtime directories, the
+//! Filesystem scaffolding for `just init`: runtime directories, the
 //! one-time legacy `assistant/` migration, and `scomp.toml` maintenance.
 
 use std::fs;
@@ -44,8 +44,9 @@ pub enum LegacyMigration {
 /// (e.g. pre-created by `deploy.sh` on the production upgrade path), the
 /// rename is skipped and a warning with manual migration steps is printed.
 /// The caller updates the config file's `assistant.workdir` via
-/// [`process_config`] when this returns [`LegacyMigration::Renamed`] or
-/// [`LegacyMigration::WorkspaceExists`].
+/// [`process_config`] only when this returns [`LegacyMigration::Renamed`]. On
+/// [`LegacyMigration::WorkspaceExists`] the caller leaves `scomp.toml`
+/// untouched so the user merges `assistant/` before repointing it.
 pub fn migrate_legacy_assistant<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -113,7 +114,7 @@ pub enum ConfigStatus {
 ///   legacy `"assistant"` default or missing; a custom value is left untouched.
 /// * Top-level `default_harness` and `[harnesses.*]` tables are reported with a
 ///   warning: the current `scomp-core` parser rejects them
-///   (`deny_unknown_fields`), and init must not delete them silently (R5).
+///   (`deny_unknown_fields`), and init must not delete them silently.
 /// * A missing file yields [`ConfigStatus::Missing`] so the caller can point to
 ///   the `scomp-core init` CLI; an unparseable file yields
 ///   [`ConfigStatus::Unparseable`] after printing manual instructions (when an
@@ -217,7 +218,7 @@ fn update_workdir<W: Write>(
     }
     assistant.insert("workdir".to_owned(), Value::String(workdir.to_owned()));
     let rendered = toml::to_string_pretty(table)?;
-    fs::write(config_path, rendered)?;
+    crate::bump::write_file_atomic(config_path, rendered.as_bytes())?;
     writeln!(
         writer,
         "xtask: updated assistant.workdir = \"{workdir}\" in '{}'.",
@@ -321,8 +322,8 @@ mod tests {
 
     #[test]
     fn legacy_migration_then_config_update_full_flow() {
-        // Mirrors manual rehearsal M3: fake assistant/ plus a parseable
-        // scomp.toml whose workdir still points at the legacy directory.
+        // Fake assistant/ plus a parseable scomp.toml whose workdir still
+        // points at the legacy directory.
         let temp = tempfile::tempdir().expect("tempdir");
         let legacy = temp.path().join("assistant");
         fs::create_dir(&legacy).expect("mkdir legacy");
@@ -349,42 +350,38 @@ mod tests {
     }
 
     #[test]
-    fn legacy_migration_workspace_exists_then_config_update_production_path() {
-        // Mirrors the production upgrade path: deploy.sh pre-creates
-        // $DEST/workspace, a legacy assistant/ sibling still exists, and the
-        // config still points at the legacy directory. The rename is skipped
-        // with a warning, but the config workdir is still updated.
+    fn legacy_migration_workspace_exists_leaves_config_untouched() {
+        // Production upgrade path: deploy.sh pre-creates $DEST/workspace while
+        // a legacy assistant/ sibling still exists. The rename is skipped with
+        // manual migration instructions, and scomp.toml is not repointed yet.
         let temp = tempfile::tempdir().expect("tempdir");
         let legacy = temp.path().join("assistant");
         fs::create_dir(&legacy).expect("mkdir legacy");
         fs::write(legacy.join("marker.txt"), "keep me").expect("marker");
         let workspace = temp.path().join("workspace");
         fs::create_dir(&workspace).expect("mkdir workspace");
-        let config = write_config(
-            temp.path(),
-            "scomp.toml",
-            "[assistant]\nworkdir = \"assistant\"\n",
-        );
+        let original = "[assistant]\nworkdir = \"assistant\"\n";
+        let config = write_config(temp.path(), "scomp.toml", original);
 
         let mut reader = &b"yes\n"[..];
         let mut output = Vec::new();
         let migration =
             migrate_legacy_assistant(&mut reader, &mut output, &workspace).expect("migrate");
         assert_eq!(migration, LegacyMigration::WorkspaceExists);
-        let status = process_config(&mut output, &config, Some("workspace")).expect("config");
+        let status = process_config(&mut output, &config, None).expect("config");
         assert_eq!(status, ConfigStatus::Parsed);
 
         assert!(legacy.is_dir(), "legacy directory untouched");
         assert!(workspace.is_dir(), "existing workspace untouched");
         let text = fs::read_to_string(&config).expect("read config");
-        assert!(text.contains("workdir = \"workspace\""), "config: {text}");
+        assert_eq!(text, original, "config left untouched until manual merge");
         let printed = String::from_utf8(output).expect("utf8");
         assert!(
             printed.contains("Manual migration required"),
             "output: {printed}"
         );
         assert!(
-            printed.contains("updated assistant.workdir"),
+            !printed.contains("updated assistant.workdir"),
             "output: {printed}"
         );
     }
@@ -473,12 +470,49 @@ mod tests {
     #[test]
     fn process_config_creates_missing_assistant_table() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let config = write_config(temp.path(), "scomp.toml", "database = \"data/scomp.db\"\n");
+        let original = "database = \"data/scomp.db\"\n\n[http]\nbind = \"127.0.0.1:8787\"\n";
+        let config = write_config(temp.path(), "scomp.toml", original);
         let mut output = Vec::new();
         process_config(&mut output, &config, Some("workspace")).expect("update");
         let text = fs::read_to_string(&config).expect("read config");
-        assert!(text.contains("workdir = \"workspace\""), "config: {text}");
-        assert!(text.contains("[assistant]"), "config: {text}");
+        let parsed: toml::Table = toml::from_str(&text).expect("valid toml");
+        assert_eq!(
+            parsed.get("database").and_then(Value::as_str),
+            Some("data/scomp.db")
+        );
+        assert_eq!(
+            parsed
+                .get("http")
+                .and_then(Value::as_table)
+                .and_then(|t| t.get("bind"))
+                .and_then(Value::as_str),
+            Some("127.0.0.1:8787")
+        );
+        assert_eq!(
+            parsed
+                .get("assistant")
+                .and_then(Value::as_table)
+                .and_then(|t| t.get("workdir"))
+                .and_then(Value::as_str),
+            Some("workspace")
+        );
+    }
+
+    #[test]
+    fn process_config_warns_on_non_table_assistant_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let original = "assistant = \"scalar\"\n";
+        let config = write_config(temp.path(), "scomp.toml", original);
+        let mut output = Vec::new();
+        let status = process_config(&mut output, &config, Some("workspace")).expect("inspect");
+        assert_eq!(status, ConfigStatus::Parsed);
+        let printed = String::from_utf8(output).expect("utf8");
+        assert!(
+            printed.contains("non-table 'assistant'"),
+            "output: {printed}"
+        );
+        let text = fs::read_to_string(&config).expect("read config");
+        assert_eq!(text, original, "config left untouched");
     }
 
     #[test]

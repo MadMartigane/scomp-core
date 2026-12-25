@@ -24,7 +24,7 @@ readonly PRIMARY_URL="https://scomp.baudchon.net"
 readonly SECONDARY_URL="https://scomp.baudchon.me"
 readonly PULL_REQUEST_URL="https://github.com/MadMartigane/scomp-core/compare/develop...main"
 
-# Runtime directories created on the target by `cargo xtask init`. They are
+# Runtime directories created on the target by `just init`. They are
 # excluded from the workspace sync so they survive --delete and are never
 # overwritten from the source.
 readonly RUNTIME_DIRS=(harnesses memory projects)
@@ -274,7 +274,7 @@ install_binary() {
 
 # Syncs workspace/ into $DEST/workspace without touching scomp.toml or data/.
 # Runtime directories (see RUNTIME_DIRS) are created on the target by
-# `cargo xtask init` and are excluded from the sync so they survive --delete.
+# `just init` and are excluded from the sync so they survive --delete.
 sync_workspace() {
   if [[ ! -d "$WORKSPACE_DIR" ]]; then
     die "missing source directory '$WORKSPACE_DIR'"
@@ -283,7 +283,7 @@ sync_workspace() {
     local -a exclude_args=()
     local dir
     for dir in "${RUNTIME_DIRS[@]}"; do
-      exclude_args+=("--exclude=/$dir/")
+      exclude_args+=("--exclude=/$dir")
     done
     run rsync -a --delete "${exclude_args[@]}" "$WORKSPACE_DIR/" "$DEST/$WORKSPACE_DIR/"
   else
@@ -305,21 +305,34 @@ is_runtime_dir() {
 
 # Copies a directory without rsync by staging inside the destination first.
 # Top-level entries named harnesses, memory or projects are runtime directories
-# created on the target by `cargo xtask init`. Like the rsync --exclude flags in
+# created on the target by `just init`. Like the rsync --exclude flags in
 # sync_workspace, they are never overwritten from the source and never pruned.
 sync_by_copy() {
   local src_dir="$1"
   local dst_dir="$2"
   local stage_dir="$dst_dir/.deploy-stage-$$"
   local stage_name="${stage_dir##*/}"
-  local enumerate_dir destination_path staged_path entry name
+  local quoted_stage enumerate_dir destination_path staged_path entry name
+
+  if (( ! dry_run )); then
+    printf -v quoted_stage '%q' "$stage_dir"
+    trap "rm -rf -- $quoted_stage" EXIT INT TERM
+  fi
 
   run rm -rf "$stage_dir"
   run mkdir -p "$stage_dir"
-  if ! run cp -a "$src_dir/." "$stage_dir/"; then
-    run rm -rf "$stage_dir"
-    die "failed to stage $src_dir into $stage_dir"
-  fi
+  # Copy top-level entries individually so runtime directories (and any secrets
+  # inside them) are never staged.
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    if is_runtime_dir "$name"; then
+      continue
+    fi
+    if ! run cp -a -- "$entry" "$stage_dir/$name"; then
+      run rm -rf "$stage_dir"
+      die "failed to stage $entry into $stage_dir"
+    fi
+  done < <(find "$src_dir" -mindepth 1 -maxdepth 1 -print0)
 
   # Moves entries one by one. mv cannot replace a non-empty directory with a directory,
   # so conflicting directory targets are removed first. In dry-run mode nothing is staged,
@@ -334,14 +347,11 @@ sync_by_copy() {
   if [[ -n "$enumerate_dir" ]]; then
     while IFS= read -r -d '' entry; do
       name="${entry##*/}"
-      destination_path="$dst_dir/$name"
-      staged_path="$stage_dir/$name"
-      # Runtime directories are excluded from the sync (see sync_workspace): drop the
-      # staged copy and leave any destination entry untouched.
       if is_runtime_dir "$name"; then
-        run rm -rf -- "$staged_path"
         continue
       fi
+      destination_path="$dst_dir/$name"
+      staged_path="$stage_dir/$name"
       if [[ -d "$destination_path" && ! -L "$destination_path" ]]; then
         run rm -rf -- "$destination_path"
       elif [[ -d "$entry" && ! -L "$entry" && ( -e "$destination_path" || -L "$destination_path" ) ]]; then
@@ -366,6 +376,9 @@ sync_by_copy() {
   fi
 
   run rmdir "$stage_dir"
+  if (( ! dry_run )); then
+    trap - EXIT INT TERM
+  fi
 }
 
 restart_service() {

@@ -1879,7 +1879,7 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
 }
 
 #[test]
-fn workspace_workspace_is_standalone_without_symlinks() {
+fn workspace_is_standalone_without_symlinks() {
     let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()

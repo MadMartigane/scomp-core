@@ -102,7 +102,7 @@ pub(crate) fn bump_in(root: &Path, cargo: &OsString, target: &str) -> Result<()>
 
 /// Writes `contents` to `path` atomically by creating a unique sibling temp file,
 /// syncing its contents, and renaming it over the target.
-fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let parent = path

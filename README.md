@@ -21,9 +21,9 @@ The original design brief planned for the server to discover skills itself (sect
 - `crates/storage`: SQLite storage (memory, conversations, API tokens).
 - `crates/admin-api`: Axum admin API and embedded UI.
 - `crates/admin-ui`: WASM admin UI.
-- `crates/xtask`: `cargo xtask dist`, `cargo xtask init` (workspace initializer).
+- `crates/xtask`: `cargo xtask dist`, `just init` (workspace initializer).
 - `crates/e2e`: fake ACP agent and end-to-end tests.
-- `workspace/`: session workdir of the harness — tracked seed content (`AGENTS.md`, `.agents/`) plus the runtime directories `projects/`, `harnesses/`, `memory/` created by `cargo xtask init`.
+- `workspace/`: session workdir of the harness — tracked seed content (`AGENTS.md`, `.agents/`) plus the runtime directories `projects/`, `harnesses/`, `memory/` created by `just init`.
 - `skills/`: skills of the harness, in Agent Skills form.
 
 ## Running
@@ -100,9 +100,9 @@ Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent;
 
 - Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in the harness record in the admin UI (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option` when a session is created or resumed.
 - omp: `omp acp`.
-- Vibe: `vibe-acp`. Isolated via `VIBE_HOME`, which `cargo xtask init` sets to `<workspace>/harnesses/vibe` (the vibe-config checkout); the harness record is seeded by migration `0008_seed_vibe_harness.sql` with a `__VIBE_HOME_PENDING_INIT__` placeholder until init runs.
+- Vibe: `vibe-acp`. Isolated via `VIBE_HOME`, which `just init` sets to `<workspace>/harnesses/vibe` (the vibe-config checkout); the harness record is seeded by migration `0008_seed_vibe_harness.sql` (disabled) with a `__VIBE_HOME_PENDING_INIT__` placeholder until init runs.
 
-The session workdir `workspace/` is self-contained and holds the tracked seed content `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`), plus the runtime directories `projects/` (user project checkouts), `harnesses/` (per-harness config checkouts and isolated homes: `agy/`, `agy-home/`, `vibe/`), and `memory/` (Holocron: `holocron/` tooling checkout, `data/` markdown memory store). These runtime directories are created by `cargo xtask init`, the workspace initializer, which also checks out the harness configs and seeds SQLite; the harness binaries themselves (`agy`, `vibe-acp`, `omp`) are a manual prerequisite — they must be installed and available on `PATH`, because init detects them but never installs them. If a harness ignores these paths, pass its own options through the harness `args` field in the Admin UI (stored in SQLite).
+The session workdir `workspace/` is self-contained and holds the tracked seed content `AGENTS.md`, `.agents/agents/` (`coder`, `planner`, `reviewer`), and `.agents/skills/` (`scomp-memory`, `execute`, `spec-it`, `code-review`), plus the runtime directories `projects/` (user project checkouts), `harnesses/` (per-harness config checkouts and isolated homes: `agy/`, `agy-home/`, `vibe/`), and `memory/` (Holocron: `holocron/` tooling checkout, `data/` markdown memory store). These runtime directories are created by `just init`, the workspace initializer, which also checks out the harness configs and seeds SQLite; the harness binaries themselves (`agy`, `vibe-acp`, `omp`) are a manual prerequisite — they must be installed and available on `PATH`, because init detects them but never installs them. If a harness ignores these paths, pass its own options through the harness `args` field in the Admin UI (stored in SQLite).
 
 ## Shared memory
 

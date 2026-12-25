@@ -1,10 +1,10 @@
-//! Holocron initialization for `cargo xtask init` (T8).
+//! Holocron initialization for `just init`.
 //!
 //! Steps:
 //!
 //! 1. clone the Holocron repo into `<workspace>/memory/holocron` — an existing
 //!    git repository is fast-forwarded with `git pull --ff-only`, an existing
-//!    non-repo directory is warned about and skipped. This reuses the T7
+//!    non-repo directory is warned about and skipped. This reuses the shared
 //!    clone/pull/skip helper ([`ensure_checkout`]) so both checkout steps
 //!    share one discipline: init never deletes or overwrites user content;
 //! 2. create `<workspace>/memory/data`, the user-chosen markdown memory
@@ -13,7 +13,7 @@
 //!    checkout; when absent, print the exact manual command and continue —
 //!    detect-don't-install, a missing `bun` never fails init (D6 spirit);
 //! 4. print the wiring note: per-harness plugin registration is versioned in
-//!    the harness config repos, and `xtask init` does not modify harness
+//!    the harness config repos, and `just init` does not modify harness
 //!    plugin config (scope boundary, D10/D11).
 
 use std::fs;
@@ -24,7 +24,7 @@ use std::process::Command;
 use crate::{Result, run_checked};
 
 use super::InitContext;
-use super::harnesses::{CheckoutOutcome, ensure_checkout};
+use super::checkout::{CheckoutOutcome, ensure_checkout, repo_url_from};
 
 /// Default repo URL of the Holocron checkout (overridable via
 /// `SCOMP_INIT_HOLOCRON_REPO`, P8).
@@ -35,16 +35,7 @@ const REPO_URL_OVERRIDE: &str = "SCOMP_INIT_HOLOCRON_REPO";
 /// Repo URL to clone: the `SCOMP_INIT_HOLOCRON_REPO` override when set and
 /// non-empty (P8), else the default SSH URL.
 fn repo_url() -> String {
-    repo_url_from(std::env::var(REPO_URL_OVERRIDE).ok())
-}
-
-/// Pure override resolution, split out from [`repo_url`] so tests can exercise
-/// it without mutating environment variables.
-fn repo_url_from(override_value: Option<String>) -> String {
-    match override_value {
-        Some(url) if !url.is_empty() => url,
-        _ => HOLOCRON_REPO_URL.to_owned(),
-    }
+    repo_url_from(std::env::var(REPO_URL_OVERRIDE).ok(), HOLOCRON_REPO_URL)
 }
 
 /// Run `bun install --frozen-lockfile` in `checkout` when `bun` is on `PATH`.
@@ -92,12 +83,12 @@ fn print_wiring_note<W: Write>(writer: &mut W) -> Result<()> {
     )?;
     writeln!(
         writer,
-        "  `cargo xtask init` does not modify harness plugin config."
+        "  `just init` does not modify harness plugin config."
     )?;
     Ok(())
 }
 
-/// Run the Holocron initialization step (T8).
+/// Run the Holocron initialization step.
 ///
 /// Clones (or fast-forwards) the Holocron repo into
 /// `<workspace>/memory/holocron`, creates the `<workspace>/memory/data`
@@ -105,14 +96,20 @@ fn print_wiring_note<W: Write>(writer: &mut W) -> Result<()> {
 /// `bun install --frozen-lockfile` when `bun` is on `PATH`, and prints the
 /// plugin wiring note. Re-running is idempotent.
 pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
+    run_with_repo(writer, context, &repo_url())
+}
+
+/// Core implementation of [`run`] taking an explicit `repo_url` so tests can
+/// use local bare repositories without mutating environment variables.
+fn run_with_repo<W: Write>(writer: &mut W, context: &InitContext, repo_url: &str) -> Result<()> {
     let memory_dir = context.workspace_dir.join("memory");
     let checkout = memory_dir.join("holocron");
     let data_dir = memory_dir.join("data");
 
-    // 1. Checkout with the same clone/pull/skip discipline as the T7 harness
+    // 1. Checkout with the same clone/pull/skip discipline as the harness
     // repos. A non-repo directory is left untouched (init never overwrites
     // user content), so the dependency install is skipped for it as well.
-    let outcome = ensure_checkout(writer, &context.detection.git, &repo_url(), &checkout)?;
+    let outcome = ensure_checkout(writer, &context.detection.git, repo_url, &checkout)?;
 
     // 2. The user-chosen markdown memory directory (unconditional, idempotent).
     if !data_dir.is_dir() {
@@ -166,20 +163,6 @@ mod tests {
     }
 
     #[test]
-    fn repo_url_from_prefers_non_empty_override() {
-        assert_eq!(
-            repo_url_from(Some("https://example.invalid/holocron.git".to_owned())),
-            "https://example.invalid/holocron.git"
-        );
-    }
-
-    #[test]
-    fn repo_url_from_falls_back_to_default() {
-        assert_eq!(repo_url_from(None), HOLOCRON_REPO_URL);
-        assert_eq!(repo_url_from(Some(String::new())), HOLOCRON_REPO_URL);
-    }
-
-    #[test]
     fn install_dependencies_warns_with_manual_command_when_bun_missing() -> Result<()> {
         let mut output = Vec::new();
         install_dependencies(&mut output, None, Path::new("/ws/memory/holocron"))?;
@@ -189,6 +172,66 @@ mod tests {
             "output: {printed}"
         );
         assert!(printed.contains("/ws/memory/holocron"), "output: {printed}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_dependencies_runs_bun_and_propagates_failure() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().join("holocron");
+        fs::create_dir_all(&checkout)?;
+
+        let ok_bun = temp.path().join("bun-ok");
+        fs::write(&ok_bun, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&ok_bun, fs::Permissions::from_mode(0o755))?;
+        let mut output = Vec::new();
+        install_dependencies(&mut output, Some(&ok_bun), &checkout)?;
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains("bun install --frozen-lockfile"),
+            "output: {printed}"
+        );
+
+        let err_bun = temp.path().join("bun-err");
+        fs::write(&err_bun, "#!/bin/sh\nexit 5\n")?;
+        fs::set_permissions(&err_bun, fs::Permissions::from_mode(0o755))?;
+        let mut output = Vec::new();
+        assert!(install_dependencies(&mut output, Some(&err_bun), &checkout).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_repo_clones_and_runs_bun_on_ready_checkout() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let bare =
+            super::super::checkout::tests::init_bare_repo_with_commit(temp.path(), "holocron");
+        let ok_bun = temp.path().join("bun-ok");
+        fs::write(&ok_bun, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&ok_bun, fs::Permissions::from_mode(0o755))?;
+
+        let workspace = temp.path().join("workspace");
+        let context = context_for(&workspace, Some(ok_bun));
+        let repo_url = bare.to_str().ok_or("non-utf8 temp path")?;
+        let mut output = Vec::new();
+        run_with_repo(&mut output, &context, repo_url)?;
+
+        assert!(
+            workspace
+                .join("memory")
+                .join("holocron")
+                .join("README.md")
+                .is_file()
+        );
+        assert!(workspace.join("memory").join("data").is_dir());
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains("bun install --frozen-lockfile"),
+            "output: {printed}"
+        );
         Ok(())
     }
 

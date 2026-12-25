@@ -1,7 +1,7 @@
 # Architectural Decisions
 
 This document captures the key architectural decisions behind the isolated
-scomp-core workspace, Vibe harness support, and the `cargo xtask init`
+scomp-core workspace, Vibe harness support, and the `just init`
 orchestrator. Decisions D1-D12 come from the original brief; decisions P1-P8
 are plan-level decisions made during implementation. Format: one section per
 decision with Context / Decision / Consequences lines, in English.
@@ -14,7 +14,7 @@ decision with Context / Decision / Consequences lines, in English.
   checkouts.
 - **Decision**: The tracked `workspace/` directory in the repo holds only seed
   content (`AGENTS.md`, `.agents/`, `.gitignore`); `deploy.sh` syncs it to
-  `$DEST/workspace/`, and `cargo xtask init` creates the runtime directories
+  `$DEST/workspace/`, and `just init` creates the runtime directories
   (`projects/`, `harnesses/`, `memory/`) at `--workspace-dir` (default
   `<repo>/workspace`, prod `/opt/scomp-core/workspace/`).
 - **Consequences**: Deployed instances have a self-contained workspace at a
@@ -46,7 +46,7 @@ decision with Context / Decision / Consequences lines, in English.
 
 - **Context**: The brief considered forcing model or effort settings on
   harnesses via ACP `session/set_config_option`.
-- **Decision**: Do not force model or effort. `cargo xtask init` must not set
+- **Decision**: Do not force model or effort. `just init` must not set
   `model` on any harness row; no `session/set_config_option` changes are made
   anywhere in this plan. The harness's own GitHub config remains the single
   source of truth.
@@ -57,7 +57,7 @@ decision with Context / Decision / Consequences lines, in English.
 
 - **Context**: The initializer needed to be implemented in Rust (not Python or
   bash) without adding new external dependencies.
-- **Decision**: `cargo xtask init` is implemented in Rust using only `std` plus
+- **Decision**: `just init` is implemented in Rust using only `std` plus
   edges to already-vendored workspace crates (`scomp-storage`, `toml`). Prompts,
   PATH detection, and git invocation use `std` only. `cargo deny` confirms no
   new external crates.
@@ -68,7 +68,7 @@ decision with Context / Decision / Consequences lines, in English.
 
 - **Context**: Harness binaries (`agy`, `vibe-acp`, `omp`) must be present for
   ACP sessions to work.
-- **Decision**: `cargo xtask init` detects harnesses on `PATH` and greys out
+- **Decision**: `just init` detects harnesses on `PATH` and greys out
   (skips, non-selectable) missing ones; it never installs binaries.
   Detect-don't-install.
 - **Consequences**: Users install harnesses manually; init degrades gracefully
@@ -88,7 +88,7 @@ decision with Context / Decision / Consequences lines, in English.
 - **Context**: The tracked `assistant/` directory needed to be renamed to
   `workspace/` to match the new naming.
 - **Decision**: Two halves — in-repo `git mv` (preserves history), and a
-  one-time interactive runtime migration in `cargo xtask init` (detect sibling
+  one-time interactive runtime migration in `just init` (detect sibling
   `assistant/`, confirm, `fs::rename`, update `scomp.toml` workdir).
 - **Consequences**: Repo history is preserved; existing installs can migrate
   with an explicit confirmation.
@@ -107,7 +107,7 @@ decision with Context / Decision / Consequences lines, in English.
 - **Context**: Holocron (the shared-memory tooling) needs adapters for the
   supported harnesses.
 - **Decision**: Holocron supports adapters for `agy`, `omp`, and `vibe`;
-  `cargo xtask init` clones Holocron into `memory/holocron`, runs
+  `just init` clones Holocron into `memory/holocron`, runs
   `bun install --frozen-lockfile`, and creates `memory/data` for the markdown
   memory store. Per-harness plugin registration stays versioned in the harness
   config repos (vibe-config tracks `plugins/holocron`; agy-config links
@@ -153,7 +153,7 @@ decision with Context / Decision / Consequences lines, in English.
 - **Context**: Migration 0008 is static, checksummed SQL and cannot know the
   install-specific absolute path of `<workspace>/harnesses/vibe`.
 - **Decision**: The migration seeds
-  `env_json = '{"VIBE_HOME":"__VIBE_HOME_PENDING_INIT__"}'`; `cargo xtask init`
+  `env_json = '{"VIBE_HOME":"__VIBE_HOME_PENDING_INIT__"}'`; `just init`
   replaces the placeholder with the resolved absolute path via
   `Store::harness_update_with_env`. The SQL comment documents the contract; the
   Admin UI can edit env afterwards (hot config, D3).
@@ -167,7 +167,7 @@ decision with Context / Decision / Consequences lines, in English.
   would wipe init-created runtime dirs (`harnesses/`, `memory/`, `projects/`)
   on the target.
 - **Decision**: `sync_workspace` uses
-  `rsync -a --delete --exclude='/harnesses/' --exclude='/memory/' --exclude='/projects/'`,
+  `rsync -a --delete --exclude='/harnesses' --exclude='/memory' --exclude='/projects'`,
   with equivalent logic in the `sync_by_copy` fallback, so versioned seed
   content (`AGENTS.md`, `.agents/`) syncs and prunes while target-side runtime
   dirs survive.
@@ -181,7 +181,7 @@ decision with Context / Decision / Consequences lines, in English.
   `default_harness`/`harness`/`harness_cmd` keys that `InitSummary` never
   emits).
 - **Decision**: `scripts/init.sh` is replaced, not wrapped: deleted via
-  `git rm`; the `justfile` `init` recipe becomes `cargo xtask init`; scomp.toml
+  `git rm`; the `justfile` `init` recipe becomes `just init` (wrapping `cargo xtask init`); scomp.toml
   file management stays with the existing `scomp-core init` CLI, which init
   points to when `scomp.toml` is missing.
 - **Consequences**: One initializer (Rust); no dead bash script; the config
@@ -212,7 +212,7 @@ decision with Context / Decision / Consequences lines, in English.
 
 ## P6: Init CLI defaults from workspace_root()
 
-- **Context**: `cargo xtask init` needs sensible default paths.
+- **Context**: `just init` needs sensible default paths.
 - **Decision**: Defaults derive from the repo root via the existing
   `workspace_root()` helper: `--workspace-dir` default `<root>/workspace`,
   `--database` default `<root>/data/scomp.db`, `--config` default

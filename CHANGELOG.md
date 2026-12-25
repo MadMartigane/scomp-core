@@ -12,27 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vibe harness support (`vibe-acp`): added to the `SUPPORTED_HARNESS_COMMANDS`
   allowlist and seeded via migration `0008_seed_vibe_harness.sql` (env
   isolation through `VIBE_HOME`, with a `__VIBE_HOME_PENDING_INIT__`
-  placeholder until `cargo xtask init` runs).
-- `cargo xtask init`: interactive Rust initializer orchestrating harness
+  placeholder until `just init` runs).
+- `just init`: interactive Rust initializer orchestrating harness
   detection, config checkouts (agy-config, vibe-config, holocron), SQLite
   seeding, and Holocron setup.
 - `workspace/` layout: tracked seed content (`AGENTS.md`, `.agents/`) plus the
   runtime directories `projects/`, `harnesses/`, `memory/` created by
-  `cargo xtask init`, with documented directory roles in `workspace/AGENTS.md`.
+  `just init`, with documented directory roles in `workspace/AGENTS.md`.
 - `docs/DECISIONS.md`: architectural decisions record (D1-D12, P1-P8).
 
 ### Changed
 
 - `assistant/` renamed to `workspace/` (tracked content migrated via `git mv`;
-  one-time runtime migration available in `cargo xtask init`).
+  one-time runtime migration available in `just init`).
 - Default `assistant.workdir` changed from `"assistant"` to `"workspace"`;
   example configs updated.
 - `deploy.sh` syncs `workspace/` with runtime-dir exclusions
-  (`--exclude='/harnesses/' --exclude='/memory/' --exclude='/projects/'`).
+  (`--exclude='/harnesses' --exclude='/memory' --exclude='/projects'`).
 
 ### Removed
 
-- `scripts/init.sh`: superseded by `cargo xtask init` (the script was
+- `scripts/init.sh`: superseded by `just init` (the script was
   non-functional against the current CLI).
 
 ## [0.1.0]

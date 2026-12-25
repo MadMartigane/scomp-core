@@ -3,6 +3,7 @@
 //! Detect-don't-install (decision D6): this module only checks file existence.
 //! It never installs or executes anything.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use crate::Result;
@@ -48,20 +49,49 @@ impl Detection {
     }
 }
 
-/// Scan `dirs` for a regular file named `cmd`; returns the first hit.
+/// Scan `dirs` for a regular file named `cmd` (executable on Unix); returns
+/// the first hit.
 ///
 /// Split out from [`find_on_path`] so tests can use a fabricated search path
 /// (environment variables must not be mutated in tests).
 pub fn find_in_dirs(cmd: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter()
         .map(|dir| dir.join(cmd))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Return `true` when `path` is a regular file and, on Unix, has at least one
+/// execute bit set.
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Parse `path_var` into non-empty search directories (empty `PATH` entries
+/// resolve relative to the current working directory and are skipped).
+fn split_path_var(path_var: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect()
 }
 
 /// Find `cmd` on the process `PATH`, or `None` when absent.
 pub fn find_on_path(cmd: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let dirs = split_path_var(&path_var);
     find_in_dirs(cmd, &dirs)
 }
 
@@ -73,7 +103,7 @@ pub fn find_on_path(cmd: &str) -> Option<PathBuf> {
 pub fn detect() -> Result<Detection> {
     let git = find_on_path("git").ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
         concat!(
-            "git was not found on PATH; it is required by `cargo xtask init`. ",
+            "git was not found on PATH; it is required by `just init`. ",
             "Install git and re-run."
         )
         .into()
@@ -91,14 +121,55 @@ pub fn detect() -> Result<Detection> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
+
+    fn write_executable(path: &Path, content: &str) {
+        fs::write(path, content).expect("write tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).expect("chmod");
+        }
+    }
 
     #[test]
     fn find_in_dirs_finds_regular_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tool = dir.path().join("mytool");
-        fs::write(&tool, "#!/bin/sh\n").expect("write tool");
+        write_executable(&tool, "#!/bin/sh\n");
         let dirs = vec![dir.path().to_path_buf()];
         assert_eq!(find_in_dirs("mytool", &dirs), Some(tool));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_dirs_ignores_non_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("mytool");
+        fs::write(&tool, "#!/bin/sh\n").expect("write tool");
+        let mut perms = fs::metadata(&tool).expect("metadata").permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&tool, perms).expect("chmod");
+        let dirs = vec![dir.path().to_path_buf()];
+        assert_eq!(find_in_dirs("mytool", &dirs), None);
+    }
+
+    #[test]
+    fn split_path_var_filters_empty_segments() {
+        let joined = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from(""),
+            PathBuf::from("/bin"),
+        ])
+        .expect("join_paths");
+        assert_eq!(
+            split_path_var(&joined),
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
+        );
     }
 
     #[test]
@@ -123,8 +194,8 @@ mod tests {
         let second = tempfile::tempdir().expect("tempdir");
         let tool_a = first.path().join("tool");
         let tool_b = second.path().join("tool");
-        fs::write(&tool_a, "a").expect("write a");
-        fs::write(&tool_b, "b").expect("write b");
+        write_executable(&tool_a, "a");
+        write_executable(&tool_b, "b");
         let dirs = vec![first.path().to_path_buf(), second.path().to_path_buf()];
         assert_eq!(find_in_dirs("tool", &dirs), Some(tool_a));
     }

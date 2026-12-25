@@ -1,21 +1,20 @@
-//! Harness config checkouts and SQLite env seeding for `cargo xtask init` (T7).
+//! Harness config checkouts and SQLite env seeding for `just init`.
 //!
 //! The database is opened first: [`Store::open`] applies migration 0008, which
-//! seeds the `vibe` harness row (the "seed SQLite" orchestration step). A guard
-//! re-creates that row when it is somehow missing. Then, for every selected,
-//! installed harness (D7 — one code path, parameterized per harness):
+//! seeds the `vibe` harness row (disabled until `just init` replaces the
+//! placeholder `VIBE_HOME`). Then, for every selected, installed harness (D7 —
+//! one code path, parameterized per harness):
 //!
 //! 1. the harness config repo is cloned into `<workspace>/harnesses/<name>`;
 //!    an existing git repository is fast-forwarded with `git pull --ff-only`,
 //!    and an existing non-repo directory is warned about and skipped;
 //! 2. for `agy` only, `<workspace>/harnesses/agy-home` is created and the
-//!    repo's `install.sh` is run with a `HOME` override (R7) — the script's
+//!    repo's `install.sh` is run with a `HOME` override — the script's
 //!    symlink logic stays versioned in the agy-config repo;
 //! 3. the isolation env key (`HOME` for agy, `VIBE_HOME` for vibe) is merged
-//!    into the harness's SQLite row. `HarnessEnvUpdate::Replace` rebuilds the
-//!    whole env map, so the update covers every key with a `Set` entry:
-//!    pre-existing unrelated keys survive the merge and re-runs are
-//!    idempotent.
+//!    into the harness's SQLite row. `HarnessEnvUpdate::Replace` uses
+//!    `Preserve` for untouched keys and `Set` only for the target key so
+//!    pre-existing unrelated keys survive without stale overwrites.
 //!
 //! No `model` is ever set on any row (D4 — no model/effort forcing).
 
@@ -25,14 +24,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use scomp_storage::{
-    HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck, HarnessInput,
-    HarnessRecord, Store,
-};
+use scomp_storage::{HarnessEnvEntry, HarnessEnvUpdate, HarnessInput, HarnessRecord, Store};
 
 use crate::{Result, run_checked};
 
 use super::InitContext;
+use super::checkout::{CheckoutOutcome, ensure_checkout, repo_url_from};
 use super::detect::{Detection, HarnessKind};
 
 /// Default repo URL of the agy config checkout (overridable via
@@ -99,10 +96,10 @@ impl HarnessSpec {
     /// Repo URL to clone: the `SCOMP_INIT_*` override when set and non-empty
     /// (P8), else the default SSH URL.
     fn repo_url(&self) -> String {
-        match std::env::var(self.repo_url_override) {
-            Ok(url) if !url.is_empty() => url,
-            _ => self.default_repo_url.to_owned(),
-        }
+        repo_url_from(
+            std::env::var(self.repo_url_override).ok(),
+            self.default_repo_url,
+        )
     }
 
     /// Path written into the SQLite env under [`HarnessSpec::env_key`]: the
@@ -116,60 +113,8 @@ impl HarnessSpec {
     }
 }
 
-/// Outcome of the checkout step for one harness.
-///
-/// Shared with the Holocron step (T8), which reuses [`ensure_checkout`].
-pub(super) enum CheckoutOutcome {
-    /// The directory is a git repo, cloned or fast-forwarded; setup continues.
-    Ready,
-    /// The directory exists but is not a git repository; setup is skipped.
-    Skipped,
-}
-
-/// Ensure the config checkout at `dir` tracks `repo_url`:
-///
-/// * missing directory → `git clone`;
-/// * existing git repository (`.git` present) → `git -C <dir> pull --ff-only`;
-/// * existing non-repo directory → warning + skip (init never deletes or
-///   overwrites user content).
-///
-/// Shared with the Holocron step (T8) via `pub(super)` so both checkout steps
-/// use the same clone/pull/skip discipline.
-pub(super) fn ensure_checkout<W: Write>(
-    writer: &mut W,
-    git: &Path,
-    repo_url: &str,
-    dir: &Path,
-) -> Result<CheckoutOutcome> {
-    if dir.join(".git").exists() {
-        writeln!(
-            writer,
-            "xtask: updating checkout {} (git pull --ff-only)",
-            dir.display()
-        )?;
-        run_checked(
-            Command::new(git)
-                .arg("-C")
-                .arg(dir)
-                .args(["pull", "--ff-only"]),
-        )?;
-        return Ok(CheckoutOutcome::Ready);
-    }
-    if dir.exists() {
-        writeln!(
-            writer,
-            "xtask: warning: '{}' exists but is not a git repository; skipping the checkout. Move or remove the directory manually if the initializer should manage it.",
-            dir.display()
-        )?;
-        return Ok(CheckoutOutcome::Skipped);
-    }
-    writeln!(writer, "xtask: cloning {repo_url} into {}", dir.display())?;
-    run_checked(Command::new(git).arg("clone").arg(repo_url).arg(dir))?;
-    Ok(CheckoutOutcome::Ready)
-}
-
 /// Run the harness config `install.sh` with a `HOME` override so the repo's
-/// symlinks land in the isolated home directory (R7). The script's behavior is
+/// symlinks land in the isolated home directory. The script's behavior is
 /// versioned in the config repo; init only invokes it. A missing script is
 /// warned about together with the manual command; a failing script aborts
 /// init so the problem stays visible.
@@ -204,23 +149,20 @@ fn run_install_script<W: Write>(
 /// Merge `key = value` into `existing` and return the complete replacement
 /// entry map.
 ///
-/// `HarnessEnvUpdate::Replace` rebuilds the whole env map from the entries it
-/// is given, so every key of the merged map is covered by a `Set` entry:
-/// pre-existing keys are re-set to their current values (unrelated keys
-/// survive the merge) and the new key overwrites any previous value (the
-/// migration 0008 `VIBE_HOME` placeholder is replaced). Re-running with the
-/// same value writes the same map, keeping init idempotent.
+/// Untouched keys use [`HarnessEnvEntry::Preserve`] so concurrent secret
+/// updates are resolved live inside the storage transaction instead of being
+/// overwritten with stale values; only `key` uses [`HarnessEnvEntry::Set`].
 fn merged_env_entries(
     existing: &BTreeMap<String, String>,
     key: &str,
     value: &str,
 ) -> BTreeMap<String, HarnessEnvEntry> {
-    let mut merged = existing.clone();
-    merged.insert(key.to_owned(), value.to_owned());
-    merged
-        .into_iter()
-        .map(|(entry_key, entry_value)| (entry_key, HarnessEnvEntry::Set(entry_value)))
-        .collect()
+    let mut entries: BTreeMap<String, HarnessEnvEntry> = existing
+        .keys()
+        .map(|entry_key| (entry_key.clone(), HarnessEnvEntry::Preserve))
+        .collect();
+    entries.insert(key.to_owned(), HarnessEnvEntry::Set(value.to_owned()));
+    entries
 }
 
 /// Convert a stored record back into an update input, preserving every field.
@@ -242,6 +184,10 @@ fn record_to_input(record: &HarnessRecord) -> HarnessInput {
 
 /// Write `spec.env_key = value` on the harness's SQLite row, preserving every
 /// pre-existing env key (see [`merged_env_entries`]).
+///
+/// When replacing the migration 0008 `VIBE_HOME` placeholder, also enables
+/// the `vibe` row; subsequent re-runs leave `enabled` untouched so a manual
+/// disable in the Admin UI is never undone.
 fn write_env(store: &Store, spec: &HarnessSpec, value: &str) -> Result<()> {
     let record = store.harness_get(spec.row)?.ok_or_else(|| {
         format!(
@@ -250,33 +196,13 @@ fn write_env(store: &Store, spec: &HarnessSpec, value: &str) -> Result<()> {
         )
     })?;
     let entries = merged_env_entries(&record.env, spec.env_key, value);
-    let input = record_to_input(&record);
-    store.harness_update_with_env(spec.row, &input, &HarnessEnvUpdate::Replace(entries))?;
-    Ok(())
-}
-
-/// Guard for the migration 0008 seed: [`Store::open`] applies the migration,
-/// which inserts the `vibe` row. When the row is somehow missing, recreate it
-/// with a [`HarnessInput`] mirroring the seed (same command, args, placeholder
-/// env, enabled; the capabilities and health-check defaults match the SQL
-/// column defaults). `model` stays `None` (D4).
-fn ensure_vibe_seed(store: &Store) -> Result<()> {
-    if store.harness_get("vibe")?.is_some() {
-        return Ok(());
+    let mut input = record_to_input(&record);
+    if spec.env_key == "VIBE_HOME"
+        && record.env.get("VIBE_HOME").map(String::as_str) == Some(VIBE_HOME_PLACEHOLDER)
+    {
+        input.enabled = true;
     }
-    let input = HarnessInput {
-        command: "vibe-acp".to_owned(),
-        args: Vec::new(),
-        env: BTreeMap::from([("VIBE_HOME".to_owned(), VIBE_HOME_PLACEHOLDER.to_owned())]),
-        model: None,
-        enabled: true,
-        workdir: None,
-        turn_timeout_secs: None,
-        permission_default: None,
-        capabilities: HarnessCapabilities::default(),
-        health_check: HarnessHealthCheck::default(),
-    };
-    store.harness_create("vibe", &input)?;
+    store.harness_update_with_env(spec.row, &input, &HarnessEnvUpdate::Replace(entries))?;
     Ok(())
 }
 
@@ -315,16 +241,15 @@ struct HarnessReport {
     env: EnvReport,
 }
 
-/// Run the harness checkout + SQLite env seeding step (T7).
+/// Run the harness checkout + SQLite env seeding step.
 ///
-/// Opens the database (applying migration 0008, the vibe seed), guards the
-/// seed row, then sets up every selected, installed harness. Prints the
-/// per-harness summary table: harness, command, installed status, checkout
-/// path, and env key/value written.
+/// Opens the database (applying migration 0008, the vibe seed), then sets up
+/// every selected, installed harness. Prints the per-harness summary table:
+/// harness, command, installed status, checkout path, and env key/value
+/// written.
 pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
     // Open the DB first: Store::open applies migration 0008 (the vibe seed).
     let store = Store::open(&context.database)?;
-    ensure_vibe_seed(&store)?;
 
     let workspace = absolute_path(&context.workspace_dir)?;
     let harnesses_dir = workspace.join("harnesses");
@@ -347,6 +272,7 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
                 &context.detection,
                 &harnesses_dir,
                 &checkout,
+                &spec.repo_url(),
             )?
         };
         reports.push(HarnessReport {
@@ -361,8 +287,9 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
     Ok(())
 }
 
-/// Set up one selected, installed harness: checkout, the agy-only home dir +
-/// install script, then the SQLite env merge. Returns the env outcome for the
+/// Set up one selected, installed harness: verify the SQLite row exists,
+/// checkout the config repo, run the agy-only home dir + install script, then
+/// merge the isolation env key into SQLite. Returns the env outcome for the
 /// summary table.
 fn setup_harness<W: Write>(
     writer: &mut W,
@@ -371,15 +298,21 @@ fn setup_harness<W: Write>(
     detection: &Detection,
     harnesses_dir: &Path,
     checkout: &Path,
+    repo_url: &str,
 ) -> Result<EnvReport> {
-    if let CheckoutOutcome::Skipped =
-        ensure_checkout(writer, &detection.git, &spec.repo_url(), checkout)?
-    {
+    if store.harness_get(spec.row)?.is_none() {
+        return Err(format!(
+            "harness row '{}' not found in the database; recreate it before re-running init",
+            spec.row
+        )
+        .into());
+    }
+    if let CheckoutOutcome::Skipped = ensure_checkout(writer, &detection.git, repo_url, checkout)? {
         return Ok(EnvReport::Skipped(
             "checkout directory exists but is not a git repository".to_owned(),
         ));
     }
-    // agy-only extra steps: isolated home dir + install script (R7). Vibe's
+    // agy-only extra steps: isolated home dir + install script. Vibe's
     // checkout directory is itself VIBE_HOME, so it has no equivalent step.
     if let (Some(home_dir), Some(script)) = (spec.home_dir, spec.install_script) {
         let home = harnesses_dir.join(home_dir);
@@ -396,7 +329,11 @@ fn setup_harness<W: Write>(
             }
         }
     }
-    let env_value = spec.env_path(harnesses_dir).to_string_lossy().into_owned();
+    let env_path = spec.env_path(harnesses_dir);
+    let env_value = env_path
+        .to_str()
+        .ok_or_else(|| format!("path '{}' is not valid UTF-8", env_path.display()))?
+        .to_owned();
     write_env(store, spec, &env_value)?;
     Ok(EnvReport::Written {
         key: spec.env_key.to_owned(),
@@ -527,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_env_entries_covers_every_key() {
+    fn merged_env_entries_preserves_untouched_keys() {
         let existing = BTreeMap::from([
             ("API_KEY".to_owned(), "secret".to_owned()),
             ("HOME".to_owned(), "/old".to_owned()),
@@ -541,8 +478,8 @@ mod tests {
         );
         assert_eq!(
             entries.get("API_KEY"),
-            Some(&HarnessEnvEntry::Set("secret".to_owned())),
-            "unrelated pre-existing key survives"
+            Some(&HarnessEnvEntry::Preserve),
+            "unrelated pre-existing key preserved live"
         );
     }
 
@@ -586,13 +523,14 @@ mod tests {
     }
 
     #[test]
-    fn write_env_replaces_vibe_placeholder() -> Result<()> {
+    fn write_env_replaces_vibe_placeholder_and_enables_only_once() -> Result<()> {
         // Store::open_in_memory applies migration 0008, seeding the vibe row
-        // with the placeholder VIBE_HOME.
+        // disabled with the placeholder VIBE_HOME.
         let store = Store::open_in_memory()?;
         let seeded = store
             .harness_get("vibe")?
             .ok_or("vibe row must be seeded by migration 0008")?;
+        assert!(!seeded.enabled);
         assert_eq!(
             seeded.env.get("VIBE_HOME"),
             Some(&VIBE_HOME_PLACEHOLDER.to_owned())
@@ -600,12 +538,155 @@ mod tests {
 
         write_env(&store, &vibe_spec(), "/abs/ws/harnesses/vibe")?;
 
-        let env = &store.harness_get("vibe")?.ok_or("vibe row must exist")?.env;
+        let updated = store.harness_get("vibe")?.ok_or("vibe row must exist")?;
+        assert!(updated.enabled, "enabled once placeholder is replaced");
         assert_eq!(
-            env,
-            &BTreeMap::from([("VIBE_HOME".to_owned(), "/abs/ws/harnesses/vibe".to_owned())]),
-            "placeholder replaced, no other keys: {env:?}"
+            updated.env,
+            BTreeMap::from([("VIBE_HOME".to_owned(), "/abs/ws/harnesses/vibe".to_owned())]),
+            "placeholder replaced, no other keys"
         );
+
+        // Manually disable vibe; a subsequent re-run must not re-enable it.
+        let mut disabled_input = record_to_input(&updated);
+        disabled_input.enabled = false;
+        store.harness_update("vibe", &disabled_input)?;
+        write_env(&store, &vibe_spec(), "/abs/ws/harnesses/vibe")?;
+        let after = store.harness_get("vibe")?.ok_or("vibe row must exist")?;
+        assert!(!after.enabled, "manual disable preserved on re-run");
+        Ok(())
+    }
+
+    #[test]
+    fn write_env_fails_when_row_missing() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.harness_delete("vibe")?;
+        let err = write_env(&store, &vibe_spec(), "/abs/vibe").expect_err("missing row must fail");
+        assert!(err.to_string().contains("vibe"), "error: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn setup_harness_fails_before_checkout_when_row_missing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        store.harness_delete("vibe")?;
+        let checkout = temp.path().join("harnesses").join("vibe");
+        let detection = Detection {
+            agy: None,
+            vibe_acp: Some(PathBuf::from("/bin/vibe-acp")),
+            git: PathBuf::from("git"),
+            bun: None,
+            bash: None,
+        };
+        let mut output = Vec::new();
+        let err = setup_harness(
+            &mut output,
+            &store,
+            &vibe_spec(),
+            &detection,
+            &temp.path().join("harnesses"),
+            &checkout,
+            "ext::should-never-run",
+        )
+        .expect_err("missing row must fail before checkout");
+        assert!(err.to_string().contains("not found"), "error: {err}");
+        assert!(!checkout.exists(), "checkout must not be created");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_install_script_handles_missing_ok_and_error() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().join("checkout");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&checkout)?;
+        fs::create_dir_all(&home)?;
+
+        // Missing script -> warning + ok.
+        let mut output = Vec::new();
+        run_install_script(
+            &mut output,
+            Path::new("/bin/false"),
+            &checkout,
+            "install.sh",
+            &home,
+        )?;
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("not found"), "output: {printed}");
+
+        // Present script + fake bash returning 0 -> ok.
+        let script = checkout.join("install.sh");
+        fs::write(&script, "#!/bin/sh\n")?;
+        let ok_bash = temp.path().join("fake-bash-ok");
+        fs::write(&ok_bash, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&ok_bash, fs::Permissions::from_mode(0o755))?;
+        let mut output = Vec::new();
+        run_install_script(&mut output, &ok_bash, &checkout, "install.sh", &home)?;
+
+        // Fake bash returning non-zero -> error.
+        let err_bash = temp.path().join("fake-bash-err");
+        fs::write(&err_bash, "#!/bin/sh\nexit 7\n")?;
+        fs::set_permissions(&err_bash, fs::Permissions::from_mode(0o755))?;
+        let mut output = Vec::new();
+        assert!(
+            run_install_script(&mut output, &err_bash, &checkout, "install.sh", &home).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_skips_unselected_and_prints_summary_table() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let context = InitContext {
+            workspace_dir: temp.path().join("workspace"),
+            database: temp.path().join("scomp.db"),
+            config_path: temp.path().join("scomp.toml"),
+            detection: Detection {
+                agy: Some(PathBuf::from("/bin/agy")),
+                vibe_acp: None,
+                git: PathBuf::from("git"),
+                bun: None,
+                bash: None,
+            },
+            selected_harnesses: Vec::new(),
+        };
+        let mut output = Vec::new();
+        run(&mut output, &context)?;
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("harness summary:"), "output: {printed}");
+        assert!(printed.contains("not selected"), "output: {printed}");
+        assert!(printed.contains("not found on PATH"), "output: {printed}");
+        Ok(())
+    }
+
+    #[test]
+    fn print_summary_table_formats_written_and_skipped_rows() -> Result<()> {
+        let reports = vec![
+            HarnessReport {
+                row: "agy".to_owned(),
+                command: "agy".to_owned(),
+                installed: true,
+                checkout: PathBuf::from("/ws/harnesses/agy"),
+                env: EnvReport::Written {
+                    key: "HOME".to_owned(),
+                    value: "/ws/harnesses/agy-home".to_owned(),
+                },
+            },
+            HarnessReport {
+                row: "vibe".to_owned(),
+                command: "vibe-acp".to_owned(),
+                installed: false,
+                checkout: PathBuf::from("/ws/harnesses/vibe"),
+                env: EnvReport::Skipped("command not found on PATH".to_owned()),
+            },
+        ];
+        let mut output = Vec::new();
+        print_summary_table(&mut output, &reports)?;
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("HOME=/ws/harnesses/agy-home"));
+        assert!(printed.contains("skipped: command not found on PATH"));
         Ok(())
     }
 
@@ -617,60 +698,6 @@ mod tests {
         write_env(&store, &vibe_spec(), "/abs/vibe")?;
         let second = store.harness_get("vibe")?.ok_or("vibe row must exist")?.env;
         assert_eq!(first, second, "re-running writes the same env map");
-        Ok(())
-    }
-
-    #[test]
-    fn ensure_vibe_seed_recreates_a_missing_row() -> Result<()> {
-        let store = Store::open_in_memory()?;
-        // The seeded vibe row is unreferenced, so it can be deleted to
-        // simulate a database where the 0008 seed did not run.
-        store.harness_delete("vibe")?;
-        assert!(store.harness_get("vibe")?.is_none());
-
-        ensure_vibe_seed(&store)?;
-
-        let record = store
-            .harness_get("vibe")?
-            .ok_or("vibe row must be recreated")?;
-        assert_eq!(record.command, "vibe-acp");
-        assert!(record.args.is_empty());
-        assert!(record.enabled);
-        assert_eq!(record.model, None, "init never sets a model (D4)");
-        assert_eq!(
-            record.env.get("VIBE_HOME"),
-            Some(&VIBE_HOME_PLACEHOLDER.to_owned())
-        );
-        // The guard is idempotent: a second run leaves the row untouched.
-        ensure_vibe_seed(&store)?;
-        assert_eq!(
-            store.harness_get("vibe")?.ok_or("vibe row must exist")?,
-            record
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn ensure_checkout_skips_existing_non_repo_directory() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let dir = temp.path().join("agy");
-        fs::create_dir(&dir)?;
-        fs::write(dir.join("notes.txt"), "keep me")?;
-        let mut output = Vec::new();
-        // The git binary is never invoked on the skip path.
-        let outcome = ensure_checkout(
-            &mut output,
-            Path::new("git"),
-            "https://example.invalid/repo.git",
-            &dir,
-        )?;
-        assert!(matches!(outcome, CheckoutOutcome::Skipped));
-        assert!(dir.join("notes.txt").is_file(), "directory left untouched");
-        let printed = String::from_utf8(output)?;
-        assert!(
-            printed.contains("not a git repository"),
-            "output: {printed}"
-        );
         Ok(())
     }
 }

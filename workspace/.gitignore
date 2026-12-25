@@ -1,4 +1,4 @@
-# Runtime directories created by `cargo xtask init`; not tracked in Git
+# Runtime directories created by `just init`; not tracked in Git
 # and excluded from `deploy.sh` syncs.
 /projects/
 /harnesses/

@@ -9,7 +9,7 @@ database = "data/scomp.db"
 # Session workdir at the install location. It holds the tracked seed content
 # (AGENTS.md and .agents/ with the sub-agent definitions and skills) plus the
 # runtime directories projects/, harnesses/, and memory/ created by
-# `cargo xtask init`.
+# `just init`.
 workdir = "workspace"
 # Turn timeout in seconds (at least 1); the turn is cancelled after it.
 turn_timeout_secs = 600

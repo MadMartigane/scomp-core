@@ -1,15 +1,16 @@
-//! `cargo xtask init` orchestrator.
+//! `just init` orchestrator.
 //!
 //! Steps: tool detection (`git` required), harness menu, one-time legacy
 //! `assistant/` migration, config-file inspection, runtime directory
-//! scaffolding, harness config checkouts with SQLite env seeding (T7), and
-//! Holocron initialization (T8), all consuming [`InitContext`].
+//! scaffolding, harness config checkouts with SQLite env seeding, and
+//! Holocron initialization, all consuming [`InitContext`].
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{Result, step};
 
+mod checkout;
 mod detect;
 mod harnesses;
 mod holocron;
@@ -21,7 +22,7 @@ use scaffold::{ConfigStatus, LegacyMigration};
 
 /// Usage line printed when `init` arguments are invalid.
 pub const INIT_USAGE: &str =
-    "usage: cargo xtask init [--workspace-dir <path>] [--database <path>] [--config <path>]";
+    "usage: just init [--workspace-dir <path>] [--database <path>] [--config <path>]";
 
 /// Parsed `init` arguments; defaults derive from the repository root (P6).
 #[derive(Debug, Clone)]
@@ -61,7 +62,7 @@ impl InitArgs {
 }
 
 /// Shared state for the init orchestration, consumed by the later steps
-/// (T7 harness checkouts + SQLite seeding, T8 Holocron setup).
+/// (harness checkouts + SQLite seeding, Holocron setup).
 #[derive(Debug)]
 pub struct InitContext {
     pub workspace_dir: PathBuf,
@@ -72,7 +73,7 @@ pub struct InitContext {
     pub selected_harnesses: Vec<HarnessKind>,
 }
 
-/// Run `cargo xtask init` with the parsed arguments.
+/// Run `just init` with the parsed arguments.
 pub fn run(args: &InitArgs) -> Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -102,29 +103,27 @@ pub fn run(args: &InitArgs) -> Result<()> {
         scaffold::migrate_legacy_assistant(&mut reader, &mut writer, &args.workspace_dir)?;
 
     step("config file check");
-    let workdir_update = match migration {
-        LegacyMigration::Renamed | LegacyMigration::WorkspaceExists => Some("workspace"),
+    let workdir_value = match migration {
+        LegacyMigration::Renamed => Some(resolve_workdir_value(&args.workspace_dir, &args.config)?),
         _ => None,
     };
-    let config_status = scaffold::process_config(&mut writer, &args.config, workdir_update)?;
+    let config_status =
+        scaffold::process_config(&mut writer, &args.config, workdir_value.as_deref())?;
     if config_status == ConfigStatus::Missing {
         writeln!(
             writer,
             "xtask: config file '{}' does not exist.",
             args.config.display()
         )?;
+        writeln!(writer, "  Create or update it with:")?;
         writeln!(
             writer,
-            "  Create or update it with the existing CLI instead:"
-        )?;
-        writeln!(
-            writer,
-            "    scomp-core --config {} init",
+            "    just config-init --config {}",
             args.config.display()
         )?;
         writeln!(
             writer,
-            "  (from a repo checkout: cargo run -p scomp-core -- --config {} init)",
+            "  (standalone binary without a repo checkout: scomp-core --config {} init)",
             args.config.display()
         )?;
     }
@@ -148,6 +147,50 @@ pub fn run(args: &InitArgs) -> Result<()> {
 
     print_summary(&mut writer, &context)?;
     Ok(())
+}
+
+/// Derive the `assistant.workdir` value to write into `config_path`.
+///
+/// Relative paths are resolved against the current directory without resolving
+/// symlinks. When `workspace_dir` and `config_path` share the same parent
+/// directory, returns the workspace directory's basename; otherwise returns
+/// the absolute path of `workspace_dir`. Rejects non-UTF-8 paths.
+fn resolve_workdir_value(workspace_dir: &Path, config_path: &Path) -> Result<String> {
+    let cwd = std::env::current_dir()?;
+    resolve_workdir_value_from(&cwd, workspace_dir, config_path)
+}
+
+/// Pure implementation of [`resolve_workdir_value`] taking an explicit `cwd`.
+fn resolve_workdir_value_from(
+    cwd: &Path,
+    workspace_dir: &Path,
+    config_path: &Path,
+) -> Result<String> {
+    let abs_workspace = if workspace_dir.is_absolute() {
+        workspace_dir.to_path_buf()
+    } else {
+        cwd.join(workspace_dir)
+    };
+    let abs_config = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        cwd.join(config_path)
+    };
+    let candidate = if abs_workspace.parent() == abs_config.parent() {
+        abs_workspace
+            .file_name()
+            .map(Path::new)
+            .unwrap_or(&abs_workspace)
+    } else {
+        &abs_workspace
+    };
+    let text = candidate.to_str().ok_or_else(|| {
+        format!(
+            "workspace path '{}' is not valid UTF-8",
+            workspace_dir.display()
+        )
+    })?;
+    Ok(text.to_owned())
 }
 
 /// Harness menu: list each known harness with its installed status.
@@ -249,5 +292,103 @@ mod tests {
         assert_eq!(parsed.workspace_dir, root.join("workspace"));
         assert_eq!(parsed.database, root.join("data").join("scomp.db"));
         assert_eq!(parsed.config, root.join("scomp.toml"));
+    }
+
+    #[test]
+    fn resolve_workdir_value_colocated_and_separate() -> Result<()> {
+        let cwd = Path::new("/repo");
+        assert_eq!(
+            resolve_workdir_value_from(cwd, Path::new("workspace"), Path::new("scomp.toml"),)?,
+            "workspace"
+        );
+        assert_eq!(
+            resolve_workdir_value_from(
+                cwd,
+                Path::new("/opt/scomp/custom-ws"),
+                Path::new("/opt/scomp/scomp.toml"),
+            )?,
+            "custom-ws"
+        );
+        assert_eq!(
+            resolve_workdir_value_from(
+                cwd,
+                Path::new("/opt/scomp/workspace"),
+                Path::new("/etc/scomp/scomp.toml"),
+            )?,
+            "/opt/scomp/workspace"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workdir_value_rejects_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(OsStr::from_bytes(b"/tmp/ws-\xff"));
+        let err = resolve_workdir_value_from(Path::new("/repo"), bad, Path::new("/etc/scomp.toml"))
+            .expect_err("non-utf8 must fail");
+        assert!(err.to_string().contains("not valid UTF-8"), "error: {err}");
+    }
+
+    fn detection_with(agy: Option<&str>, vibe: Option<&str>) -> Detection {
+        Detection {
+            agy: agy.map(PathBuf::from),
+            vibe_acp: vibe.map(PathBuf::from),
+            git: PathBuf::from("/usr/bin/git"),
+            bun: None,
+            bash: None,
+        }
+    }
+
+    #[test]
+    fn harness_menu_skips_when_neither_installed() -> Result<()> {
+        let detection = detection_with(None, None);
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        let selected = harness_menu(&mut reader, &mut output, &detection)?;
+        assert!(selected.is_empty());
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("agy [not installed"));
+        assert!(printed.contains("vibe-acp [not installed"));
+        Ok(())
+    }
+
+    #[test]
+    fn harness_menu_handles_yes_no_and_default_yes() -> Result<()> {
+        let detection = detection_with(Some("/bin/agy"), Some("/bin/vibe-acp"));
+
+        let mut reader = &b"yes\nyes\n"[..];
+        let mut output = Vec::new();
+        assert_eq!(
+            harness_menu(&mut reader, &mut output, &detection)?,
+            vec![HarnessKind::Agy, HarnessKind::Vibe]
+        );
+
+        let mut reader = &b"no\nno\n"[..];
+        let mut output = Vec::new();
+        assert!(harness_menu(&mut reader, &mut output, &detection)?.is_empty());
+
+        // Empty / EOF defaults to yes.
+        let mut reader = &b""[..];
+        let mut output = Vec::new();
+        assert_eq!(
+            harness_menu(&mut reader, &mut output, &detection)?,
+            vec![HarnessKind::Agy, HarnessKind::Vibe]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn harness_menu_handles_mixed_installed_and_missing() -> Result<()> {
+        let detection = detection_with(None, Some("/bin/vibe-acp"));
+        let mut reader = &b"yes\n"[..];
+        let mut output = Vec::new();
+        let selected = harness_menu(&mut reader, &mut output, &detection)?;
+        assert_eq!(selected, vec![HarnessKind::Vibe]);
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("agy [not installed"));
+        assert!(printed.contains("vibe-acp found at /bin/vibe-acp"));
+        Ok(())
     }
 }
