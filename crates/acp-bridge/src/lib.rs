@@ -136,6 +136,8 @@ pub enum HarnessError {
     Spawn { command: String, reason: String },
     #[error("harness protocol error: {0}")]
     Protocol(String),
+    #[error("authentication required by harness: {0}")]
+    AuthRequired(String),
     #[error("a turn is already running in this conversation")]
     Busy,
     #[error("the harness can neither resume nor load a session")]

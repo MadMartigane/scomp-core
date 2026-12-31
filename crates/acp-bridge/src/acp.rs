@@ -82,7 +82,7 @@ impl ReplaySink {
 }
 
 type Sinks = Arc<Mutex<HashMap<SessionId, SessionSink>>>;
-type Handshake = Result<(ConnectionTo<Agent>, AgentCapabilities), String>;
+type Handshake = Result<(ConnectionTo<Agent>, AgentCapabilities), HarnessError>;
 
 /// An HTTP MCP server handed to the harness in `session/new`.
 #[derive(Debug, Clone)]
@@ -204,7 +204,7 @@ impl AcpHarness {
                         Ok(())
                     }
                     Err(error) => {
-                        let _ = ready_tx.send(Err(error.to_string()));
+                        let _ = ready_tx.send(Err(protocol_error(error.clone())));
                         Err(error)
                     }
                 }
@@ -220,7 +220,8 @@ impl AcpHarness {
                 stop: stop_tx,
                 task,
             }),
-            Ok(Ok(Err(reason))) => Err(self.spawn_error(reason)),
+            Ok(Ok(Err(error @ HarnessError::AuthRequired(_)))) => Err(error),
+            Ok(Ok(Err(other))) => Err(self.spawn_error(other.to_string())),
             Ok(Err(_)) => {
                 let reason = match (&mut task).await {
                     Ok(Err(error)) => error.to_string(),
@@ -665,8 +666,37 @@ fn model_config_id(config_options: Option<&[SessionConfigOption]>) -> SessionCon
         .map_or_else(|| SessionConfigId::new("model"), |opt| opt.id.clone())
 }
 
+const AUTH_REQUIRED_PHRASES: &[&str] = &[
+    "auth_required",
+    "authentication required",
+    "not authenticated",
+    "sign in required",
+    "login required",
+    "please login",
+    "please log in",
+    "unauthorized",
+    "api key not set",
+    "missing api key",
+    "invalid api key",
+];
+
+fn is_auth_required_error(code: i32, message: &str) -> bool {
+    if code == i32::from(agent_client_protocol::ErrorCode::AUTH_REQUIRED) {
+        return true;
+    }
+    let lowered = message.to_ascii_lowercase();
+    AUTH_REQUIRED_PHRASES
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
+}
+
 fn protocol_error(error: agent_client_protocol::Error) -> HarnessError {
-    HarnessError::Protocol(error.to_string())
+    let message = error.to_string();
+    if is_auth_required_error(i32::from(error.code), &message) {
+        HarnessError::AuthRequired(message)
+    } else {
+        HarnessError::Protocol(message)
+    }
 }
 
 /// Forwards a notification to the turn that owns its session without blocking
@@ -1203,6 +1233,52 @@ mod tests {
         assert!(matches!(
             replay_sink.take(),
             Err(HarnessError::ReplayTooLarge)
+        ));
+    }
+
+    #[test]
+    fn auth_required_error_matches_acp_code_and_phrases() {
+        assert!(is_auth_required_error(-32000, "any message"));
+        assert!(is_auth_required_error(
+            -32000,
+            "Authentication required by peer"
+        ));
+
+        for phrase in [
+            "AUTH_REQUIRED",
+            "Authentication Required",
+            "Not Authenticated",
+            "Sign In Required",
+            "Login Required",
+            "Please Login first",
+            "Please Log In to continue",
+            "UNAUTHORIZED access",
+            "API Key Not Set in env",
+            "Missing API Key",
+            "Invalid API Key provided",
+        ] {
+            assert!(
+                is_auth_required_error(-32603, phrase),
+                "expected auth phrase to match: {phrase}"
+            );
+        }
+
+        assert!(matches!(
+            protocol_error(agent_client_protocol::Error::auth_required()),
+            HarnessError::AuthRequired(_)
+        ));
+    }
+
+    #[test]
+    fn auth_required_error_ignores_unrelated_errors() {
+        assert!(!is_auth_required_error(-32603, "internal error"));
+        assert!(!is_auth_required_error(-32602, "author not found"));
+        assert!(!is_auth_required_error(-32603, "permission denied"));
+        assert!(!is_auth_required_error(0, "network timeout"));
+
+        assert!(matches!(
+            protocol_error(agent_client_protocol::Error::internal_error()),
+            HarnessError::Protocol(_)
         ));
     }
 }
