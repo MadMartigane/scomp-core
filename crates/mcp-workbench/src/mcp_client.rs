@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotification,
-    CancelledNotificationParam, ClientRequest, NumberOrString, ProgressNotificationParam,
-    ProgressToken, ServerResult,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    ClientConfig, GetTaskParams, Implementation, NumberOrString, ProgressNotificationParam,
+    ProgressToken, ProtocolVersion, Task, TaskPayload,
 };
-use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, RunningService};
+use rmcp::service::{NotificationContext, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{ClientHandler, RoleClient, ServiceExt};
+use rmcp::{ClientHandler, ClientLifecycleMode, RoleClient, serve_client_with_lifecycle};
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -21,8 +21,9 @@ use crate::model::{
     ProgressEvent, ToolSummary, WorkbenchError, WorkbenchEvent,
 };
 
-const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
-const TOOLS_LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 250;
+const TOOLS_LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"mcp-workbench-probe","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
 const DEFAULT_UNTRUSTED_ORIGIN: &str = "http://evil.example";
 const DEFAULT_UNTRUSTED_HOST: &str = "evil.example";
 pub(crate) const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,7 +49,7 @@ pub(crate) fn map_http_err(context: &str, err: reqwest::Error) -> WorkbenchError
     }
 }
 
-/// Captures `notifications/progress` events for an MCP turn and optionally broadcasts them.
+/// Captures task `statusMessage` updates (and `notifications/progress`) for an MCP turn.
 #[derive(Clone)]
 pub struct ProgressRelay {
     request_id: String,
@@ -91,6 +92,27 @@ impl ProgressRelay {
             .map_err(|err| WorkbenchError::Mcp(format!("progress watch closed: {err}")))
     }
 
+    /// Records a progress event synthesized from a SEP-2663 task `statusMessage`.
+    pub async fn record_status_message(&self, task_id: &str, message: &str) {
+        let category = ProgressCategory::from_label(message);
+        let event = {
+            let mut guard = self.events.lock().await;
+            let seq = u32::try_from(guard.len().saturating_add(1)).unwrap_or(u32::MAX);
+            let ev = ProgressEvent {
+                request_id: self.request_id.clone(),
+                progress_token: task_id.to_owned(),
+                progress: f64::from(seq),
+                total: None,
+                message: Some(message.to_owned()),
+                category,
+                timestamp_ms: epoch_ms(),
+            };
+            guard.push(ev.clone());
+            ev
+        };
+        self.publish_event(event);
+    }
+
     async fn record_progress(&self, params: ProgressNotificationParam) {
         let category = ProgressCategory::from_label(params.message.as_deref().unwrap_or_default());
         let event = ProgressEvent {
@@ -104,6 +126,10 @@ impl ProgressRelay {
         };
 
         self.events.lock().await.push(event.clone());
+        self.publish_event(event);
+    }
+
+    fn publish_event(&self, event: ProgressEvent) {
         self.notify_tx.send_modify(|count| {
             *count = count.saturating_add(1);
         });
@@ -114,6 +140,14 @@ impl ProgressRelay {
 }
 
 impl ClientHandler for ProgressRelay {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_tasks().build(),
+            Implementation::new("scomp-mcp-workbench", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    }
+
     async fn on_progress(
         &self,
         params: ProgressNotificationParam,
@@ -207,10 +241,15 @@ pub async fn connect(
             }
 
             let transport = StreamableHttpClientTransport::from_config(cfg);
-            relay
-                .serve(transport)
-                .await
-                .map_err(|err| WorkbenchError::Mcp(format!("failed to connect to {url}: {err}")))
+            serve_client_with_lifecycle(
+                relay,
+                transport,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .map_err(|err| WorkbenchError::Mcp(format!("failed to connect to {url}: {err}")))
         }
         McpEndpoint::Stdio {
             scomp_core_bin,
@@ -225,10 +264,15 @@ pub async fn connect(
             }
 
             let child = TokioChildProcess::new(command)?;
-            relay
-                .serve(child)
-                .await
-                .map_err(|err| WorkbenchError::Mcp(format!("failed to connect over stdio: {err}")))
+            serve_client_with_lifecycle(
+                relay,
+                child,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .map_err(|err| WorkbenchError::Mcp(format!("failed to connect over stdio: {err}")))
         }
     }
 }
@@ -279,47 +323,140 @@ pub fn ask_params(question: &str, conversation_id: Option<&str>) -> CallToolRequ
     CallToolRequestParams::new("ask_assistant").with_arguments(arguments)
 }
 
-/// Starts a cancellable `ask_assistant` tool call and returns its progress token and handle.
+/// Outcome of starting an `ask_assistant` call via `tools/call`.
+pub enum StartedAsk {
+    /// Server returned an immediate `CallToolResult` (e.g., pre-spawn validation error).
+    Complete(CallToolResult),
+    /// Server materialized an asynchronous SEP-2663 MCP task.
+    Task(Task),
+}
+
+/// Starts an `ask_assistant` tool call via `call_tool_once`.
 ///
 /// # Errors
 ///
-/// Returns [`WorkbenchError::Mcp`] if sending the request fails.
+/// Returns [`WorkbenchError::Mcp`] if sending the request fails or returns an unexpected response.
 pub async fn start_cancellable_ask(
     client: &RunningService<RoleClient, ProgressRelay>,
     question: &str,
     conversation_id: Option<&str>,
-) -> Result<(ProgressToken, RequestHandle<RoleClient>), WorkbenchError> {
-    let request =
-        ClientRequest::CallToolRequest(CallToolRequest::new(ask_params(question, conversation_id)));
-    let handle = client
+) -> Result<StartedAsk, WorkbenchError> {
+    match client
         .peer()
-        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .call_tool_once(ask_params(question, conversation_id))
         .await
-        .map_err(|err| WorkbenchError::Mcp(format!("failed to send ask_assistant: {err}")))?;
-    Ok((handle.progress_token.clone(), handle))
-}
-
-fn extract_call_tool_result(
-    res: Result<ServerResult, rmcp::service::ServiceError>,
-) -> Result<CallToolResult, WorkbenchError> {
-    match res {
-        Ok(ServerResult::CallToolResult(result)) => Ok(result),
+    {
+        Ok(CallToolResponse::Complete(result)) => Ok(StartedAsk::Complete(result)),
+        Ok(CallToolResponse::Task(create)) => Ok(StartedAsk::Task(create.task)),
         Ok(other) => Err(WorkbenchError::Mcp(format!(
-            "unexpected server result for ask_assistant: {other:?}"
+            "unexpected response for ask_assistant: {other:?}"
         ))),
-        Err(err) => Err(WorkbenchError::Mcp(format!("ask_assistant failed: {err}"))),
+        Err(err) => Err(WorkbenchError::Mcp(format!(
+            "failed to send ask_assistant: {err}"
+        ))),
     }
 }
 
-/// Awaits a previously started `RequestHandle` and extracts its `CallToolResult`.
+/// Polls a SEP-2663 MCP task until it reaches a terminal state, timeout, or cancellation.
 ///
 /// # Errors
 ///
-/// Returns [`WorkbenchError::Mcp`] if the request fails or returns an unexpected server result.
-pub async fn finish_cancellable_ask(
-    handle: RequestHandle<RoleClient>,
+/// Returns [`WorkbenchError::Cancelled`] on cancellation, or [`WorkbenchError::Mcp`] on timeout,
+/// task failure, or protocol error.
+pub async fn poll_task_to_completion(
+    client: &RunningService<RoleClient, ProgressRelay>,
+    relay: &ProgressRelay,
+    task: &Task,
+    timeout: Option<Duration>,
+    cancel_token: Option<CancellationToken>,
 ) -> Result<CallToolResult, WorkbenchError> {
-    extract_call_tool_result(handle.await_response().await)
+    let poll_interval = Duration::from_millis(
+        task.poll_interval_ms
+            .unwrap_or(DEFAULT_TASK_POLL_INTERVAL_MS)
+            .clamp(10, 1000),
+    );
+    let task_id = task.task_id.clone();
+    let deadline = timeout.map(|dur| Instant::now() + dur);
+    let mut last_status_message: Option<String> = task.status_message.clone();
+
+    tokio::select! {
+        () = wait_for_cancel(cancel_token.as_ref()) => {
+            let _ = client
+                .peer()
+                .cancel_task(CancelTaskParams::new(task_id.clone()))
+                .await;
+            Err(WorkbenchError::Cancelled)
+        }
+        () = wait_for_deadline(deadline) => {
+            let _ = client
+                .peer()
+                .cancel_task(CancelTaskParams::new(task_id.clone()))
+                .await;
+            let secs = timeout.map_or(0, |d| d.as_secs());
+            Err(WorkbenchError::Mcp(format!(
+                "ask_assistant timed out after {secs}s"
+            )))
+        }
+        res = async {
+            loop {
+                let info = client
+                    .peer()
+                    .get_task(GetTaskParams::new(task_id.clone()))
+                    .await
+                    .map_err(|err| WorkbenchError::Mcp(format!("tasks/get failed: {err}")))?;
+                if let Some(msg) = info.task.task.status_message.as_deref()
+                    && !msg.is_empty()
+                    && last_status_message.as_deref() != Some(msg)
+                {
+                    last_status_message = Some(msg.to_owned());
+                    relay.record_status_message(&task_id, msg).await;
+                }
+                match info.task.payload {
+                    TaskPayload::Working | TaskPayload::InputRequired { .. } => {}
+                    TaskPayload::Completed { result } => {
+                        return serde_json::from_value(serde_json::Value::Object(result)).map_err(
+                            |err| {
+                                WorkbenchError::Mcp(format!(
+                                    "failed to deserialize completed task result: {err}"
+                                ))
+                            },
+                        );
+                    }
+                    TaskPayload::Failed { error } => {
+                        let msg = error
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("task failed");
+                        return Err(WorkbenchError::Mcp(msg.to_owned()));
+                    }
+                    TaskPayload::Cancelled => return Err(WorkbenchError::Cancelled),
+                    _ => {
+                        return Err(WorkbenchError::Mcp(format!(
+                            "unexpected task status: {:?}",
+                            info.task.status()
+                        )));
+                    }
+                }
+                tokio::time::sleep(poll_interval).await;
+            }
+        } => res,
+    }
+}
+
+async fn wait_for_cancel(cancel_token: Option<&CancellationToken>) {
+    if let Some(token) = cancel_token {
+        token.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    if let Some(dl) = deadline {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Calls `ask_assistant` using an existing `rmcp` client, supporting timeout and cancellation.
@@ -338,39 +475,12 @@ pub async fn ask_with_client(
     cancel_token: Option<CancellationToken>,
 ) -> Result<AskResponse, WorkbenchError> {
     let started = Instant::now();
-    let (_, handle) = start_cancellable_ask(client, question, conversation_id).await?;
-    let peer = handle.peer.clone();
-    let mcp_request_id = handle.id.clone();
-
-    let response_fut = handle.await_response();
-    tokio::pin!(response_fut);
-
-    let result = tokio::select! {
-        res = &mut response_fut => extract_call_tool_result(res),
-        () = async {
-            if let Some(token) = &cancel_token {
-                token.cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            send_cancelled_notification(&peer, mcp_request_id, "cancelled by workbench").await;
-            Err(WorkbenchError::Cancelled)
+    let result = match start_cancellable_ask(client, question, conversation_id).await? {
+        StartedAsk::Complete(res) => res,
+        StartedAsk::Task(task) => {
+            poll_task_to_completion(client, relay, &task, timeout, cancel_token).await?
         }
-        () = async {
-            if let Some(dur) = timeout {
-                tokio::time::sleep(dur).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            send_cancelled_notification(&peer, mcp_request_id, "workbench client timeout").await;
-            let secs = timeout.map_or(0, |d| d.as_secs());
-            Err(WorkbenchError::Mcp(format!(
-                "ask_assistant timed out after {secs}s"
-            )))
-        }
-    }?;
+    };
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let progress = relay.events().await;
@@ -601,6 +711,7 @@ async fn run_auth_probe_case(
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+        .header("Mcp-Method", "tools/list")
         .body(TOOLS_LIST_BODY);
 
     if let Some(token) = bearer_token {
@@ -632,18 +743,6 @@ async fn run_auth_probe_case(
         passed,
         detail,
     })
-}
-
-async fn send_cancelled_notification(
-    peer: &rmcp::service::Peer<RoleClient>,
-    request_id: rmcp::model::RequestId,
-    reason: &str,
-) {
-    let notification = CancelledNotification::new(CancelledNotificationParam::new(
-        Some(request_id),
-        Some(reason.to_owned()),
-    ));
-    let _ = peer.send_notification(notification.into()).await;
 }
 
 fn extract_text_content(result: &CallToolResult) -> Option<String> {
@@ -744,6 +843,39 @@ mod tests {
             WorkbenchEvent::Progress(ev) => {
                 assert_eq!(ev.request_id, "req-42");
                 assert_eq!(ev.category, ProgressCategory::ToolCall);
+            }
+            _ => return Err("expected WorkbenchEvent::Progress".into()),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn progress_relay_records_status_message_and_broadcasts() -> TestResult {
+        let (tx, mut rx) = broadcast::channel(8);
+        let relay = ProgressRelay::new("req-task", Some(tx));
+
+        relay.record_status_message("task-9", "thinking").await;
+        relay
+            .record_status_message("task-9", "writing answer")
+            .await;
+        relay.wait_for_events(2).await?;
+
+        let events = relay.events().await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].progress_token, "task-9");
+        assert_eq!(events[0].progress, 1.0);
+        assert_eq!(events[0].total, None);
+        assert_eq!(events[0].message.as_deref(), Some("thinking"));
+        assert_eq!(events[0].category, ProgressCategory::Thought);
+        assert_eq!(events[1].progress, 2.0);
+        assert_eq!(events[1].message.as_deref(), Some("writing answer"));
+        assert_eq!(events[1].category, ProgressCategory::Message);
+
+        match rx.try_recv()? {
+            WorkbenchEvent::Progress(ev) => {
+                assert_eq!(ev.request_id, "req-task");
+                assert_eq!(ev.progress_token, "task-9");
+                assert_eq!(ev.category, ProgressCategory::Thought);
             }
             _ => return Err("expected WorkbenchEvent::Progress".into()),
         }

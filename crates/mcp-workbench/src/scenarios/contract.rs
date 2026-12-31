@@ -194,9 +194,12 @@ async fn verify_ask_progress(
 
     let progress_ok = !resp.progress.is_empty();
     steps.push(step(
-        "Live notifications/progress",
+        "Task statusMessage progress",
         progress_ok,
-        format!("received {} progress event(s)", resp.progress.len()),
+        format!(
+            "received {} statusMessage progress event(s)",
+            resp.progress.len()
+        ),
     ));
 
     let all_ok = steps.iter().all(|s| s.passed);

@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 use reqwest::Method;
 
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest,
-    ProgressNotificationParam, ProgressToken, ServerResult, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    ClientConfig, CreateTaskResult, ErrorCode, GetTaskParams, Implementation, ProtocolVersion,
+    TaskPayload, TaskStatus, Tool,
 };
-use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, RunningService};
+use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{ClientHandler, RoleClient, ServiceExt};
+use rmcp::{
+    ClientHandler, ClientLifecycleMode, RoleClient, ServiceError, serve_client_with_lifecycle,
+};
 use scomp_core::config::{self, Config};
 use scomp_core::{Running, start_serve};
 use scomp_storage::Store;
@@ -25,7 +28,7 @@ use tempfile::TempDir;
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const FAKE_AGENT: &str = env!("CARGO_BIN_EXE_fake-acp-agent");
 const SCOMP_CORE: &str = env!("CARGO_BIN_EXE_scomp-core-e2e");
-const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"scomp-e2e-probe","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
 
 /// The 8 MCP tools exposed by the merged assistant + memory routers, sorted by name and
 /// paired with their verbatim descriptions. Shared contract pin for the stdio and HTTP
@@ -88,6 +91,24 @@ impl TestEnv {
         allowed_origins: &[&str],
         admin_password_hash: Option<&str>,
     ) -> Self {
+        Self::with_extra_toml(
+            turn_timeout_secs,
+            permission_default,
+            fake_args,
+            allowed_origins,
+            admin_password_hash,
+            "",
+        )
+    }
+
+    fn with_extra_toml(
+        turn_timeout_secs: u64,
+        permission_default: &str,
+        fake_args: &[&str],
+        allowed_origins: &[&str],
+        admin_password_hash: Option<&str>,
+        extra_toml: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assistant")).unwrap();
         std::fs::write(dir.path().join("assistant/AGENTS.md"), "test assistant").unwrap();
@@ -114,8 +135,7 @@ allowed_origins = [{origins}]
 
 [admin]
 bind = "127.0.0.1:0"
-{password_line}
-"#
+{password_line}{extra_toml}"#
         );
         std::fs::write(dir.path().join("scomp.toml"), text).unwrap();
         let store = scomp_storage::Store::open(&dir.path().join("scomp.db")).unwrap();
@@ -163,44 +183,43 @@ bind = "127.0.0.1:0"
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ProgressCounter {
     count: Arc<AtomicUsize>,
-    tokens: tokio::sync::watch::Sender<Vec<ProgressToken>>,
-}
-
-impl Default for ProgressCounter {
-    fn default() -> Self {
-        let (tokens, _) = tokio::sync::watch::channel(Vec::new());
-        Self {
-            count: Arc::default(),
-            tokens,
-        }
-    }
+    messages: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ProgressCounter {
-    fn count(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
+    fn messages(&self) -> Vec<String> {
+        self.messages.lock().unwrap().clone()
     }
 
-    async fn wait_for_token(&self, token: &ProgressToken) {
-        let mut rx = self.tokens.subscribe();
-        rx.wait_for(|tokens| tokens.iter().any(|seen| seen == token))
-            .await
-            .unwrap();
+    fn record_status(&self, message: &str) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.messages.lock().unwrap().push(message.to_owned());
     }
 }
 
 impl ClientHandler for ProgressCounter {
-    async fn on_progress(
-        &self,
-        params: ProgressNotificationParam,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        self.count.fetch_add(1, Ordering::SeqCst);
-        self.tokens
-            .send_modify(|tokens| tokens.push(params.progress_token));
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_tasks().build(),
+            Implementation::new("scomp-e2e", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    }
+}
+
+#[derive(Clone, Default)]
+struct PlainClient;
+
+impl ClientHandler for PlainClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("scomp-e2e-plain", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::V_2026_07_28)
     }
 }
 
@@ -211,7 +230,34 @@ async fn http_client(running: &Running, secret: &str, progress: &ProgressCounter
         StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", running.mcp_addr))
             .auth_header(secret),
     );
-    progress.clone().serve(transport).await.unwrap()
+    serve_client_with_lifecycle(
+        progress.clone(),
+        transport,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn plain_http_client(
+    running: &Running,
+    secret: &str,
+) -> RunningService<RoleClient, PlainClient> {
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", running.mcp_addr))
+            .auth_header(secret),
+    );
+    serve_client_with_lifecycle(
+        PlainClient,
+        transport,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap()
 }
 
 /// `CallToolRequestParams` for one of the ACP prompt tools (`ask_assistant`, `clarify`, `ship`),
@@ -236,20 +282,90 @@ async fn start_ask(
     client: &RunningService<RoleClient, impl ClientHandler>,
     question: &str,
     conversation_id: Option<&str>,
-) -> (ProgressToken, RequestHandle<RoleClient>) {
-    let request =
-        ClientRequest::CallToolRequest(CallToolRequest::new(ask_params(question, conversation_id)));
-    let handle = client
+) -> (String, CreateTaskResult) {
+    let create = match client
         .peer()
-        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .call_tool_once(ask_params(question, conversation_id))
         .await
-        .unwrap();
-    (handle.progress_token.clone(), handle)
+        .unwrap()
+    {
+        CallToolResponse::Task(create) => Some(create),
+        _ => None,
+    }
+    .unwrap();
+    (create.task.task_id.clone(), create)
 }
 
-async fn finish_ask(handle: RequestHandle<RoleClient>) -> CallToolResult {
-    match handle.await_response().await.unwrap() {
-        ServerResult::CallToolResult(result) => Some(result),
+async fn poll_task_to_terminal(
+    client: &RunningService<RoleClient, impl ClientHandler>,
+    task_id: &str,
+    poll_interval_ms: Option<u64>,
+    progress: Option<&ProgressCounter>,
+) -> rmcp::model::DetailedTask {
+    let interval = Duration::from_millis(poll_interval_ms.unwrap_or(50).clamp(10, 100));
+    let mut last_status: Option<String> = None;
+    loop {
+        let info = client
+            .peer()
+            .get_task(GetTaskParams::new(task_id.to_owned()))
+            .await
+            .unwrap();
+        if let Some(msg) = info.task.task.status_message.as_deref()
+            && !msg.is_empty()
+            && last_status.as_deref() != Some(msg)
+        {
+            last_status = Some(msg.to_owned());
+            if let Some(counter) = progress {
+                counter.record_status(msg);
+            }
+        }
+        if info.task.status().is_terminal() {
+            return info.task;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+fn result_from_task(task: rmcp::model::DetailedTask) -> CallToolResult {
+    let result = match task.payload {
+        TaskPayload::Completed { result } => Some(result),
+        _ => None,
+    }
+    .unwrap();
+    serde_json::from_value(serde_json::Value::Object(result)).unwrap()
+}
+
+async fn finish_ask(
+    client: &RunningService<RoleClient, impl ClientHandler>,
+    task_id: &str,
+    poll_interval_ms: Option<u64>,
+) -> CallToolResult {
+    result_from_task(poll_task_to_terminal(client, task_id, poll_interval_ms, None).await)
+}
+
+async fn acp_call(
+    client: &RunningService<RoleClient, impl ClientHandler>,
+    name: &'static str,
+    question: &str,
+    conversation_id: Option<&str>,
+    progress: Option<&ProgressCounter>,
+) -> CallToolResult {
+    match client
+        .peer()
+        .call_tool_once(acp_tool_params(name, question, conversation_id))
+        .await
+        .unwrap()
+    {
+        CallToolResponse::Complete(result) => Some(result),
+        CallToolResponse::Task(create) => Some(result_from_task(
+            poll_task_to_terminal(
+                client,
+                &create.task.task_id,
+                create.task.poll_interval_ms,
+                progress,
+            )
+            .await,
+        )),
         _ => None,
     }
     .unwrap()
@@ -260,10 +376,23 @@ async fn ask(
     question: &str,
     conversation_id: Option<&str>,
 ) -> CallToolResult {
-    client
-        .call_tool(ask_params(question, conversation_id))
-        .await
-        .unwrap()
+    acp_call(client, "ask_assistant", question, conversation_id, None).await
+}
+
+async fn ask_with_progress(
+    client: &RunningService<RoleClient, impl ClientHandler>,
+    progress: &ProgressCounter,
+    question: &str,
+    conversation_id: Option<&str>,
+) -> CallToolResult {
+    acp_call(
+        client,
+        "ask_assistant",
+        question,
+        conversation_id,
+        Some(progress),
+    )
+    .await
 }
 
 /// `(answer, conversation_id)` of a successful result.
@@ -324,7 +453,15 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
                 command.env_remove(name);
             }
         }
-        let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
+        let client = serve_client_with_lifecycle(
+            ProgressCounter::default(),
+            TokioChildProcess::new(command).unwrap(),
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
         let tools = client.list_all_tools().await.unwrap();
         assert_expected_tools(&tools);
 
@@ -428,9 +565,13 @@ async fn http_answers_with_progress() {
         let (_, secret) = env.store().token_create("e2e").unwrap();
         let progress = ProgressCounter::default();
         let client = http_client(&running, &secret, &progress).await;
-        let (answer, _) = answer_of(&ask(&client, "hello", None).await);
+        let (answer, _) = answer_of(&ask_with_progress(&client, &progress, "hello", None).await);
         assert_eq!(answer, "echo: hello");
-        assert!(progress.count() >= 1);
+        let messages = progress.messages();
+        assert!(
+            messages.iter().any(|msg| msg == "writing answer"),
+            "expected ACP progress label in statusMessage updates, got {messages:?}"
+        );
         let _ = client.cancel().await;
         running.shutdown().await;
     })
@@ -652,32 +793,22 @@ async fn clarify_then_ship_resume_same_acp_session_with_slash_prefixes() {
         let (_, secret) = env.store().token_create("e2e").unwrap();
         let client = http_client(&running, &secret, &ProgressCounter::default()).await;
 
-        let call_tool = |name: &'static str, question: &str, conversation_id: Option<&str>| {
-            client.call_tool(acp_tool_params(name, question, conversation_id))
-        };
-
         // (a) `clarify` starts a new conversation; the harness receives "/clarify <question>".
-        let (answer, id) = answer_of(
-            &call_tool("clarify", "frame the auth refactor", None)
-                .await
-                .unwrap(),
-        );
+        let (answer, id) =
+            answer_of(&acp_call(&client, "clarify", "frame the auth refactor", None, None).await);
         assert_eq!(answer, "echo: /clarify frame the auth refactor");
         assert!(is_conversation_id(&id), "bad id {id}");
 
         // (b) `ship` continues the same conversation; the harness receives "/ship <question>".
         let (answer, ship_id) =
-            answer_of(&call_tool("ship", "implement it", Some(&id)).await.unwrap());
+            answer_of(&acp_call(&client, "ship", "implement it", Some(&id), None).await);
         assert_eq!(answer, "echo: /ship implement it");
         assert_eq!(ship_id, id);
 
         // (c) "history" joins the turns recorded in the SAME ACP session, proving both
         // turns landed there and the exact slash prefixes reached the harness.
-        let (answer, _) = answer_of(
-            &call_tool("ask_assistant", "history", Some(&id))
-                .await
-                .unwrap(),
-        );
+        let (answer, _) =
+            answer_of(&acp_call(&client, "ask_assistant", "history", Some(&id), None).await);
         assert_eq!(
             answer,
             "history: /clarify frame the auth refactor | /ship implement it"
@@ -685,7 +816,7 @@ async fn clarify_then_ship_resume_same_acp_session_with_slash_prefixes() {
 
         // (d) whitespace-only questions are refused by the new tools.
         for name in ["clarify", "ship"] {
-            let err = error_text(&call_tool(name, "   ", None).await.unwrap());
+            let err = error_text(&acp_call(&client, name, "   ", None, None).await);
             assert!(err.contains("question must not be empty"), "{name}: {err}");
         }
 
@@ -796,7 +927,8 @@ async fn post_mcp_status(
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/list")
         .body(LIST_BODY);
     if let Some(secret) = secret {
         request = request.header("Authorization", format!("Bearer {secret}"));
@@ -1082,10 +1214,20 @@ async fn empty_question_refusal_and_concurrent_busy_errors() {
         );
 
         let (_, id) = answer_of(&ask(&client, "hello", None).await);
-        let (slow_token, slow_handle) = start_ask(&client, "slow-busy", Some(&id)).await;
-        let slow_fut = finish_ask(slow_handle);
+        let (slow_task_id, slow_create) = start_ask(&client, "slow-busy", Some(&id)).await;
+        let slow_fut = finish_ask(&client, &slow_task_id, slow_create.task.poll_interval_ms);
         let busy_fut = async {
-            progress.wait_for_token(&slow_token).await;
+            loop {
+                let info = client
+                    .peer()
+                    .get_task(GetTaskParams::new(slow_task_id.clone()))
+                    .await
+                    .unwrap();
+                if info.task.task.status_message.as_deref() == Some("writing answer") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let busy_res = ask(&client, "hello", Some(&id)).await;
             answer_of(&ask(&client, "release-slow", None).await);
             busy_res
@@ -1919,4 +2061,312 @@ fn workspace_is_standalone_without_symlinks() {
             path.display()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_cross_client_task_share_poll_and_cancel() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, token_a) = env.store().token_create("client-a").unwrap();
+        let (_, token_b) = env.store().token_create("client-b").unwrap();
+        let client_a = http_client(&running, &token_a, &ProgressCounter::default()).await;
+        let client_b = http_client(&running, &token_b, &ProgressCounter::default()).await;
+
+        // Client A starts a long-running task; status is immediately Working.
+        let (task_id, create) = start_ask(&client_a, "slow-busy", None).await;
+        assert_eq!(create.task.status, TaskStatus::Working);
+
+        // Client B polls the same task and observes Working with statusMessage "writing answer".
+        loop {
+            let info = client_b
+                .peer()
+                .get_task(GetTaskParams::new(task_id.clone()))
+                .await
+                .unwrap();
+            assert_eq!(info.task.status(), TaskStatus::Working);
+            if info.task.task.status_message.as_deref() == Some("writing answer") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Client B releases slow-busy and polls Client A's task to Completed.
+        answer_of(&ask(&client_b, "release-slow", None).await);
+        let completed =
+            poll_task_to_terminal(&client_b, &task_id, create.task.poll_interval_ms, None).await;
+        assert_eq!(completed.status(), TaskStatus::Completed);
+        let (answer, conv_id) = answer_of(&result_from_task(completed));
+        assert_eq!(answer, "slow-busy: done");
+        assert!(is_conversation_id(&conv_id), "bad id {conv_id}");
+
+        // Client A starts a sleeping turn; confirm it holds the conversation turn lock before
+        // Client B cancels it so TurnGuard is registered and fake-acp-agent records cancelled=1.
+        let (sleep_task_id, sleep_create) = start_ask(&client_a, "sleep", Some(&conv_id)).await;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let probe = ask(&client_b, "hello", Some(&conv_id)).await;
+            if probe.is_error == Some(true)
+                && error_text(&probe).contains("a turn is already running in this conversation")
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client_b
+            .peer()
+            .cancel_task(CancelTaskParams::new(sleep_task_id.clone()))
+            .await
+            .unwrap();
+        let cancelled = poll_task_to_terminal(
+            &client_a,
+            &sleep_task_id,
+            sleep_create.task.poll_interval_ms,
+            None,
+        )
+        .await;
+        assert_eq!(cancelled.status(), TaskStatus::Cancelled);
+
+        // Subsequent turn on the same conversation confirms ACP session recorded cancelled=1.
+        let (session_answer, _) = answer_of(&ask(&client_a, "session", Some(&conv_id)).await);
+        assert!(
+            session_answer.ends_with("cancelled=1"),
+            "unexpected session state: {session_answer}"
+        );
+
+        let _ = client_a.cancel().await;
+        let _ = client_b.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_without_tasks_extension_is_explicitly_rejected() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("plain").unwrap();
+        let plain = plain_http_client(&running, &secret).await;
+
+        // Task-backed tools must explicitly fail with -32021 (no silent synchronous fallback).
+        for tool in ["ask_assistant", "clarify", "ship"] {
+            let err = plain
+                .peer()
+                .call_tool_once(acp_tool_params(tool, "hello", None))
+                .await
+                .unwrap_err();
+            match err {
+                ServiceError::McpError(mcp_err) => {
+                    assert_eq!(
+                        mcp_err.code,
+                        ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
+                        "expected -32021 for {tool}, got {mcp_err:?}"
+                    );
+                }
+                other => panic!("expected McpError for {tool}, got {other:?}"),
+            }
+        }
+
+        // tasks/get must also fail with -32021 for a client lacking io.modelcontextprotocol/tasks.
+        let task_err = plain
+            .peer()
+            .get_task(GetTaskParams::new("missing-task"))
+            .await
+            .unwrap_err();
+        match task_err {
+            ServiceError::McpError(mcp_err) => {
+                assert_eq!(
+                    mcp_err.code,
+                    ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
+                    "expected -32021 for tasks/get, got {mcp_err:?}"
+                );
+            }
+            other => panic!("expected McpError for tasks/get, got {other:?}"),
+        }
+
+        // Synchronous tools continue to succeed for the plain client.
+        let guide = plain
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        assert_ne!(guide.is_error, Some(true));
+
+        let note = plain
+            .call_tool(
+                CallToolRequestParams::new("note").with_arguments(
+                    serde_json::json!({ "key": "plain/k", "content": "v" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(note.is_error, Some(true));
+
+        let recall = plain
+            .call_tool(
+                CallToolRequestParams::new("recall").with_arguments(
+                    serde_json::json!({ "key": "plain/k" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recall.structured_content.unwrap()["content"], "v");
+
+        let search = plain
+            .call_tool(CallToolRequestParams::new("search"))
+            .await
+            .unwrap();
+        assert_eq!(
+            search.structured_content.unwrap()["entries"][0]["key"],
+            "plain/k"
+        );
+
+        let forget = plain
+            .call_tool(
+                CallToolRequestParams::new("forget").with_arguments(
+                    serde_json::json!({ "key": "plain/k" })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forget.structured_content.unwrap()["deleted"], true);
+
+        let _ = plain.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_ttl_matches_config_and_expires_overdue_and_terminal_tasks() {
+    within(async {
+        // Default config: turn_timeout_secs = 600 + default retention_margin_secs = 300 => 900_000 ms.
+        let default_env = TestEnv::new(600, "reject", &[]);
+        let running = start_serve(default_env.config()).await.unwrap();
+        let (_, secret) = default_env.store().token_create("ttl-default").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (default_task_id, default_create) = start_ask(&client, "hello", None).await;
+        assert_eq!(default_create.task.ttl_ms, Some(900_000));
+        let _ = finish_ask(
+            &client,
+            &default_task_id,
+            default_create.task.poll_interval_ms,
+        )
+        .await;
+        let _ = client.cancel().await;
+        running.shutdown().await;
+
+        // Per-tool override: ask_assistant_ttl_secs = 1 while turn_timeout_secs = 10.
+        let env = TestEnv::with_extra_toml(
+            10,
+            "reject",
+            &[],
+            &[],
+            None,
+            "\n[tasks]\nask_assistant_ttl_secs = 1\n",
+        );
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("ttl-override").unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+
+        let (task_id, create) = start_ask(&client, "sleep", None).await;
+        assert_eq!(create.task.ttl_ms, Some(1_000));
+
+        // Wait past the 1s TTL so opportunistic sweep marks the overdue task Failed.
+        tokio::time::sleep(Duration::from_millis(1_150)).await;
+        let failed = client
+            .peer()
+            .get_task(GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(failed.task.status(), TaskStatus::Failed);
+        let failed_msg = match &failed.task.payload {
+            TaskPayload::Failed { error } => error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            other => panic!("expected Failed payload, got {other:?}"),
+        };
+        assert!(
+            failed_msg.contains("TTL elapsed"),
+            "expected 'TTL elapsed' in failure message, got: {failed_msg}"
+        );
+
+        // Wait past the additional 1s terminal retention window; task must be evicted (-32602).
+        tokio::time::sleep(Duration::from_millis(1_150)).await;
+        let evicted = client
+            .peer()
+            .get_task(GetTaskParams::new(task_id))
+            .await
+            .unwrap_err();
+        match evicted {
+            ServiceError::McpError(mcp_err) => {
+                assert_eq!(mcp_err.code, ErrorCode::INVALID_PARAMS);
+            }
+            other => panic!("expected INVALID_PARAMS after eviction, got {other:?}"),
+        }
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_loses_in_memory_tasks_but_keeps_conversation_continuity() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let (_, secret) = env.store().token_create("restart").unwrap();
+
+        let running = start_serve(env.config()).await.unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let (old_task_id, create) = start_ask(&client, "session", None).await;
+        let done =
+            poll_task_to_terminal(&client, &old_task_id, create.task.poll_interval_ms, None).await;
+        assert_eq!(done.status(), TaskStatus::Completed);
+        let (answer, conv_id) = answer_of(&result_from_task(done));
+        let session = session_id_of(&answer, false);
+
+        let check = client
+            .peer()
+            .get_task(GetTaskParams::new(old_task_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(check.task.status(), TaskStatus::Completed);
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+
+        // After restart, the in-memory task is gone (-32602), while SQLite conversation routing survives.
+        let running = start_serve(env.config()).await.unwrap();
+        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let err = client
+            .peer()
+            .get_task(GetTaskParams::new(old_task_id))
+            .await
+            .unwrap_err();
+        match err {
+            ServiceError::McpError(mcp_err) => {
+                assert_eq!(mcp_err.code, ErrorCode::INVALID_PARAMS);
+            }
+            other => panic!("expected INVALID_PARAMS after restart, got {other:?}"),
+        }
+
+        let (resumed_answer, _) = answer_of(&ask(&client, "session", Some(&conv_id)).await);
+        assert_eq!(session_id_of(&resumed_answer, true), session);
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
 }
