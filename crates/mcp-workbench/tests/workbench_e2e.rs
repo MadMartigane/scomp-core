@@ -998,7 +998,7 @@ async fn web_live_cancel_and_client_timeout_e2e() -> TestResult {
         match timeout_err {
             Err(WorkbenchError::Mcp(msg)) => {
                 assert!(
-                    msg.contains("ask_assistant timed out after 1s"),
+                    msg.contains("task timed out after 1s"),
                     "unexpected client timeout message: {msg}"
                 );
             }
@@ -1054,7 +1054,7 @@ async fn web_live_cancel_and_client_timeout_e2e() -> TestResult {
         match stdio_timeout_err {
             Err(WorkbenchError::Mcp(msg)) => {
                 assert!(
-                    msg.contains("ask_assistant timed out after 1s"),
+                    msg.contains("task timed out after 1s"),
                     "unexpected stdio client timeout message: {msg}"
                 );
             }
@@ -1156,7 +1156,9 @@ async fn web_tokens_stdio_scenarios_and_auto_start_serve() -> TestResult {
             .error_for_status()?
             .json()
             .await?;
-        assert_eq!(tools_with_custom.tools[0].name, "ask_assistant");
+        let custom_names =
+            sorted_tool_names(tools_with_custom.tools.iter().map(|t| t.name.as_str()));
+        assert_eq!(custom_names, EXPECTED_MCP_TOOLS);
 
         let revoked: RevokeTokenResponse = client
             .post(format!("{base}/api/sandbox/token/revoke"))

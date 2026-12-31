@@ -35,7 +35,7 @@ Before adding any storage table, cache, transcript mirror, or protocol emulation
 
 ## 7. Deployment & Trust Model
 
-- **Single operator, single instance**: `scomp-core` runs as one server instance for a single operator and is accessed remotely over Streamable HTTP authenticated with Bearer API tokens.
-- **Shared in-memory MCP Tasks**: All authenticated Streamable HTTP clients share the server's single in-memory `io.modelcontextprotocol/tasks` manager. There is no per-token or per-caller task isolation and no multi-replica shared task state unless explicitly required by a future change.
-- **Ephemeral task state, durable routing metadata**: Task state is held in memory only and is lost on server restart. Durable conversation routing metadata (`conversation_id` -> `session_id`) remains in SQLite, and transcripts remain in the ACP harness.
-- **Transport scope**: Cross-client task sharing applies only over Streamable HTTP. `stdio` is single-client and does not share tasks across clients.
+- `scomp-core` targets a single-operator, single-process deployment over Streamable HTTP.
+- All authenticated Bearer clients share in-memory async task instances; there is no per-token task isolation and no multi-replica shared task state.
+- `task_types` *definitions* are stored durably in SQLite and hot-editable via the Admin API and Admin UI, whereas async task *instances* are ephemeral in memory and are lost on process restart (`conversation_id` routing metadata remains in SQLite for ACP session resumption).
+- `stdio` transport runs per-client subprocesses and does not support cross-client task sharing.

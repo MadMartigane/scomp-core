@@ -1,7 +1,7 @@
 //! Admin UI panels for ACP Harnesses, Router Policy, and MCP -> ACP Routing Rules.
 
 mod harnesses;
-mod parsers;
+pub(crate) mod parsers;
 mod policy;
 mod rules;
 
@@ -56,7 +56,7 @@ async fn load_harnesses_then_policy(
 
 /// Runs a table-row mutation request, resets the edit form if the targeted row was open for editing,
 /// updates the status banner, and reloads the table.
-pub(super) async fn run_row_action<F, Fut>(
+pub(crate) async fn run_row_action<F, Fut>(
     status_banner: &Element,
     method: &str,
     path: &str,
@@ -85,18 +85,18 @@ where
 
 // ---- Shared DOM helpers ----
 
-pub(super) fn status_banner() -> Result<Element, JsValue> {
+pub(crate) fn status_banner() -> Result<Element, JsValue> {
     let banner = element_with_class("p", "status-banner", None)?;
     banner.set_attribute("role", "status")?;
     banner.set_attribute("aria-live", "polite")?;
     Ok(banner)
 }
 
-pub(super) fn set_status(banner: &Element, message: &str) {
+pub(crate) fn set_status(banner: &Element, message: &str) {
     banner.set_text_content(Some(message));
 }
 
-pub(super) fn clear_status(banner: &Element) {
+pub(crate) fn clear_status(banner: &Element) {
     banner.set_text_content(None);
 }
 
@@ -105,7 +105,7 @@ fn dom_cast<T: JsCast>(el: Element, kind: &str) -> Result<T, JsValue> {
         .map_err(|_| JsValue::from_str(&format!("expected {kind} element")))
 }
 
-pub(super) fn typed_input_field(
+pub(crate) fn typed_input_field(
     id: &str,
     kind: &str,
     label_text: &str,
@@ -117,7 +117,7 @@ pub(super) fn typed_input_field(
     Ok((wrapper, input_el))
 }
 
-pub(super) fn typed_textarea_field(
+pub(crate) fn typed_textarea_field(
     id: &str,
     label_text: &str,
     help_text: &str,
@@ -188,7 +188,7 @@ pub(super) fn permission_select(
     )
 }
 
-pub(super) fn wrap_group_field(
+pub(crate) fn wrap_group_field(
     id: &str,
     label_text: &str,
     control: &Element,
@@ -200,7 +200,7 @@ pub(super) fn wrap_group_field(
     Ok(wrapper)
 }
 
-pub(super) fn typed_checkbox_field(
+pub(crate) fn typed_checkbox_field(
     id: &str,
     label_text: &str,
     checked: bool,

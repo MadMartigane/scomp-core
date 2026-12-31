@@ -4,6 +4,7 @@
 mod conversations;
 mod memory;
 mod router_config;
+mod task_types;
 mod tokens;
 
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ pub use router_config::{
     HarnessInput, HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput,
     RouterConfigRecord, RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
+pub use task_types::{TaskTypeInput, TaskTypeRecord};
 pub use tokens::ApiToken;
 
 /// Sector holding the memory shared by the whole assistant in V1.
@@ -58,6 +60,7 @@ const MIGRATIONS: &[Migration] = &[
         "../migrations/0007_system_mcp_clarify_ship_rules.sql"
     )),
     Migration::Sql(include_str!("../migrations/0008_seed_vibe_harness.sql")),
+    Migration::Sql(include_str!("../migrations/0009_task_types.sql")),
 ];
 
 /// Errors raised by the storage layer.
@@ -249,6 +252,10 @@ mod tests {
             "0008_seed_vibe_harness.sql",
             "c97a5add0f2513a7f1aac85997aa3a8e7c07b990ffc6324d72d29ab3c0c9879d",
         ),
+        (
+            "0009_task_types.sql",
+            "6b1bad5cbcf4878d66ab966323fb70db67cfa3694ecb66af494ceac095aab315",
+        ),
     ];
 
     fn sql_migration(index: usize) -> Result<&'static str, Box<dyn std::error::Error>> {
@@ -288,7 +295,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 8);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 9);
         Ok(())
     }
 
@@ -297,7 +304,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 8);
+        assert_eq!(Store::open(&path)?.schema_version()?, 9);
         Ok(())
     }
 
@@ -342,7 +349,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 8);
+        assert_eq!(store.schema_version()?, 9);
 
         let migrated = store
             .router_rule_get("legacy-rule")?
@@ -406,6 +413,15 @@ mod tests {
         Ok(conn)
     }
 
+    /// Builds a v8 database by applying migrations 0..=7 and setting
+    /// `user_version = 8`, so that `Store::open` applies only migration 0009.
+    fn create_v8_database(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+        let conn = create_v7_database(path)?;
+        conn.execute_batch(sql_migration(7)?)?;
+        conn.pragma_update(None, "user_version", 8_u32)?;
+        Ok(conn)
+    }
+
     fn insert_v3_harness(
         conn: &Connection,
         name: &str,
@@ -458,7 +474,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 8);
+        assert_eq!(store.schema_version()?, 9);
         assert_eq!(
             store.router_config_get()?.default_harness.as_deref(),
             Some("omp")
@@ -542,7 +558,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 8);
+        assert_eq!(store.schema_version()?, 9);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model, None);
         Ok(())
@@ -563,7 +579,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 8);
+        assert_eq!(store.schema_version()?, 9);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-medium"));
         Ok(())
@@ -601,7 +617,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 8);
+        assert_eq!(store.schema_version()?, 9);
 
         let sys_rule = store
             .router_rule_get("legacy-sys")?
@@ -686,7 +702,7 @@ mod tests {
 
         drop(store);
         let reopened = Store::open(&path)?;
-        assert_eq!(reopened.schema_version()?, 8);
+        assert_eq!(reopened.schema_version()?, 9);
         let mcp_ids: Vec<String> = reopened
             .router_rule_list()?
             .into_iter()
@@ -709,7 +725,7 @@ mod tests {
     fn migration_v6_to_v7_seeds_clarify_and_ship_acp_route_rules() -> TestResult {
         // (a) Fresh database: both rows are seeded with the exact expected values.
         let fresh = Store::open_in_memory()?;
-        assert_eq!(fresh.schema_version()?, 8);
+        assert_eq!(fresh.schema_version()?, 9);
         for (id, keyword) in [
             ("system-mcp-clarify", "clarify"),
             ("system-mcp-ship", "ship"),
@@ -755,7 +771,7 @@ mod tests {
             assert_eq!(version, 6);
         }
         let upgraded = Store::open(&path)?;
-        assert_eq!(upgraded.schema_version()?, 8);
+        assert_eq!(upgraded.schema_version()?, 9);
         let ids: Vec<String> = upgraded
             .router_rule_list()?
             .into_iter()
@@ -796,7 +812,7 @@ mod tests {
             )?;
         }
         let guarded = Store::open(&guard_path)?;
-        assert_eq!(guarded.schema_version()?, 8);
+        assert_eq!(guarded.schema_version()?, 9);
         assert!(guarded.router_rule_get("system-mcp-clarify")?.is_none());
         assert!(guarded.router_rule_get("system-mcp-ship")?.is_none());
         assert!(guarded.router_rule_get("system-ask-agent")?.is_some());
@@ -808,7 +824,7 @@ mod tests {
         // (a) Fresh database: the 0008 seed row is present with the placeholder
         // VIBE_HOME env, and the router default harness stays `agy`.
         let fresh = Store::open_in_memory()?;
-        assert_eq!(fresh.schema_version()?, 8);
+        assert_eq!(fresh.schema_version()?, 9);
         let vibe = fresh
             .harness_get("vibe")?
             .ok_or("expected seeded vibe harness")?;
@@ -876,7 +892,7 @@ mod tests {
             insert_v3_harness(&conn, "sentinel", "sentinel-cmd", "[]", "{}", true)?;
         }
         let upgraded = Store::open(&path)?;
-        assert_eq!(upgraded.schema_version()?, 8);
+        assert_eq!(upgraded.schema_version()?, 9);
         let sentinel = upgraded
             .harness_get("sentinel")?
             .ok_or("expected sentinel harness")?;
@@ -909,7 +925,7 @@ mod tests {
         }
         custom_input.args = vec!["--custom".to_owned()];
         let upgraded_custom = Store::open(&custom_path)?;
-        assert_eq!(upgraded_custom.schema_version()?, 8);
+        assert_eq!(upgraded_custom.schema_version()?, 9);
         let preserved = upgraded_custom
             .harness_get("vibe")?
             .ok_or("expected preserved vibe harness")?;
@@ -920,6 +936,86 @@ mod tests {
             Some("/opt/vibe")
         );
         assert!(preserved.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v8_to_v9_creates_and_seeds_task_types() -> TestResult {
+        // (a) Fresh database: seeded ask, clarify, ship rows exist at schema v9.
+        let fresh = Store::open_in_memory()?;
+        assert_eq!(fresh.schema_version()?, 9);
+        let seeded: Vec<String> = fresh
+            .task_type_list()?
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(seeded, vec!["ask", "clarify", "ship"]);
+
+        // (b) Idempotency: customizing a seeded row and re-running 0009 leaves it intact.
+        fresh.task_type_update(
+            "ask",
+            &TaskTypeInput {
+                acp_command: None,
+                description: "Custom ask description.".to_owned(),
+                ttl_secs: Some(60),
+                enabled: false,
+            },
+        )?;
+        let script = sql_migration(8)?;
+        fresh.with_conn(|conn| {
+            conn.execute_batch(script)?;
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM task_types", [], |row| row.get(0))?;
+            assert_eq!(count, 3);
+            Ok(())
+        })?;
+        let ask = fresh.task_type_get("ask")?.ok_or("expected ask row")?;
+        assert_eq!(ask.description, "Custom ask description.");
+        assert_eq!(ask.ttl_secs, Some(60));
+        assert!(!ask.enabled);
+
+        // (c) Upgrade path: v8 -> v9 creates and seeds task_types without disturbing existing rows.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v8.db");
+        {
+            let conn = create_v8_database(&path)?;
+            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, 8);
+            insert_v3_harness(&conn, "sentinel", "sentinel-cmd", "[]", "{}", true)?;
+        }
+        let upgraded = Store::open(&path)?;
+        assert_eq!(upgraded.schema_version()?, 9);
+        assert!(upgraded.harness_get("sentinel")?.is_some());
+        let upgraded_names: Vec<String> = upgraded
+            .task_type_list()?
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(upgraded_names, vec!["ask", "clarify", "ship"]);
+
+        // (d) SQLite CHECK constraints reject invalid rows even when bypassing Rust validation.
+        upgraded.with_conn(|conn| {
+            let bad_inserts = [
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('', NULL, 'desc', NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('bad1', 'no-slash', 'desc', NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('bad2', '/line' || char(10) || 'break', 'desc', NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('bad3', '/cr' || char(13) || 'break', 'desc', NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('bad4', NULL, '   ', NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('bad5', NULL, 'desc', 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO task_types (name, acp_command, description, ttl_secs, enabled, created_at, updated_at)
+                 VALUES ('bad6', NULL, 'desc', NULL, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            ];
+            for sql in bad_inserts {
+                assert!(conn.execute(sql, []).is_err(), "expected CHECK error for: {sql}");
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 

@@ -171,6 +171,7 @@ pub(crate) fn api(state: AdminState) -> Router {
         .route("/api/conversations", get(list_conversations))
         .nest("/api", history::routes())
         .merge(crate::router_routes::routes())
+        .merge(crate::task_types_routes::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,
