@@ -32,3 +32,10 @@ Before adding any storage table, cache, transcript mirror, or protocol emulation
 - Never edit an applied migration (SQL file in `crates/storage/migrations/` or programmatic step in `MIGRATIONS`) in place; append a new migration instead.
 - Historical migration SHA-256 digests are frozen in `MIGRATION_CHECKSUMS` in `crates/storage/src/lib.rs` and verified by `cargo test`.
 - Register each new migration's digest in `MIGRATION_CHECKSUMS` when adding it.
+
+## 7. Deployment & Trust Model
+
+- **Single operator, single instance**: `scomp-core` runs as one server instance for a single operator and is accessed remotely over Streamable HTTP authenticated with Bearer API tokens.
+- **Shared in-memory MCP Tasks**: All authenticated Streamable HTTP clients share the server's single in-memory `io.modelcontextprotocol/tasks` manager. There is no per-token or per-caller task isolation and no multi-replica shared task state unless explicitly required by a future change.
+- **Ephemeral task state, durable routing metadata**: Task state is held in memory only and is lost on server restart. Durable conversation routing metadata (`conversation_id` -> `session_id`) remains in SQLite, and transcripts remain in the ACP harness.
+- **Transport scope**: Cross-client task sharing applies only over Streamable HTTP. `stdio` is single-client and does not share tasks across clients.

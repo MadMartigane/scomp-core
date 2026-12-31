@@ -7,7 +7,7 @@ use super::{
     is_conversation_id, parse_session_answer, step, with_sandbox,
 };
 use crate::mcp_client::{
-    McpEndpoint, ProgressRelay, connect, finish_cancellable_ask, parse_ask_result,
+    McpEndpoint, ProgressRelay, StartedAsk, connect, parse_ask_result, poll_task_to_completion,
     start_cancellable_ask,
 };
 use crate::model::{SandboxOptions, WorkbenchError};
@@ -38,9 +38,17 @@ pub(super) async fn run_concurrent_busy(ctx: &ScenarioContext) -> ScenarioOutcom
         let relay = ProgressRelay::new("scenario-slow-busy", ctx.broadcaster.clone());
         let endpoint = McpEndpoint::http(mcp_url, Some(token));
         let client = connect(&endpoint, relay.clone()).await?;
-        let (_, slow_handle) = start_cancellable_ask(&client, "slow-busy", Some(&conv_id)).await?;
+        let slow_task = match start_cancellable_ask(&client, "slow-busy", Some(&conv_id)).await? {
+            StartedAsk::Task(task) => task,
+            StartedAsk::Complete(result) => {
+                let _ = client.cancel().await;
+                return Err(WorkbenchError::Mcp(format!(
+                    "expected slow-busy to return a task, got immediate result: {result:?}"
+                )));
+            }
+        };
 
-        let slow_fut = finish_cancellable_ask(slow_handle);
+        let slow_fut = poll_task_to_completion(&client, &relay, &slow_task, None, None);
         let busy_and_release_fut = async {
             tokio::time::timeout(BUSY_PROGRESS_TIMEOUT, relay.wait_for_events(1))
                 .await

@@ -29,3 +29,12 @@ allowed_origins = []
 bind = "127.0.0.1:8788"
 # paste the output of: scomp-core hash-password
 # password_hash = ""
+
+# [tasks]
+# Extra seconds added to effective turn_timeout_secs for MCP task TTL and terminal retention.
+# Default effective TTL is turn_timeout_secs + retention_margin_secs (900s by default).
+# retention_margin_secs = 300
+# Optional per-tool TTL overrides in seconds (each must be at least 1 if set).
+# ask_assistant_ttl_secs = 900
+# clarify_ttl_secs = 900
+# ship_ttl_secs = 900
