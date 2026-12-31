@@ -7,7 +7,7 @@ database = "data/scomp.db"
 
 [assistant]
 # Session workdir at the install location. It holds the tracked seed content
-# (AGENTS.md and .agents/ with the sub-agent definitions and skills) plus the
+# (AGENTS.md and the scomp-memory skill under .agents/skills/) plus the
 # runtime directories projects/, harnesses/, and memory/ created by
 # `just init`.
 workdir = "workspace"
@@ -31,10 +31,9 @@ bind = "127.0.0.1:8788"
 # password_hash = ""
 
 # [tasks]
-# Extra seconds added to effective turn_timeout_secs for MCP task TTL and terminal retention.
-# Default effective TTL is turn_timeout_secs + retention_margin_secs (900s by default).
+# Extra seconds to retain finished async tasks after the effective turn timeout
+# (default: 300; total default TTL is turn_timeout_secs + retention_margin_secs).
+# Per-task-type ttl_secs overrides configured in SQLite take precedence.
 # retention_margin_secs = 300
-# Optional per-tool TTL overrides in seconds (each must be at least 1 if set).
-# ask_assistant_ttl_secs = 900
-# clarify_ttl_secs = 900
-# ship_ttl_secs = 900
+# Suggested polling interval in milliseconds returned by task_create.
+# poll_interval_ms = 500

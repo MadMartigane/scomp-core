@@ -1,12 +1,17 @@
 //! Conversation persistence and restart resume scenarios (`conversation-resume`, `restart-resume`).
 
+use std::time::Duration;
+
 use tokio::sync::broadcast;
 
 use super::{
     ASK_TIMEOUT, ScenarioContext, ScenarioOutcome, ask_turn, is_conversation_id,
     parse_session_answer, step, with_http_target, with_sandbox,
 };
-use crate::model::{SandboxOptions, WorkbenchError, WorkbenchEvent};
+use crate::mcp_client::{
+    McpEndpoint, ProgressRelay, call_task_create, call_task_get, connect, wait_for_task_terminal,
+};
+use crate::model::{SandboxOptions, TaskStatus, WorkbenchError, WorkbenchEvent};
 
 pub(super) async fn run_conversation_resume(ctx: &ScenarioContext) -> ScenarioOutcome {
     with_http_target(ctx, async |mcp_url, bearer_token, is_sandbox| {
@@ -112,23 +117,27 @@ pub(super) async fn run_restart_resume(ctx: &ScenarioContext) -> ScenarioOutcome
         async |sandbox, mcp_url, token| {
             let mut steps = Vec::new();
 
-            let turn1 = ask_turn(
-                mcp_url,
-                Some(token),
-                "scenario-restart-1",
-                "session",
-                None,
+            let endpoint1 = McpEndpoint::http(mcp_url, Some(token));
+            let client1 = connect(&endpoint1, ProgressRelay::new("scenario-restart-1", None)).await?;
+            let created = call_task_create(&client1, "ask", "session", None).await?;
+            let pre_task_id = created.task_id;
+            let snap1 = wait_for_task_terminal(
+                &client1,
+                &pre_task_id,
                 ASK_TIMEOUT,
-                ctx.broadcaster.clone(),
+                Duration::from_millis(50),
             )
             .await?;
-            let conv_id = turn1.conversation_id.clone().unwrap_or_default();
-            let answer1 = turn1.answer.clone().unwrap_or_default();
+            let _ = client1.cancel().await;
+
+            let conv_id = snap1.conversation_id.unwrap_or_default();
+            let answer1 = snap1.answer.unwrap_or_default();
+            let turn1_ok = snap1.status == TaskStatus::Completed;
             let session_before = parse_session_answer(&answer1, false, 0)?;
             steps.push(step(
                 "Pre-restart session",
-                turn1.ok && is_conversation_id(&conv_id),
-                format!("conversation_id={conv_id}, acp_session={session_before}"),
+                turn1_ok && is_conversation_id(&conv_id),
+                format!("task_id={pre_task_id}, conversation_id={conv_id}, acp_session={session_before}"),
             ));
 
             let restarted = sandbox.restart(None).await?;
@@ -142,6 +151,20 @@ pub(super) async fn run_restart_resume(ctx: &ScenarioContext) -> ScenarioOutcome
                     "new mcp_url={new_mcp_url}, restarts={}",
                     restarted.restart_count
                 ),
+            ));
+
+            let endpoint2 = McpEndpoint::http(&new_mcp_url, Some(token));
+            let client2 = connect(&endpoint2, ProgressRelay::new("scenario-restart-task", None)).await?;
+            let stale_task_res = call_task_get(&client2, &pre_task_id).await;
+            let _ = client2.cancel().await;
+            let stale_ok = matches!(
+                &stale_task_res,
+                Err(WorkbenchError::Mcp(msg)) if msg.contains("unknown task_id")
+            );
+            steps.push(step(
+                "Pre-restart task_id unknown after restart",
+                stale_ok,
+                format!("result={stale_task_res:?}"),
             ));
 
             let turn2 = ask_turn(
@@ -163,12 +186,13 @@ pub(super) async fn run_restart_resume(ctx: &ScenarioContext) -> ScenarioOutcome
                 format!("acp_session={session_after}, answer=\"{answer2}\""),
             ));
 
-            let summary = if match_ok {
+            let all_ok = steps.iter().all(|s| s.passed);
+            let summary = if all_ok {
                 format!(
-                    "Conversation {conv_id} resumed ACP session {session_before} across restart"
+                    "Conversation {conv_id} resumed ACP session {session_before} across restart; stale task_id rejected"
                 )
             } else {
-                "Post-restart ACP session mismatch".to_owned()
+                "Post-restart ACP session or task reset check failed".to_owned()
             };
             Ok((summary, steps))
         },

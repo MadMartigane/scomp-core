@@ -9,11 +9,13 @@ use crate::{
     append, call, clear_error, element_with_class, field, on, report, section, submit_button,
 };
 
-use super::parsers::{json_string_array, opt_trimmed, parse_err, parse_required_uint};
-use super::{
-    clear_status, fieldset, set_status, status_banner, typed_checkbox_field, typed_input_field,
-    typed_labeled_select, typed_select_element, wrap_group_field, wrap_select_field,
+use crate::forms::{
+    clear_status, set_status, status_banner, typed_checkbox_field, typed_input_field,
+    wrap_group_field,
 };
+use crate::parsers::{json_string_array, opt_trimmed, parse_err, parse_required_uint};
+
+use super::{fieldset, typed_labeled_select, typed_select_element, wrap_select_field};
 
 #[derive(Clone)]
 struct PolicyForm {

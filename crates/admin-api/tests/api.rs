@@ -2499,3 +2499,249 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn task_types_require_session_and_set_no_store() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+
+    for (method, uri, body) in [
+        ("GET", "/api/task-types", None),
+        (
+            "POST",
+            "/api/task-types",
+            Some(json!({
+                "name": "review",
+                "acp_command": "/review",
+                "description": "Run a review."
+            })),
+        ),
+        ("GET", "/api/task-types/ask", None),
+        (
+            "PUT",
+            "/api/task-types/ask",
+            Some(json!({
+                "acp_command": null,
+                "description": "Updated ask.",
+                "enabled": true
+            })),
+        ),
+        ("POST", "/api/task-types/ask/enable", None),
+        ("POST", "/api/task-types/ask/disable", None),
+        ("DELETE", "/api/task-types/ask", None),
+    ] {
+        let reply = call(&app, method, uri, None, body).await?;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+        assert_eq!(reply.body["error"], "not authenticated");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_types_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let initial = call(&app, "GET", "/api/task-types", cookie, None).await?;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(initial.cache_control.as_deref(), Some("no-store"));
+    let initial_names: Vec<&str> = initial
+        .body
+        .as_array()
+        .ok_or("expected array")?
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(initial_names, vec!["ask", "clarify", "ship"]);
+
+    // Unknown JSON fields rejected with 422.
+    let unknown_create = call(
+        &app,
+        "POST",
+        "/api/task-types",
+        cookie,
+        Some(json!({
+            "name": "review",
+            "description": "Run a review.",
+            "extra": true
+        })),
+    )
+    .await?;
+    assert_eq!(unknown_create.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let unknown_update = call(
+        &app,
+        "PUT",
+        "/api/task-types/ask",
+        cookie,
+        Some(json!({
+            "description": "Ask.",
+            "enabled": true,
+            "extra": true
+        })),
+    )
+    .await?;
+    assert_eq!(unknown_update.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Invalid inputs rejected with 400.
+    for payload in [
+        json!({ "name": "Review", "description": "Uppercase name." }),
+        json!({ "name": "bad name", "description": "Spaces in name." }),
+        json!({ "name": "-review", "description": "Leading hyphen." }),
+        json!({ "name": "bad-cmd", "acp_command": "review", "description": "Missing slash." }),
+        json!({ "name": "bare-slash", "acp_command": "/", "description": "Bare slash." }),
+        json!({ "name": "newline-cmd", "acp_command": "/rev\niew", "description": "Newline." }),
+        json!({ "name": "empty-desc", "description": "   " }),
+        json!({ "name": "zero-ttl", "description": "Zero TTL.", "ttl_secs": 0 }),
+    ] {
+        let bad = call(&app, "POST", "/api/task-types", cookie, Some(payload)).await?;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad.cache_control.as_deref(), Some("no-store"));
+    }
+
+    // Create `review` with `/review`.
+    let created = call(
+        &app,
+        "POST",
+        "/api/task-types",
+        cookie,
+        Some(json!({
+            "name": "review",
+            "acp_command": "/review",
+            "description": "Review a diff or pull request.",
+            "ttl_secs": 120
+        })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created.body["name"], "review");
+    assert_eq!(created.body["acp_command"], "/review");
+    assert_eq!(
+        created.body["description"],
+        "Review a diff or pull request."
+    );
+    assert_eq!(created.body["ttl_secs"], 120);
+    assert_eq!(created.body["enabled"], true);
+
+    // Invalid PUT inputs rejected with 400 + no-store.
+    for payload in [
+        json!({ "acp_command": "review", "description": "Missing slash.", "enabled": true }),
+        json!({ "acp_command": "/", "description": "Bare slash.", "enabled": true }),
+        json!({ "acp_command": "/rev\niew", "description": "Newline.", "enabled": true }),
+        json!({ "acp_command": null, "description": "   ", "enabled": true }),
+        json!({ "acp_command": null, "description": "Zero TTL.", "ttl_secs": 0, "enabled": true }),
+    ] {
+        let bad = call(&app, "PUT", "/api/task-types/review", cookie, Some(payload)).await?;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad.cache_control.as_deref(), Some("no-store"));
+    }
+
+    // Create disabled task type explicitly.
+    let created_disabled = call(
+        &app,
+        "POST",
+        "/api/task-types",
+        cookie,
+        Some(json!({
+            "name": "draft",
+            "description": "Initially disabled task type.",
+            "enabled": false
+        })),
+    )
+    .await?;
+    assert_eq!(created_disabled.status, StatusCode::CREATED);
+    assert_eq!(created_disabled.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created_disabled.body["enabled"], false);
+
+    // Duplicate create returns 409.
+    let duplicate = call(
+        &app,
+        "POST",
+        "/api/task-types",
+        cookie,
+        Some(json!({
+            "name": "review",
+            "description": "Duplicate."
+        })),
+    )
+    .await?;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.cache_control.as_deref(), Some("no-store"));
+
+    // Get created record.
+    let fetched = call(&app, "GET", "/api/task-types/review", cookie, None).await?;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(fetched.body["acp_command"], "/review");
+
+    // Update record.
+    let updated = call(
+        &app,
+        "PUT",
+        "/api/task-types/review",
+        cookie,
+        Some(json!({
+            "acp_command": "/code-review",
+            "description": "Updated review task.",
+            "ttl_secs": 60,
+            "enabled": true
+        })),
+    )
+    .await?;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(updated.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(updated.body["acp_command"], "/code-review");
+    assert_eq!(updated.body["description"], "Updated review task.");
+    assert_eq!(updated.body["ttl_secs"], 60);
+    assert_eq!(updated.body["enabled"], true);
+
+    // Disable record.
+    let disabled = call(&app, "POST", "/api/task-types/review/disable", cookie, None).await?;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(disabled.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(disabled.body["enabled"], false);
+
+    // Re-enable record.
+    let enabled = call(&app, "POST", "/api/task-types/review/enable", cookie, None).await?;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(enabled.body["enabled"], true);
+
+    // Delete record.
+    let deleted = call(&app, "DELETE", "/api/task-types/review", cookie, None).await?;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+
+    // Unknown name on GET/PUT/enable/disable/DELETE returns 404.
+    let missing_get = call(&app, "GET", "/api/task-types/review", cookie, None).await?;
+    assert_eq!(missing_get.status, StatusCode::NOT_FOUND);
+
+    let missing_put = call(
+        &app,
+        "PUT",
+        "/api/task-types/review",
+        cookie,
+        Some(json!({
+            "acp_command": null,
+            "description": "Valid.",
+            "enabled": true
+        })),
+    )
+    .await?;
+    assert_eq!(missing_put.status, StatusCode::NOT_FOUND);
+
+    for (method, uri) in [
+        ("POST", "/api/task-types/review/enable"),
+        ("POST", "/api/task-types/review/disable"),
+        ("DELETE", "/api/task-types/review"),
+    ] {
+        let res = call(&app, method, uri, cookie, None).await?;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(res.cache_control.as_deref(), Some("no-store"));
+    }
+
+    Ok(())
+}

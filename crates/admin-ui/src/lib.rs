@@ -7,7 +7,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Document, Element, Event, Request, RequestInit, Response};
 
+mod forms;
+mod parsers;
 mod router;
+mod task_types;
 
 const STATUS_NO_CONTENT: u16 = 204;
 const STATUS_UNAUTHORIZED: u16 = 401;
@@ -480,6 +483,7 @@ fn render_dashboard() -> Result<(), JsValue> {
     let tokens = tokens_section(&main)?;
     spawn_load_tokens(&tokens);
     router::mount_router_sections(&main)?;
+    task_types::mount(&main)?;
     let memory = list_section(&main, "Memory")?;
     spawn_load_list(
         memory,
