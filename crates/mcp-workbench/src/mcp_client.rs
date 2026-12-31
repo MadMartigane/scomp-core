@@ -110,12 +110,7 @@ impl ProgressRelay {
             guard.push(ev.clone());
             ev
         };
-        self.notify_tx.send_modify(|count| {
-            *count = count.saturating_add(1);
-        });
-        if let Some(tx) = &self.broadcaster {
-            let _ = tx.send(WorkbenchEvent::Progress(event));
-        }
+        self.publish_event(event);
     }
 
     async fn record_progress(&self, params: ProgressNotificationParam) {
@@ -131,6 +126,10 @@ impl ProgressRelay {
         };
 
         self.events.lock().await.push(event.clone());
+        self.publish_event(event);
+    }
+
+    fn publish_event(&self, event: ProgressEvent) {
         self.notify_tx.send_modify(|count| {
             *count = count.saturating_add(1);
         });
@@ -378,7 +377,7 @@ pub async fn poll_task_to_completion(
     );
     let task_id = task.task_id.clone();
     let deadline = timeout.map(|dur| Instant::now() + dur);
-    let mut last_status_message: Option<String> = None;
+    let mut last_status_message: Option<String> = task.status_message.clone();
 
     tokio::select! {
         () = wait_for_cancel(cancel_token.as_ref()) => {
@@ -407,7 +406,6 @@ pub async fn poll_task_to_completion(
                     .map_err(|err| WorkbenchError::Mcp(format!("tasks/get failed: {err}")))?;
                 if let Some(msg) = info.task.task.status_message.as_deref()
                     && !msg.is_empty()
-                    && msg != "working"
                     && last_status_message.as_deref() != Some(msg)
                 {
                     last_status_message = Some(msg.to_owned());

@@ -7,12 +7,12 @@ use rmcp::handler::server::tool::{ToolCallContext, ToolRouter, parse_json_object
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
-    ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
+    ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, ServerCapabilities, ServerConfig,
+    UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
-use rmcp::{RoleServer, schemars, tool, tool_router};
+use rmcp::{RoleServer, schemars, tool, tool_handler, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
 use scomp_storage::{Store, StoreError, random_hex};
 use serde::{Deserialize, Serialize};
@@ -222,6 +222,7 @@ async fn execute_turn_task(
         }
     };
     let outcome = tokio::select! {
+        biased;
         (outcome, ()) = async { tokio::join!(ask, forward) } => outcome,
         () = task_ctx.cancelled() => return Err(TaskExit::Cancelled),
     };
@@ -319,6 +320,7 @@ impl AssistantServer {
     }
 }
 
+#[tool_handler(router = self.router)]
 impl rmcp::ServerHandler for AssistantServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
@@ -328,18 +330,6 @@ impl rmcp::ServerHandler for AssistantServer {
                 .build(),
         )
         .with_instructions(WORKFLOW_GUIDE)
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.router.list_all()))
-    }
-
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.router.get(name).cloned()
     }
 
     async fn call_tool(
