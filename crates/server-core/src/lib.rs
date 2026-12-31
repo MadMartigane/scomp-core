@@ -15,6 +15,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::middleware;
 use rmcp::ServiceExt;
+use rmcp::task_manager::TaskManager;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use scomp_acp_bridge::{AcpHarness, AcpHarnessConfig, Harness, HttpMcpServer};
@@ -79,6 +80,7 @@ pub struct Running {
     pub mcp_addr: SocketAddr,
     pub admin_addr: SocketAddr,
     cancel: CancellationToken,
+    task_manager: TaskManager,
     harness: Arc<dyn Harness>,
     tasks: Vec<ServerTask>,
 }
@@ -87,6 +89,7 @@ impl Running {
     /// Stops the harness and every server, waiting up to 5 s for each task.
     pub async fn shutdown(self) {
         self.cancel.cancel();
+        self.task_manager.shutdown();
         self.harness.shutdown().await;
         for task in self.tasks {
             await_task(task).await;
@@ -194,6 +197,8 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         Arc::clone(&harness),
         Arc::clone(&harness_name),
         store.clone(),
+        config.tasks.clone(),
+        harness_timeout.as_secs(),
     );
     Ok(Core {
         store,
@@ -231,6 +236,7 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         HttpSecurity::new(http.allowed_hosts.clone(), http.allowed_origins.clone());
 
     let server = core.server;
+    let task_manager = server.task_manager();
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
@@ -270,6 +276,7 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         mcp_addr,
         admin_addr,
         cancel: core.cancel,
+        task_manager,
         harness: core.harness,
         tasks,
     })
@@ -278,6 +285,7 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
 /// Serves MCP over stdin/stdout until stdin closes.
 pub async fn run_stdio(config: Config) -> Result<(), RunError> {
     let core = setup(&config).await?;
+    let task_manager = core.server.task_manager();
     let outcome = async {
         let running = core
             .server
@@ -292,6 +300,7 @@ pub async fn run_stdio(config: Config) -> Result<(), RunError> {
     }
     .await;
     core.cancel.cancel();
+    task_manager.shutdown();
     core.harness.shutdown().await;
     await_task(core.internal_task).await;
     outcome
@@ -892,6 +901,7 @@ has_password=true
                 turn_timeout_secs: 60,
                 permission_default: scomp_acp_bridge::PermissionDefault::Reject,
             },
+            tasks: config::TasksConfig::default(),
             http: config::HttpConfig {
                 bind: SocketAddr::from(([127, 0, 0, 1], 0)),
                 allowed_hosts: vec!["localhost".to_owned()],

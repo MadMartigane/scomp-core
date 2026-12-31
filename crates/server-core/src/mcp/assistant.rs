@@ -2,17 +2,26 @@
 
 use std::sync::Arc;
 
+use rmcp::ErrorData as McpError;
+use rmcp::handler::server::tool::{ToolCallContext, ToolRouter, parse_json_object};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{ProgressNotificationParam, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
+};
 use rmcp::service::RequestContext;
-use rmcp::{RoleServer, schemars, tool, tool_handler, tool_router};
+use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
+use rmcp::{RoleServer, schemars, tool, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
 use scomp_storage::{Store, StoreError, random_hex};
 use serde::{Deserialize, Serialize};
 
+use crate::config::TasksConfig;
 use crate::mcp::memory::build_context_snapshot;
 
 const CONVERSATION_ID_BYTES: usize = 16;
+const TASK_POLL_INTERVAL_MS: u64 = 250;
 
 const WORKFLOW_GUIDE: &str = "Start a session by calling guide (or search/recall) to load the global workflow, user context, and canonical memory keys. Memory convention: use lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*) and call search before creating a key with note; use forget to remove stale entries. Tool routing: use ask_assistant for technical questions, code inspection, debugging, or operations; use clarify to frame a new feature, refactor, or bug fix before editing code and stop for user validation; use ship only after explicit user validation or go-ahead, passing the clarify conversation_id when available. Do not interrogate the user just to fill missing memory keys.";
 
@@ -21,6 +30,10 @@ pub(crate) struct AssistantServer {
     harness: Arc<dyn Harness>,
     harness_name: Arc<str>,
     store: Store,
+    router: ToolRouter<Self>,
+    tasks: TaskManager,
+    tasks_config: TasksConfig,
+    effective_turn_timeout_secs: u64,
 }
 
 impl AsRef<Store> for AssistantServer {
@@ -71,12 +84,26 @@ fn dispatch_prompt(slash_command: Option<&str>, question: &str) -> String {
 }
 
 impl AssistantServer {
-    pub(crate) fn new(harness: Arc<dyn Harness>, harness_name: Arc<str>, store: Store) -> Self {
+    pub(crate) fn new(
+        harness: Arc<dyn Harness>,
+        harness_name: Arc<str>,
+        store: Store,
+        tasks_config: TasksConfig,
+        effective_turn_timeout_secs: u64,
+    ) -> Self {
         Self {
             harness,
             harness_name,
             store,
+            router: Self::tool_router() + crate::mcp::memory::tool_router(),
+            tasks: TaskManager::new(),
+            tasks_config,
+            effective_turn_timeout_secs,
         }
+    }
+
+    pub(crate) fn task_manager(&self) -> TaskManager {
+        self.tasks.clone()
     }
 
     /// The harness session to continue, or `None` for a new conversation.
@@ -95,64 +122,156 @@ impl AssistantServer {
         Ok(conversation.session_id)
     }
 
-    /// Shared turn execution for the `ask_assistant`, `clarify`, and `ship` tools: guards the
-    /// raw question, resolves the conversation session, dispatches the prompt text, forwards
-    /// progress notifications, and records conversation continuity.
-    async fn run_turn(
+    /// Validates input and spawns an asynchronous SEP-2663 task for `ask_assistant`,
+    /// `clarify`, or `ship`.
+    fn handle_task_tool(
         &self,
-        input: AskAssistantInput,
-        ctx: RequestContext<RoleServer>,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+        tool_name: &str,
         slash_command: Option<&'static str>,
-    ) -> Result<Json<AskAssistantOutput>, String> {
-        if input.question.trim().is_empty() {
-            return Err("question must not be empty".to_owned());
+    ) -> Result<CallToolResponse, McpError> {
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if !client_supports_tasks {
+            return Err(McpError::missing_required_client_capability(
+                ClientCapabilities::builder().enable_tasks().build(),
+            ));
         }
-        let session_id = input
+
+        let input: AskAssistantInput =
+            match parse_json_object(request.arguments.unwrap_or_default()) {
+                Ok(input) => input,
+                Err(err) => {
+                    return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                        ContentBlock::text(err.message),
+                    ])));
+                }
+            };
+
+        if input.question.trim().is_empty() {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("question must not be empty"),
+            ])));
+        }
+        let session_id = match input
             .conversation_id
             .as_deref()
             .map(|id| self.resolve_session(id))
-            .transpose()?;
+            .transpose()
+        {
+            Ok(session_id) => session_id,
+            Err(msg) => {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(msg),
+                ])));
+            }
+        };
 
-        let (progress_sender, mut progress_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let turn = Turn {
-            session_id,
-            question: dispatch_prompt(slash_command, &input.question),
-        };
-        let ask = self.harness.ask(turn, progress_sender);
-        let forward = async {
-            let progress_token = ctx.meta.get_progress_token();
-            let mut count = 0_u32;
-            while let Some(progress) = progress_receiver.recv().await {
-                count = count.saturating_add(1);
-                if let Some(token) = &progress_token {
-                    let param = ProgressNotificationParam::new(token.clone(), f64::from(count))
-                        .with_message(progress.label());
-                    // A client that stopped listening must not fail the turn.
-                    let _ = ctx.peer.notify_progress(param).await;
-                }
-            }
-        };
-        let (outcome, ()) = tokio::join!(ask, forward);
-        let outcome = outcome.map_err(|error| error.to_string())?;
+        let ttl_ms = u64::try_from(
+            self.tasks_config
+                .ttl_for_tool(tool_name, self.effective_turn_timeout_secs)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let options = TaskOptions::new()
+            .with_ttl_ms(ttl_ms)
+            .with_poll_interval_ms(TASK_POLL_INTERVAL_MS)
+            .with_status_message("working");
 
-        let conversation_id = match input.conversation_id {
-            Some(id) => {
-                self.store.conversation_touch(&id).map_err(storage_error)?;
-                id
-            }
-            None => {
-                let id = random_hex(CONVERSATION_ID_BYTES).map_err(storage_error)?;
-                self.store
-                    .conversation_insert(&id, &self.harness_name, &outcome.session_id)
-                    .map_err(storage_error)?;
-                id
-            }
-        };
-        Ok(Json(AskAssistantOutput {
-            answer: outcome.answer,
-            conversation_id,
-        }))
+        let harness = Arc::clone(&self.harness);
+        let harness_name = Arc::clone(&self.harness_name);
+        let store = self.store.clone();
+        let task = self.tasks.spawn(options, move |task_ctx| {
+            Box::pin(execute_turn_task(
+                harness,
+                harness_name,
+                store,
+                input,
+                session_id,
+                slash_command,
+                task_ctx,
+            ))
+        });
+        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
     }
+}
+
+/// Shared turn execution backing `ask_assistant`, `clarify`, and `ship` MCP tasks:
+/// forwards ACP progress into `statusMessage`, observes cooperative cancellation via
+/// `task_ctx.cancelled()`, and records conversation continuity on success.
+async fn execute_turn_task(
+    harness: Arc<dyn Harness>,
+    harness_name: Arc<str>,
+    store: Store,
+    input: AskAssistantInput,
+    session_id: Option<String>,
+    slash_command: Option<&'static str>,
+    task_ctx: TaskContext,
+) -> Result<CallToolResult, TaskExit> {
+    let (progress_sender, mut progress_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let turn = Turn {
+        session_id,
+        question: dispatch_prompt(slash_command, &input.question),
+    };
+    let ask = harness.ask(turn, progress_sender);
+    let forward = async {
+        while let Some(progress) = progress_receiver.recv().await {
+            task_ctx.set_status_message(progress.label());
+        }
+    };
+    let outcome = tokio::select! {
+        (outcome, ()) = async { tokio::join!(ask, forward) } => outcome,
+        () = task_ctx.cancelled() => return Err(TaskExit::Cancelled),
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                error.to_string(),
+            )]));
+        }
+    };
+
+    let conversation_id = match input.conversation_id {
+        Some(id) => {
+            if let Err(err) = store.conversation_touch(&id) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    storage_error(err),
+                )]));
+            }
+            id
+        }
+        None => {
+            let id = match random_hex(CONVERSATION_ID_BYTES) {
+                Ok(id) => id,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        storage_error(err),
+                    )]));
+                }
+            };
+            if let Err(err) = store.conversation_insert(&id, &harness_name, &outcome.session_id) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    storage_error(err),
+                )]));
+            }
+            id
+        }
+    };
+
+    let value = serde_json::to_value(AskAssistantOutput {
+        answer: outcome.answer,
+        conversation_id,
+    })
+    .map_err(|error| {
+        TaskExit::Error(McpError::internal_error(
+            format!("failed to serialize tool output: {error}"),
+            None,
+        ))
+    })?;
+    Ok(CallToolResult::structured(value))
 }
 
 #[tool_router]
@@ -160,23 +279,21 @@ impl AssistantServer {
     #[tool(
         description = "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
     )]
-    async fn ask_assistant(
+    fn ask_assistant(
         &self,
-        Parameters(input): Parameters<AskAssistantInput>,
-        ctx: RequestContext<RoleServer>,
+        Parameters(_input): Parameters<AskAssistantInput>,
     ) -> Result<Json<AskAssistantOutput>, String> {
-        self.run_turn(input, ctx, None).await
+        Err("tool must be invoked via task-capable call_tool dispatch".to_owned())
     }
 
     #[tool(
         description = "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it."
     )]
-    async fn clarify(
+    fn clarify(
         &self,
-        Parameters(input): Parameters<AskAssistantInput>,
-        ctx: RequestContext<RoleServer>,
+        Parameters(_input): Parameters<AskAssistantInput>,
     ) -> Result<Json<AskAssistantOutput>, String> {
-        self.run_turn(input, ctx, Some("/clarify")).await
+        Err("tool must be invoked via task-capable call_tool dispatch".to_owned())
     }
 
     #[tool(
@@ -194,20 +311,77 @@ impl AssistantServer {
     #[tool(
         description = "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first."
     )]
-    async fn ship(
+    fn ship(
         &self,
-        Parameters(input): Parameters<AskAssistantInput>,
-        ctx: RequestContext<RoleServer>,
+        Parameters(_input): Parameters<AskAssistantInput>,
     ) -> Result<Json<AskAssistantOutput>, String> {
-        self.run_turn(input, ctx, Some("/ship")).await
+        Err("tool must be invoked via task-capable call_tool dispatch".to_owned())
     }
 }
 
-#[tool_handler(router = (Self::tool_router() + crate::mcp::memory::tool_router()))]
 impl rmcp::ServerHandler for AssistantServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(WORKFLOW_GUIDE)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+        .with_instructions(WORKFLOW_GUIDE)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(self.router.list_all()))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.router.get(name).cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        match request.name.as_ref() {
+            "ask_assistant" => self.handle_task_tool(request, context, "ask_assistant", None),
+            "clarify" => self.handle_task_tool(request, context, "clarify", Some("/clarify")),
+            "ship" => self.handle_task_tool(request, context, "ship", Some("/ship")),
+            _ => {
+                self.router
+                    .call(ToolCallContext::new(self, request, context))
+                    .await
+            }
+        }
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.cancel_task(&request.task_id)
     }
 }
 
@@ -244,7 +418,13 @@ mod tests {
     }
 
     fn test_server(store: Store, harness_name: &str) -> AssistantServer {
-        AssistantServer::new(Arc::new(DummyHarness), Arc::from(harness_name), store)
+        AssistantServer::new(
+            Arc::new(DummyHarness),
+            Arc::from(harness_name),
+            store,
+            TasksConfig::default(),
+            600,
+        )
     }
 
     #[test]
@@ -380,12 +560,13 @@ mod tests {
     }
 
     #[test]
-    fn server_info_advertises_tools_and_workflow_guide() -> TestResult {
+    fn server_info_advertises_tools_tasks_and_workflow_guide() -> TestResult {
         use rmcp::ServerHandler;
 
         let server = test_server(Store::open_in_memory()?, "omp");
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
+        assert!(info.capabilities.supports_tasks());
         assert_eq!(info.instructions.as_deref(), Some(WORKFLOW_GUIDE));
         Ok(())
     }
