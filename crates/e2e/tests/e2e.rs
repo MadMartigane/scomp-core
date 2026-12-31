@@ -2041,16 +2041,7 @@ fn workspace_is_standalone_without_symlinks() {
         skills_dir.display()
     );
 
-    let expected_files = [
-        "AGENTS.md",
-        ".agents/skills/scomp-memory/SKILL.md",
-        ".agents/skills/execute/SKILL.md",
-        ".agents/skills/spec-it/SKILL.md",
-        ".agents/skills/code-review/SKILL.md",
-        ".agents/agents/coder.md",
-        ".agents/agents/planner.md",
-        ".agents/agents/reviewer.md",
-    ];
+    let expected_files = ["AGENTS.md", ".agents/skills/scomp-memory/SKILL.md"];
     for rel in expected_files {
         let path = workspace_dir.join(rel);
         let meta = std::fs::symlink_metadata(&path)

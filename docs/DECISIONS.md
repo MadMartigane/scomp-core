@@ -195,7 +195,7 @@ decision with Context / Decision / Consequences lines, in English.
   ```text
   workspace/
   ├── AGENTS.md              # tracked; documents directory roles
-  ├── .agents/               # tracked; migrated skills/ and agents/
+  ├── .agents/               # tracked; contains only skills/scomp-memory/
   ├── .gitignore             # tracked; ignores /projects/ /harnesses/ /memory/
   ├── projects/              # runtime, created by init
   ├── harnesses/
