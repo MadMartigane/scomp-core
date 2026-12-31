@@ -3,23 +3,15 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
 
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
-    ClientConfig, CreateTaskResult, ErrorCode, GetTaskParams, Implementation, ProtocolVersion,
-    TaskPayload, TaskStatus, Tool,
-};
+use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{
-    ClientHandler, ClientLifecycleMode, RoleClient, ServiceError, serve_client_with_lifecycle,
-};
+use rmcp::{RoleClient, ServiceExt};
 use scomp_core::config::{self, Config};
 use scomp_core::{Running, start_serve};
 use scomp_storage::Store;
@@ -28,27 +20,19 @@ use tempfile::TempDir;
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const FAKE_AGENT: &str = env!("CARGO_BIN_EXE_fake-acp-agent");
 const SCOMP_CORE: &str = env!("CARGO_BIN_EXE_scomp-core-e2e");
-const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"scomp-e2e-probe","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+const LIST_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
 
-/// The 8 MCP tools exposed by the merged assistant + memory routers, sorted by name and
+/// The 9 MCP tools exposed by the merged assistant + memory routers, sorted by name and
 /// paired with their verbatim descriptions. Shared contract pin for the stdio and HTTP
 /// `tools/list` tests.
-const EXPECTED_TOOLS: [(&str, &str); 8] = [
-    (
-        "ask_assistant",
-        "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.",
-    ),
-    (
-        "clarify",
-        "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it.",
-    ),
+const EXPECTED_TOOLS: [(&str, &str); 9] = [
     (
         "forget",
         "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.",
     ),
     (
         "guide",
-        "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory.",
+        "Return the global workflow guide for using these tools together, the live list of enabled task types for task_create, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory.",
     ),
     (
         "note",
@@ -63,8 +47,20 @@ const EXPECTED_TOOLS: [(&str, &str); 8] = [
         "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves.",
     ),
     (
-        "ship",
-        "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first.",
+        "task_cancel",
+        "Cancel an active async task created by task_create. Idempotent when the task is already completed, failed, or cancelled.",
+    ),
+    (
+        "task_create",
+        "Start an asynchronous assistant task for an enabled task kind from guide (such as ask, clarify, ship, or an operator-defined kind). Returns immediately with a task_id, initial status, and suggested poll_interval_ms; poll task_get until status is completed, failed, or cancelled. Pass the returned conversation_id to continue the same conversation.",
+    ),
+    (
+        "task_get",
+        "Retrieve the current status, progress message, timestamps, conversation_id, and final answer or error for an async task created by task_create.",
+    ),
+    (
+        "task_list",
+        "List active and recently retained terminal async tasks ordered newest first.",
     ),
 ];
 
@@ -90,24 +86,6 @@ impl TestEnv {
         fake_args: &[&str],
         allowed_origins: &[&str],
         admin_password_hash: Option<&str>,
-    ) -> Self {
-        Self::with_extra_toml(
-            turn_timeout_secs,
-            permission_default,
-            fake_args,
-            allowed_origins,
-            admin_password_hash,
-            "",
-        )
-    }
-
-    fn with_extra_toml(
-        turn_timeout_secs: u64,
-        permission_default: &str,
-        fake_args: &[&str],
-        allowed_origins: &[&str],
-        admin_password_hash: Option<&str>,
-        extra_toml: &str,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assistant")).unwrap();
@@ -135,7 +113,8 @@ allowed_origins = [{origins}]
 
 [admin]
 bind = "127.0.0.1:0"
-{password_line}{extra_toml}"#
+{password_line}
+"#
         );
         std::fs::write(dir.path().join("scomp.toml"), text).unwrap();
         let store = scomp_storage::Store::open(&dir.path().join("scomp.db")).unwrap();
@@ -183,224 +162,159 @@ bind = "127.0.0.1:0"
     }
 }
 
-#[derive(Clone, Default)]
-struct ProgressCounter {
-    count: Arc<AtomicUsize>,
-    messages: Arc<std::sync::Mutex<Vec<String>>>,
-}
+type Client = RunningService<RoleClient, ()>;
 
-impl ProgressCounter {
-    fn messages(&self) -> Vec<String> {
-        self.messages.lock().unwrap().clone()
-    }
-
-    fn record_status(&self, message: &str) {
-        self.count.fetch_add(1, Ordering::SeqCst);
-        self.messages.lock().unwrap().push(message.to_owned());
-    }
-}
-
-impl ClientHandler for ProgressCounter {
-    fn get_info(&self) -> ClientConfig {
-        ClientConfig::new(
-            ClientCapabilities::builder().enable_tasks().build(),
-            Implementation::new("scomp-e2e", env!("CARGO_PKG_VERSION")),
-        )
-        .with_protocol_version(ProtocolVersion::V_2026_07_28)
-    }
-}
-
-#[derive(Clone, Default)]
-struct PlainClient;
-
-impl ClientHandler for PlainClient {
-    fn get_info(&self) -> ClientConfig {
-        ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("scomp-e2e-plain", env!("CARGO_PKG_VERSION")),
-        )
-        .with_protocol_version(ProtocolVersion::V_2026_07_28)
-    }
-}
-
-type Client = RunningService<RoleClient, ProgressCounter>;
-
-async fn http_client(running: &Running, secret: &str, progress: &ProgressCounter) -> Client {
+async fn http_client(running: &Running, secret: &str) -> Client {
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", running.mcp_addr))
             .auth_header(secret),
     );
-    serve_client_with_lifecycle(
-        progress.clone(),
-        transport,
-        ClientLifecycleMode::Discover {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        },
-    )
-    .await
-    .unwrap()
+    ().serve(transport).await.unwrap()
 }
 
-async fn plain_http_client(
-    running: &Running,
-    secret: &str,
-) -> RunningService<RoleClient, PlainClient> {
-    let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", running.mcp_addr))
-            .auth_header(secret),
-    );
-    serve_client_with_lifecycle(
-        PlainClient,
-        transport,
-        ClientLifecycleMode::Discover {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        },
-    )
-    .await
-    .unwrap()
-}
-
-/// `CallToolRequestParams` for one of the ACP prompt tools (`ask_assistant`, `clarify`, `ship`),
-/// which share the `{question, conversation_id?}` input shape.
-fn acp_tool_params(
-    name: &'static str,
+fn task_create_params(
+    kind: &str,
     question: &str,
     conversation_id: Option<&str>,
 ) -> CallToolRequestParams {
-    let mut arguments = serde_json::json!({ "question": question });
+    let mut arguments = serde_json::json!({
+        "kind": kind,
+        "question": question,
+    });
     if let Some(id) = conversation_id {
         arguments["conversation_id"] = id.into();
     }
+    CallToolRequestParams::new("task_create")
+        .with_arguments(arguments.as_object().cloned().unwrap())
+}
+
+fn task_id_params(name: &'static str, task_id: &str) -> CallToolRequestParams {
+    let arguments = serde_json::json!({ "task_id": task_id });
     CallToolRequestParams::new(name).with_arguments(arguments.as_object().cloned().unwrap())
 }
 
-fn ask_params(question: &str, conversation_id: Option<&str>) -> CallToolRequestParams {
-    acp_tool_params("ask_assistant", question, conversation_id)
-}
-
-async fn start_ask(
-    client: &RunningService<RoleClient, impl ClientHandler>,
+async fn create_task(
+    client: &Client,
+    kind: &str,
     question: &str,
     conversation_id: Option<&str>,
-) -> (String, CreateTaskResult) {
-    let create = match client
-        .peer()
-        .call_tool_once(ask_params(question, conversation_id))
+) -> CallToolResult {
+    client
+        .call_tool(task_create_params(kind, question, conversation_id))
         .await
         .unwrap()
-    {
-        CallToolResponse::Task(create) => Some(create),
-        _ => None,
-    }
-    .unwrap();
-    (create.task.task_id.clone(), create)
 }
 
-async fn poll_task_to_terminal(
-    client: &RunningService<RoleClient, impl ClientHandler>,
-    task_id: &str,
-    poll_interval_ms: Option<u64>,
-    progress: Option<&ProgressCounter>,
-) -> rmcp::model::DetailedTask {
-    let interval = Duration::from_millis(poll_interval_ms.unwrap_or(50).clamp(10, 100));
-    let mut last_status: Option<String> = None;
-    loop {
-        let info = client
-            .peer()
-            .get_task(GetTaskParams::new(task_id.to_owned()))
-            .await
-            .unwrap();
-        if let Some(msg) = info.task.task.status_message.as_deref()
-            && !msg.is_empty()
-            && last_status.as_deref() != Some(msg)
-        {
-            last_status = Some(msg.to_owned());
-            if let Some(counter) = progress {
-                counter.record_status(msg);
-            }
-        }
-        if info.task.status().is_terminal() {
-            return info.task;
-        }
-        tokio::time::sleep(interval).await;
-    }
-}
-
-fn result_from_task(task: rmcp::model::DetailedTask) -> CallToolResult {
-    let result = match task.payload {
-        TaskPayload::Completed { result } => Some(result),
-        _ => None,
-    }
-    .unwrap();
-    serde_json::from_value(serde_json::Value::Object(result)).unwrap()
-}
-
-async fn finish_ask(
-    client: &RunningService<RoleClient, impl ClientHandler>,
-    task_id: &str,
-    poll_interval_ms: Option<u64>,
-) -> CallToolResult {
-    result_from_task(poll_task_to_terminal(client, task_id, poll_interval_ms, None).await)
-}
-
-async fn acp_call(
-    client: &RunningService<RoleClient, impl ClientHandler>,
-    name: &'static str,
-    question: &str,
-    conversation_id: Option<&str>,
-    progress: Option<&ProgressCounter>,
-) -> CallToolResult {
-    match client
-        .peer()
-        .call_tool_once(acp_tool_params(name, question, conversation_id))
+async fn get_task(client: &Client, task_id: &str) -> CallToolResult {
+    client
+        .call_tool(task_id_params("task_get", task_id))
         .await
         .unwrap()
-    {
-        CallToolResponse::Complete(result) => Some(result),
-        CallToolResponse::Task(create) => Some(result_from_task(
-            poll_task_to_terminal(
-                client,
-                &create.task.task_id,
-                create.task.poll_interval_ms,
-                progress,
-            )
-            .await,
-        )),
-        _ => None,
-    }
-    .unwrap()
 }
 
-async fn ask(
-    client: &RunningService<RoleClient, impl ClientHandler>,
-    question: &str,
-    conversation_id: Option<&str>,
-) -> CallToolResult {
-    acp_call(client, "ask_assistant", question, conversation_id, None).await
+async fn cancel_task(client: &Client, task_id: &str) -> CallToolResult {
+    client
+        .call_tool(task_id_params("task_cancel", task_id))
+        .await
+        .unwrap()
 }
 
-async fn ask_with_progress(
-    client: &RunningService<RoleClient, impl ClientHandler>,
-    progress: &ProgressCounter,
-    question: &str,
-    conversation_id: Option<&str>,
-) -> CallToolResult {
-    acp_call(
-        client,
-        "ask_assistant",
-        question,
-        conversation_id,
-        Some(progress),
-    )
-    .await
-}
-
-/// `(answer, conversation_id)` of a successful result.
-fn answer_of(result: &CallToolResult) -> (String, String) {
+async fn list_tasks(client: &Client) -> serde_json::Value {
+    let result = client
+        .call_tool(CallToolRequestParams::new("task_list"))
+        .await
+        .unwrap();
     assert_ne!(result.is_error, Some(true), "unexpected error: {result:?}");
-    let structured = result.structured_content.as_ref().unwrap();
-    let field = |name: &str| structured[name].as_str().unwrap().to_owned();
+    result.structured_content.unwrap()
+}
+
+fn structured_ok(result: &CallToolResult) -> &serde_json::Value {
+    assert_ne!(result.is_error, Some(true), "unexpected error: {result:?}");
+    result.structured_content.as_ref().unwrap()
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+/// Polls `task_get` until the task reaches a terminal status, collecting distinct
+/// `status_message` values observed along the way.
+async fn poll_task_to_terminal(
+    client: &Client,
+    task_id: &str,
+    poll_interval_ms: u64,
+) -> (serde_json::Value, Vec<String>) {
+    let step = Duration::from_millis(poll_interval_ms.clamp(15, 100));
+    let mut seen = Vec::new();
+    loop {
+        let res = get_task(client, task_id).await;
+        let body = structured_ok(&res).clone();
+        if let Some(msg) = body["status_message"].as_str()
+            && seen.last().map(String::as_str) != Some(msg)
+        {
+            seen.push(msg.to_owned());
+        }
+        let status = body["status"].as_str().unwrap_or("");
+        if is_terminal_status(status) {
+            return (body, seen);
+        }
+        tokio::time::sleep(step).await;
+    }
+}
+
+async fn run_task_to_completion(
+    client: &Client,
+    kind: &str,
+    question: &str,
+    conversation_id: Option<&str>,
+) -> (serde_json::Value, Vec<String>) {
+    let created = create_task(client, kind, question, conversation_id).await;
+    let body = structured_ok(&created);
+    let task_id = body["task_id"].as_str().unwrap().to_owned();
+    let poll_ms = body["poll_interval_ms"].as_u64().unwrap_or(50);
+    poll_task_to_terminal(client, &task_id, poll_ms).await
+}
+
+async fn wait_for_status_message(client: &Client, task_id: &str, target: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let res = get_task(client, task_id).await;
+        let body = structured_ok(&res);
+        if body["status_message"].as_str() == Some(target) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for status_message={target:?}, last={body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn ask(client: &Client, question: &str, conversation_id: Option<&str>) -> serde_json::Value {
+    run_task_to_completion(client, "ask", question, conversation_id)
+        .await
+        .0
+}
+
+/// `(answer, conversation_id)` of a completed task snapshot.
+fn answer_of(snapshot: &serde_json::Value) -> (String, String) {
+    assert_eq!(
+        snapshot["status"].as_str(),
+        Some("completed"),
+        "expected completed task, got: {snapshot}"
+    );
+    let field = |name: &str| snapshot[name].as_str().unwrap().to_owned();
     (field("answer"), field("conversation_id"))
+}
+
+fn task_error_of(snapshot: &serde_json::Value) -> String {
+    assert_eq!(
+        snapshot["status"].as_str(),
+        Some("failed"),
+        "expected failed task, got: {snapshot}"
+    );
+    snapshot["error"].as_str().unwrap().to_owned()
 }
 
 fn error_text(result: &CallToolResult) -> String {
@@ -422,12 +336,20 @@ fn session_id_of(answer: &str, resumed: bool) -> String {
     session.to_owned()
 }
 
-/// Asserts that `tools` lists exactly the 8 expected tools, sorted by name, each advertising
-/// its verbatim description from `EXPECTED_TOOLS`.
-fn assert_expected_tools(tools: &[Tool]) {
+/// Asserts that `tools` lists exactly the 9 expected tools, sorted by name, each advertising
+/// its verbatim description from `EXPECTED_TOOLS`, and that `task_create.inputSchema.properties.kind`
+/// has no static `enum` and lists the given enabled task type names in its description.
+fn assert_expected_tools(tools: &[Tool], enabled_kinds: &[&str]) {
     let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
     names.sort();
     assert_eq!(names, EXPECTED_TOOLS.map(|(name, _)| name));
+
+    for legacy in ["ask_assistant", "clarify", "ship"] {
+        assert!(
+            !names.iter().any(|n| n == legacy),
+            "legacy tool {legacy} must not be exposed"
+        );
+    }
 
     let descriptions: std::collections::BTreeMap<_, _> = tools
         .iter()
@@ -440,6 +362,40 @@ fn assert_expected_tools(tools: &[Tool]) {
             "tool {name} must advertise its verbatim description"
         );
     }
+
+    let task_create = tools.iter().find(|t| t.name == "task_create").unwrap();
+    let kind_schema = task_create
+        .input_schema
+        .get("properties")
+        .and_then(|p| p.get("kind"))
+        .and_then(serde_json::Value::as_object)
+        .unwrap();
+    assert!(
+        !kind_schema.contains_key("enum"),
+        "task_create.kind must not define a static JSON Schema enum: {kind_schema:?}"
+    );
+    let kind_desc = kind_schema
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap();
+    for kind in enabled_kinds {
+        assert!(
+            kind_desc.contains(kind),
+            "expected enabled kind {kind:?} in task_create.kind description: {kind_desc:?}"
+        );
+    }
+}
+
+fn assert_tools_only_capabilities(client: &Client) {
+    let info = client.peer_info().unwrap();
+    assert!(
+        info.capabilities.tools.is_some(),
+        "server must advertise tools capability"
+    );
+    assert!(
+        info.capabilities.extensions.is_none(),
+        "server must NOT advertise extensions such as SEP-2663 tasks"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -453,19 +409,12 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
                 command.env_remove(name);
             }
         }
-        let client = serve_client_with_lifecycle(
-            ProgressCounter::default(),
-            TokioChildProcess::new(command).unwrap(),
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            },
-        )
-        .await
-        .unwrap();
+        let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
+        assert_tools_only_capabilities(&client);
         let tools = client.list_all_tools().await.unwrap();
-        assert_expected_tools(&tools);
+        assert_expected_tools(&tools, &["ask", "clarify", "ship"]);
 
-        // Direct MCP memory procedures work without going through ask_assistant.
+        // Direct MCP memory procedures work synchronously without creating a task.
         let mut set_args = serde_json::Map::new();
         set_args.insert("key".to_owned(), serde_json::json!("prefs/lang"));
         set_args.insert("content".to_owned(), serde_json::json!("en"));
@@ -513,14 +462,15 @@ async fn stdio_lists_assistant_and_memory_tools_and_resumes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn http_lists_all_eight_tools_with_verbatim_descriptions() {
+async fn http_lists_all_nine_tools_with_verbatim_descriptions() {
     within(async {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
+        assert_tools_only_capabilities(&client);
         let tools = client.list_all_tools().await.unwrap();
-        assert_expected_tools(&tools);
+        assert_expected_tools(&tools, &["ask", "clarify", "ship"]);
         let _ = client.cancel().await;
         running.shutdown().await;
     })
@@ -563,15 +513,27 @@ async fn http_answers_with_progress() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let progress = ProgressCounter::default();
-        let client = http_client(&running, &secret, &progress).await;
-        let (answer, _) = answer_of(&ask_with_progress(&client, &progress, "hello", None).await);
-        assert_eq!(answer, "echo: hello");
-        let messages = progress.messages();
-        assert!(
-            messages.iter().any(|msg| msg == "writing answer"),
-            "expected ACP progress label in statusMessage updates, got {messages:?}"
-        );
+        let client = http_client(&running, &secret).await;
+
+        let created = create_task(&client, "ask", "slow-busy", None).await;
+        let created_body = structured_ok(&created);
+        let task_id = created_body["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(created_body["kind"], "ask");
+        assert_eq!(created_body["status"], "working");
+        assert!(created_body["poll_interval_ms"].as_u64().unwrap() >= 1);
+
+        wait_for_status_message(&client, &task_id, "writing answer").await;
+        let (release_ans, _) = answer_of(&ask(&client, "release-slow", None).await);
+        assert_eq!(release_ans, "released");
+
+        let (snapshot, _) = poll_task_to_terminal(&client, &task_id, 25).await;
+        let (answer, conv_id) = answer_of(&snapshot);
+        assert_eq!(answer, "slow-busy: done");
+        assert!(is_conversation_id(&conv_id));
+        assert_eq!(snapshot["status_message"], "completed");
+        assert!(snapshot["created_at"].as_str().is_some());
+        assert!(snapshot["updated_at"].as_str().is_some());
+
         let _ = client.cancel().await;
         running.shutdown().await;
     })
@@ -584,7 +546,7 @@ async fn http_guide_returns_workflow_context_hints_and_schema() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
 
         let tools = client.list_all_tools().await.unwrap();
         let guide_tool = tools.iter().find(|tool| tool.name == "guide").unwrap();
@@ -593,14 +555,19 @@ async fn http_guide_returns_workflow_context_hints_and_schema() {
             .get("properties")
             .and_then(serde_json::Value::as_object)
             .unwrap();
-        for field in ["workflow_guide", "user_context", "memory_hints"] {
+        for field in [
+            "workflow_guide",
+            "task_types",
+            "user_context",
+            "memory_hints",
+        ] {
             assert!(
                 properties.contains_key(field),
                 "guide output_schema missing {field}"
             );
         }
 
-        // Empty store: workflow_guide present, user_context omitted, memory_hints lists all 4 keys.
+        // Empty store: workflow_guide + task_types present, user_context omitted, memory_hints lists all 4 keys.
         let empty_res = client
             .call_tool(CallToolRequestParams::new("guide"))
             .await
@@ -609,6 +576,14 @@ async fn http_guide_returns_workflow_context_hints_and_schema() {
         let empty_body = empty_res.structured_content.unwrap();
         let empty_obj = empty_body.as_object().unwrap();
         assert!(!empty_obj["workflow_guide"].as_str().unwrap().is_empty());
+        assert!(empty_obj.get("task_id").is_none());
+        let task_type_names: Vec<_> = empty_obj["task_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tt| tt["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(task_type_names, ["ask", "clarify", "ship"]);
         assert!(empty_obj.get("user_context").is_none());
         let empty_hints = empty_obj["memory_hints"].as_str().unwrap();
         for key in [
@@ -671,7 +646,7 @@ async fn http_memory_tools_crud_and_validation() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
 
         let call_tool = |name: &'static str, args: serde_json::Value| {
             let params =
@@ -770,11 +745,11 @@ async fn conversation_resumes_in_same_process() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
         let (_, id) = answer_of(&ask(&client, "first", None).await);
         let (answer, _) = answer_of(&ask(&client, "history", Some(&id)).await);
         assert_eq!(answer, "history: first");
-        let unknown = error_text(&ask(&client, "history", Some("0000")).await);
+        let unknown = error_text(&create_task(&client, "ask", "history", Some("0000")).await);
         assert!(
             unknown.contains("unknown conversation_id: 0000"),
             "{unknown}"
@@ -791,33 +766,38 @@ async fn clarify_then_ship_resume_same_acp_session_with_slash_prefixes() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
 
         // (a) `clarify` starts a new conversation; the harness receives "/clarify <question>".
-        let (answer, id) =
-            answer_of(&acp_call(&client, "clarify", "frame the auth refactor", None, None).await);
+        let (answer, id) = answer_of(
+            &run_task_to_completion(&client, "clarify", "frame the auth refactor", None)
+                .await
+                .0,
+        );
         assert_eq!(answer, "echo: /clarify frame the auth refactor");
         assert!(is_conversation_id(&id), "bad id {id}");
 
         // (b) `ship` continues the same conversation; the harness receives "/ship <question>".
-        let (answer, ship_id) =
-            answer_of(&acp_call(&client, "ship", "implement it", Some(&id), None).await);
+        let (answer, ship_id) = answer_of(
+            &run_task_to_completion(&client, "ship", "implement it", Some(&id))
+                .await
+                .0,
+        );
         assert_eq!(answer, "echo: /ship implement it");
         assert_eq!(ship_id, id);
 
         // (c) "history" joins the turns recorded in the SAME ACP session, proving both
         // turns landed there and the exact slash prefixes reached the harness.
-        let (answer, _) =
-            answer_of(&acp_call(&client, "ask_assistant", "history", Some(&id), None).await);
+        let (answer, _) = answer_of(&ask(&client, "history", Some(&id)).await);
         assert_eq!(
             answer,
             "history: /clarify frame the auth refactor | /ship implement it"
         );
 
-        // (d) whitespace-only questions are refused by the new tools.
-        for name in ["clarify", "ship"] {
-            let err = error_text(&acp_call(&client, name, "   ", None, None).await);
-            assert!(err.contains("question must not be empty"), "{name}: {err}");
+        // (d) whitespace-only questions are refused synchronously by task_create.
+        for kind in ["ask", "clarify", "ship"] {
+            let err = error_text(&create_task(&client, kind, "   ", None).await);
+            assert!(err.contains("question must not be empty"), "{kind}: {err}");
         }
 
         let _ = client.cancel().await;
@@ -831,14 +811,14 @@ async fn restart_keeps_conversation(fake_args: &[&str]) {
     let (_, secret) = env.store().token_create("e2e").unwrap();
 
     let running = start_serve(env.config()).await.unwrap();
-    let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+    let client = http_client(&running, &secret).await;
     let (answer, id) = answer_of(&ask(&client, "session", None).await);
     let session = session_id_of(&answer, false);
     let _ = client.cancel().await;
     running.shutdown().await;
 
     let running = start_serve(env.config()).await.unwrap();
-    let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+    let client = http_client(&running, &secret).await;
     let (answer, _) = answer_of(&ask(&client, "session", Some(&id)).await);
     assert_eq!(session_id_of(&answer, true), session);
     let _ = client.cancel().await;
@@ -861,7 +841,7 @@ async fn harness_reads_and_writes_shared_memory() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
         let (answer, _) = answer_of(&ask(&client, "memory-roundtrip", None).await);
         assert_eq!(answer, "memory: fake-value");
         let entry = env
@@ -886,7 +866,7 @@ async fn permission_request_gets_default_answer() {
             let env = TestEnv::new(60, default, &[]);
             let running = start_serve(env.config()).await.unwrap();
             let (_, secret) = env.store().token_create("e2e").unwrap();
-            let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+            let client = http_client(&running, &secret).await;
             let (answer, _) = answer_of(&ask(&client, "permission", None).await);
             assert_eq!(answer, expected);
             let _ = client.cancel().await;
@@ -902,10 +882,11 @@ async fn turn_timeout_cancels_the_turn() {
         let env = TestEnv::new(1, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
         let (_, id) = answer_of(&ask(&client, "hello", None).await);
         let started = Instant::now();
-        let text = error_text(&ask(&client, "sleep", Some(&id)).await);
+        let snapshot = ask(&client, "sleep", Some(&id)).await;
+        let text = task_error_of(&snapshot);
         assert_eq!(text, "turn timed out after 1s and was cancelled");
         assert!(started.elapsed() < Duration::from_secs(10));
         let (answer, _) = answer_of(&ask(&client, "session", Some(&id)).await);
@@ -927,8 +908,7 @@ async fn post_mcp_status(
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", "2026-07-28")
-        .header("Mcp-Method", "tools/list")
+        .header("MCP-Protocol-Version", "2025-11-25")
         .body(LIST_BODY);
     if let Some(secret) = secret {
         request = request.header("Authorization", format!("Bearer {secret}"));
@@ -1006,7 +986,7 @@ async fn harness_lists_and_deletes_shared_memory() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
         let (answer, _) = answer_of(&ask(&client, "memory-lifecycle", None).await);
         assert_eq!(answer, "memory-lifecycle: ok");
         let store = env.store();
@@ -1198,48 +1178,47 @@ async fn empty_question_refusal_and_concurrent_busy_errors() {
         let env = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
-        let progress = ProgressCounter::default();
-        let client = http_client(&running, &secret, &progress).await;
+        let client = http_client(&running, &secret).await;
 
-        let empty_err = error_text(&ask(&client, "   ", None).await);
+        let empty_err = error_text(&create_task(&client, "ask", "   ", None).await);
         assert!(
             empty_err.contains("question must not be empty"),
             "{empty_err}"
         );
 
-        let refuse_err = error_text(&ask(&client, "refuse", None).await);
+        let empty_conv_err = error_text(&create_task(&client, "ask", "hello", Some("   ")).await);
+        assert!(
+            empty_conv_err.contains("conversation_id must not be empty"),
+            "{empty_conv_err}"
+        );
+
+        let refuse_err = task_error_of(&ask(&client, "refuse", None).await);
         assert!(
             refuse_err.contains("the harness refused to answer"),
             "{refuse_err}"
         );
 
         let (_, id) = answer_of(&ask(&client, "hello", None).await);
-        let (slow_task_id, slow_create) = start_ask(&client, "slow-busy", Some(&id)).await;
-        let slow_fut = finish_ask(&client, &slow_task_id, slow_create.task.poll_interval_ms);
-        let busy_fut = async {
-            loop {
-                let info = client
-                    .peer()
-                    .get_task(GetTaskParams::new(slow_task_id.clone()))
-                    .await
-                    .unwrap();
-                if info.task.task.status_message.as_deref() == Some("writing answer") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let busy_res = ask(&client, "hello", Some(&id)).await;
-            answer_of(&ask(&client, "release-slow", None).await);
-            busy_res
-        };
-        let (slow_res, busy_res) = tokio::join!(slow_fut, busy_fut);
-        let (slow_answer, _) = answer_of(&slow_res);
-        assert_eq!(slow_answer, "slow-busy: done");
-        let busy_err = error_text(&busy_res);
+        let slow_created = create_task(&client, "ask", "slow-busy", Some(&id)).await;
+        let slow_id = structured_ok(&slow_created)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        wait_for_status_message(&client, &slow_id, "writing answer").await;
+
+        let busy_snapshot = ask(&client, "hello", Some(&id)).await;
+        let busy_err = task_error_of(&busy_snapshot);
         assert!(
             busy_err.contains("a turn is already running in this conversation"),
             "{busy_err}"
         );
+
+        let (release_ans, _) = answer_of(&ask(&client, "release-slow", None).await);
+        assert_eq!(release_ans, "released");
+
+        let (slow_snapshot, _) = poll_task_to_terminal(&client, &slow_id, 25).await;
+        let (slow_answer, _) = answer_of(&slow_snapshot);
+        assert_eq!(slow_answer, "slow-busy: done");
 
         let _ = client.cancel().await;
         running.shutdown().await;
@@ -1349,7 +1328,7 @@ async fn admin_api_end_to_end_with_mcp() {
         let token_id = created.body["token"]["id"].as_i64().unwrap();
         let secret1 = created.body["secret"].as_str().unwrap().to_owned();
 
-        let client = http_client(&running, &secret1, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret1).await;
         let (hello_ans, _) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(hello_ans, "echo: hello");
         let (mem_ans, _) = answer_of(&ask(&client, "memory-roundtrip", None).await);
@@ -1502,7 +1481,7 @@ async fn harness_model_defaults_when_unset() {
         let env_default = TestEnv::new(60, "reject", &[]);
         let running = start_serve(env_default.config()).await.unwrap();
         let (_, secret) = env_default.store().token_create("e2e").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
         let (answer, _) = answer_of(&ask(&client, "model", None).await);
         assert_eq!(answer, "model: default-model");
         let _ = client.cancel().await;
@@ -1536,7 +1515,7 @@ async fn harness_model_is_read_from_sqlite() {
             .unwrap();
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = store.token_create("e2e-model").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
         let (answer, _) = answer_of(&ask(&client, "model", None).await);
         assert_eq!(answer, "model: configured-model");
         let _ = client.cancel().await;
@@ -1739,7 +1718,7 @@ async fn admin_conversation_history_replays_and_returns_501_when_unsupported() {
         let running = start_serve(env.config()).await.unwrap();
         let admin_base = format!("http://{}", running.admin_addr);
         let (_, secret) = env.store().token_create("e2e-history").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
 
         let (ans1, conv_id) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(ans1, "echo: hello");
@@ -1793,7 +1772,7 @@ async fn admin_conversation_history_replays_and_returns_501_when_unsupported() {
         let running = start_serve(env.config()).await.unwrap();
         let admin_base = format!("http://{}", running.admin_addr);
         let (_, secret) = env.store().token_create("e2e-no-load").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret).await;
 
         let (ans, conv_id) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(ans, "echo: hello");
@@ -1858,7 +1837,7 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
             env.store().token_create("e2e-mcp-history-revoked").unwrap();
         assert!(env.store().token_revoke(revoked_tok.id).unwrap());
 
-        let client = http_client(&running, &secret_valid, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret_valid).await;
         let (ans1, conv_id) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(ans1, "echo: hello");
         let (ans2, conv_id2) = answer_of(&ask(&client, "second", Some(&conv_id)).await);
@@ -1987,7 +1966,7 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
         let running = start_serve(env.config()).await.unwrap();
         let mcp_base = format!("http://{}", running.mcp_addr);
         let (_, secret_valid) = env.store().token_create("e2e-mcp-no-load").unwrap();
-        let client = http_client(&running, &secret_valid, &ProgressCounter::default()).await;
+        let client = http_client(&running, &secret_valid).await;
 
         let (ans, conv_id) = answer_of(&ask(&client, "hello", None).await);
         assert_eq!(ans, "echo: hello");
@@ -2015,6 +1994,372 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
             "unexpected 501 error body: {body}"
         );
 
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hot_task_type_lifecycle_updates_guide_and_tools_list() {
+    within(async {
+        let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
+        assert!(hash_out.status.success());
+        let hash = String::from_utf8(hash_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let running = start_serve(env.config()).await.unwrap();
+        let admin_base = format!("http://{}", running.admin_addr);
+        let http = reqwest::Client::new();
+        let (_, secret) = env.store().token_create("e2e-hot-catalog").unwrap();
+        let client = http_client(&running, &secret).await;
+
+        let login = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/login"),
+            None,
+            Some(serde_json::json!({ "password": "admin-pass" })),
+        )
+        .await;
+        assert_eq!(login.status, 204);
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Unknown kind rejected explicitly.
+        let unknown_err = error_text(&create_task(&client, "nonexistent", "hello", None).await);
+        assert!(
+            unknown_err.contains("unknown task kind: nonexistent"),
+            "{unknown_err}"
+        );
+
+        // Hot-create custom task type `review` -> `/review` via Admin API.
+        let created = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/task-types"),
+            Some(&cookie),
+            Some(serde_json::json!({
+                "name": "review",
+                "acp_command": "/review",
+                "description": "Review a patch thoroughly.",
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(created.status, 201);
+
+        // Immediately visible in `guide` and `tools/list` without restart.
+        let guide_res = client
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        let guide_names: Vec<_> = structured_ok(&guide_res)["task_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tt| tt["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(guide_names, ["ask", "clarify", "review", "ship"]);
+
+        let tools = client.list_all_tools().await.unwrap();
+        assert_expected_tools(&tools, &["ask", "clarify", "review", "ship"]);
+
+        // Executing `review` prepends `/review `.
+        let (answer, _) = answer_of(
+            &run_task_to_completion(&client, "review", "diff head", None)
+                .await
+                .0,
+        );
+        assert_eq!(answer, "echo: /review diff head");
+
+        // Disable `review` via Admin API; `task_create` rejects and `guide` omits it immediately.
+        let disabled = admin_call(
+            &http,
+            Method::POST,
+            &format!("{admin_base}/api/task-types/review/disable"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(disabled.status, 200);
+
+        let disabled_err = error_text(&create_task(&client, "review", "diff head", None).await);
+        assert!(
+            disabled_err.contains("task kind is disabled: review"),
+            "{disabled_err}"
+        );
+
+        let guide_after = client
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        let guide_names_after: Vec<_> = structured_ok(&guide_after)["task_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tt| tt["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(guide_names_after, ["ask", "clarify", "ship"]);
+
+        let tools_after = client.list_all_tools().await.unwrap();
+        let task_create_after = tools_after.iter().find(|t| t.name == "task_create").unwrap();
+        let kind_desc_after = task_create_after.input_schema["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !kind_desc_after.contains("review"),
+            "disabled kind review should not appear in task_create.kind description: {kind_desc_after}"
+        );
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_create_rejects_mismatched_harness() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        env.store()
+            .conversation_insert("other-conv", "other-harness", "sess-x")
+            .unwrap();
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e-mismatch").unwrap();
+        let client = http_client(&running, &secret).await;
+
+        let err = error_text(&create_task(&client, "ask", "hello", Some("other-conv")).await);
+        assert!(
+            err.contains("belongs to harness other-harness"),
+            "unexpected mismatch error: {err}"
+        );
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_cancel_stops_active_sleep_and_is_idempotent() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e-cancel").unwrap();
+        let client = http_client(&running, &secret).await;
+
+        let (_, conv_id) = answer_of(&ask(&client, "hello", None).await);
+
+        let created = create_task(&client, "ask", "sleep", Some(&conv_id)).await;
+        let task_id = structured_ok(&created)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Give the harness a brief window to dispatch the prompt to the fake agent before cancel.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let cancelled = cancel_task(&client, &task_id).await;
+        let cancel_body = structured_ok(&cancelled);
+        assert_eq!(cancel_body["task_id"], task_id);
+        assert_eq!(cancel_body["status"], "cancelled");
+
+        // Idempotent repeat cancel returns cancelled.
+        let repeat = cancel_task(&client, &task_id).await;
+        let repeat_body = structured_ok(&repeat);
+        assert_eq!(repeat_body["task_id"], task_id);
+        assert_eq!(repeat_body["status"], "cancelled");
+
+        let snapshot = get_task(&client, &task_id).await;
+        assert_eq!(structured_ok(&snapshot)["status"], "cancelled");
+
+        // Wait briefly for session/cancel to settle, then confirm fake agent saw cancelled=1.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (session_ans, _) = answer_of(&ask(&client, "session", Some(&conv_id)).await);
+        assert!(session_ans.ends_with("cancelled=1"), "{session_ans}");
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_client_http_sharing_list_get_and_cancel() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret_a) = env.store().token_create("client-a").unwrap();
+        let (_, secret_b) = env.store().token_create("client-b").unwrap();
+        let client_a = http_client(&running, &secret_a).await;
+        let client_b = http_client(&running, &secret_b).await;
+
+        // Client A runs a task; Client B discovers it in task_list and reads the answer.
+        let created = create_task(&client_a, "ask", "shared-hello", None).await;
+        let task_id = structured_ok(&created)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (snapshot_b, _) = poll_task_to_terminal(&client_b, &task_id, 25).await;
+        let (answer_b, _) = answer_of(&snapshot_b);
+        assert_eq!(answer_b, "echo: shared-hello");
+
+        let listed_b = list_tasks(&client_b).await;
+        assert!(
+            listed_b["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == task_id),
+            "expected client B to see client A's task in task_list: {listed_b}"
+        );
+
+        // Client A starts an active sleep task; Client B cancels it.
+        let active_created = create_task(&client_a, "ask", "sleep", None).await;
+        let active_id = structured_ok(&active_created)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cancel_b = cancel_task(&client_b, &active_id).await;
+        assert_eq!(structured_ok(&cancel_b)["status"], "cancelled");
+
+        let _ = client_a.cancel().await;
+        let _ = client_b.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_task_expires_after_custom_ttl() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        env.store()
+            .task_type_create(
+                "short",
+                &scomp_storage::TaskTypeInput {
+                    acp_command: None,
+                    description: "Short TTL task.".to_owned(),
+                    ttl_secs: Some(1),
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e-ttl").unwrap();
+        let client = http_client(&running, &secret).await;
+
+        let (snapshot, _) = run_task_to_completion(&client, "short", "quick", None).await;
+        let task_id = snapshot["task_id"].as_str().unwrap().to_owned();
+        let (answer, _) = answer_of(&snapshot);
+        assert_eq!(answer, "echo: quick");
+
+        // Immediately visible in both task_get and task_list.
+        assert_eq!(
+            structured_ok(&get_task(&client, &task_id).await)["status"],
+            "completed"
+        );
+        let list_before = list_tasks(&client).await;
+        assert!(
+            list_before["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == task_id)
+        );
+
+        // After TTL expires, lazy GC removes it from both task_get and task_list.
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        let expired_err = error_text(&get_task(&client, &task_id).await);
+        assert!(
+            expired_err.contains("unknown task_id"),
+            "expected unknown task_id after TTL expiry, got: {expired_err}"
+        );
+        let list_after = list_tasks(&client).await;
+        assert!(
+            !list_after["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == task_id)
+        );
+
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_drops_in_memory_tasks_but_keeps_task_types_and_conversations() {
+    within(async {
+        let env = TestEnv::new(60, "reject", &[]);
+        env.store()
+            .task_type_create(
+                "review",
+                &scomp_storage::TaskTypeInput {
+                    acp_command: Some("/review".to_owned()),
+                    description: "Review code changes.".to_owned(),
+                    ttl_secs: None,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let (_, secret) = env.store().token_create("e2e-restart").unwrap();
+
+        let running = start_serve(env.config()).await.unwrap();
+        let client = http_client(&running, &secret).await;
+        let (snapshot, _) = run_task_to_completion(&client, "review", "initial", None).await;
+        let pre_restart_task_id = snapshot["task_id"].as_str().unwrap().to_owned();
+        let (ans, conv_id) = answer_of(&snapshot);
+        assert_eq!(ans, "echo: /review initial");
+        let (session_ans, _) = answer_of(&ask(&client, "session", Some(&conv_id)).await);
+        let session = session_id_of(&session_ans, false);
+        let _ = client.cancel().await;
+        running.shutdown().await;
+
+        let running = start_serve(env.config()).await.unwrap();
+        let client = http_client(&running, &secret).await;
+
+        // Pre-restart in-memory task instance is gone.
+        let missing_err = error_text(&get_task(&client, &pre_restart_task_id).await);
+        assert!(
+            missing_err.contains("unknown task_id"),
+            "expected unknown task_id after restart, got: {missing_err}"
+        );
+        let listed = list_tasks(&client).await;
+        assert!(
+            listed["tasks"].as_array().unwrap().is_empty(),
+            "expected empty task_list after restart, got: {listed}"
+        );
+
+        // SQLite custom task type `review` survives restart and is live in `guide`.
+        let guide = client
+            .call_tool(CallToolRequestParams::new("guide"))
+            .await
+            .unwrap();
+        let names: Vec<_> = structured_ok(&guide)["task_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tt| tt["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["ask", "clarify", "review", "ship"]);
+
+        // Conversation resumes the ACP session across restart.
+        let (resumed_ans, _) = answer_of(&ask(&client, "session", Some(&conv_id)).await);
+        assert_eq!(session_id_of(&resumed_ans, true), session);
+
+        let _ = client.cancel().await;
         running.shutdown().await;
     })
     .await;
@@ -2061,312 +2406,4 @@ fn workspace_is_standalone_without_symlinks() {
             path.display()
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn http_cross_client_task_share_poll_and_cancel() {
-    within(async {
-        let env = TestEnv::new(60, "reject", &[]);
-        let running = start_serve(env.config()).await.unwrap();
-        let (_, token_a) = env.store().token_create("client-a").unwrap();
-        let (_, token_b) = env.store().token_create("client-b").unwrap();
-        let client_a = http_client(&running, &token_a, &ProgressCounter::default()).await;
-        let client_b = http_client(&running, &token_b, &ProgressCounter::default()).await;
-
-        // Client A starts a long-running task; status is immediately Working.
-        let (task_id, create) = start_ask(&client_a, "slow-busy", None).await;
-        assert_eq!(create.task.status, TaskStatus::Working);
-
-        // Client B polls the same task and observes Working with statusMessage "writing answer".
-        loop {
-            let info = client_b
-                .peer()
-                .get_task(GetTaskParams::new(task_id.clone()))
-                .await
-                .unwrap();
-            assert_eq!(info.task.status(), TaskStatus::Working);
-            if info.task.task.status_message.as_deref() == Some("writing answer") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        // Client B releases slow-busy and polls Client A's task to Completed.
-        answer_of(&ask(&client_b, "release-slow", None).await);
-        let completed =
-            poll_task_to_terminal(&client_b, &task_id, create.task.poll_interval_ms, None).await;
-        assert_eq!(completed.status(), TaskStatus::Completed);
-        let (answer, conv_id) = answer_of(&result_from_task(completed));
-        assert_eq!(answer, "slow-busy: done");
-        assert!(is_conversation_id(&conv_id), "bad id {conv_id}");
-
-        // Client A starts a sleeping turn; confirm it holds the conversation turn lock before
-        // Client B cancels it so TurnGuard is registered and fake-acp-agent records cancelled=1.
-        let (sleep_task_id, sleep_create) = start_ask(&client_a, "sleep", Some(&conv_id)).await;
-        loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let probe = ask(&client_b, "hello", Some(&conv_id)).await;
-            if probe.is_error == Some(true)
-                && error_text(&probe).contains("a turn is already running in this conversation")
-            {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        client_b
-            .peer()
-            .cancel_task(CancelTaskParams::new(sleep_task_id.clone()))
-            .await
-            .unwrap();
-        let cancelled = poll_task_to_terminal(
-            &client_a,
-            &sleep_task_id,
-            sleep_create.task.poll_interval_ms,
-            None,
-        )
-        .await;
-        assert_eq!(cancelled.status(), TaskStatus::Cancelled);
-
-        // Subsequent turn on the same conversation confirms ACP session recorded cancelled=1.
-        let (session_answer, _) = answer_of(&ask(&client_a, "session", Some(&conv_id)).await);
-        assert!(
-            session_answer.ends_with("cancelled=1"),
-            "unexpected session state: {session_answer}"
-        );
-
-        let _ = client_a.cancel().await;
-        let _ = client_b.cancel().await;
-        running.shutdown().await;
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn client_without_tasks_extension_is_explicitly_rejected() {
-    within(async {
-        let env = TestEnv::new(60, "reject", &[]);
-        let running = start_serve(env.config()).await.unwrap();
-        let (_, secret) = env.store().token_create("plain").unwrap();
-        let plain = plain_http_client(&running, &secret).await;
-
-        // Task-backed tools must explicitly fail with -32021 (no silent synchronous fallback).
-        for tool in ["ask_assistant", "clarify", "ship"] {
-            let err = plain
-                .peer()
-                .call_tool_once(acp_tool_params(tool, "hello", None))
-                .await
-                .unwrap_err();
-            match err {
-                ServiceError::McpError(mcp_err) => {
-                    assert_eq!(
-                        mcp_err.code,
-                        ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
-                        "expected -32021 for {tool}, got {mcp_err:?}"
-                    );
-                }
-                other => panic!("expected McpError for {tool}, got {other:?}"),
-            }
-        }
-
-        // tasks/get must also fail with -32021 for a client lacking io.modelcontextprotocol/tasks.
-        let task_err = plain
-            .peer()
-            .get_task(GetTaskParams::new("missing-task"))
-            .await
-            .unwrap_err();
-        match task_err {
-            ServiceError::McpError(mcp_err) => {
-                assert_eq!(
-                    mcp_err.code,
-                    ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
-                    "expected -32021 for tasks/get, got {mcp_err:?}"
-                );
-            }
-            other => panic!("expected McpError for tasks/get, got {other:?}"),
-        }
-
-        // Synchronous tools continue to succeed for the plain client.
-        let guide = plain
-            .call_tool(CallToolRequestParams::new("guide"))
-            .await
-            .unwrap();
-        assert_ne!(guide.is_error, Some(true));
-
-        let note = plain
-            .call_tool(
-                CallToolRequestParams::new("note").with_arguments(
-                    serde_json::json!({ "key": "plain/k", "content": "v" })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-        assert_ne!(note.is_error, Some(true));
-
-        let recall = plain
-            .call_tool(
-                CallToolRequestParams::new("recall").with_arguments(
-                    serde_json::json!({ "key": "plain/k" })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-        assert_eq!(recall.structured_content.unwrap()["content"], "v");
-
-        let search = plain
-            .call_tool(CallToolRequestParams::new("search"))
-            .await
-            .unwrap();
-        assert_eq!(
-            search.structured_content.unwrap()["entries"][0]["key"],
-            "plain/k"
-        );
-
-        let forget = plain
-            .call_tool(
-                CallToolRequestParams::new("forget").with_arguments(
-                    serde_json::json!({ "key": "plain/k" })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-        assert_eq!(forget.structured_content.unwrap()["deleted"], true);
-
-        let _ = plain.cancel().await;
-        running.shutdown().await;
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn task_ttl_matches_config_and_expires_overdue_and_terminal_tasks() {
-    within(async {
-        // Default config: turn_timeout_secs = 600 + default retention_margin_secs = 300 => 900_000 ms.
-        let default_env = TestEnv::new(600, "reject", &[]);
-        let running = start_serve(default_env.config()).await.unwrap();
-        let (_, secret) = default_env.store().token_create("ttl-default").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
-        let (default_task_id, default_create) = start_ask(&client, "hello", None).await;
-        assert_eq!(default_create.task.ttl_ms, Some(900_000));
-        let _ = finish_ask(
-            &client,
-            &default_task_id,
-            default_create.task.poll_interval_ms,
-        )
-        .await;
-        let _ = client.cancel().await;
-        running.shutdown().await;
-
-        // Per-tool override: ask_assistant_ttl_secs = 1 while turn_timeout_secs = 10.
-        let env = TestEnv::with_extra_toml(
-            10,
-            "reject",
-            &[],
-            &[],
-            None,
-            "\n[tasks]\nask_assistant_ttl_secs = 1\n",
-        );
-        let running = start_serve(env.config()).await.unwrap();
-        let (_, secret) = env.store().token_create("ttl-override").unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
-
-        let (task_id, create) = start_ask(&client, "sleep", None).await;
-        assert_eq!(create.task.ttl_ms, Some(1_000));
-
-        // Wait past the 1s TTL so opportunistic sweep marks the overdue task Failed.
-        tokio::time::sleep(Duration::from_millis(1_150)).await;
-        let failed = client
-            .peer()
-            .get_task(GetTaskParams::new(task_id.clone()))
-            .await
-            .unwrap();
-        assert_eq!(failed.task.status(), TaskStatus::Failed);
-        let failed_msg = match &failed.task.payload {
-            TaskPayload::Failed { error } => error
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            other => panic!("expected Failed payload, got {other:?}"),
-        };
-        assert!(
-            failed_msg.contains("TTL elapsed"),
-            "expected 'TTL elapsed' in failure message, got: {failed_msg}"
-        );
-
-        // Wait past the additional 1s terminal retention window; task must be evicted (-32602).
-        tokio::time::sleep(Duration::from_millis(1_150)).await;
-        let evicted = client
-            .peer()
-            .get_task(GetTaskParams::new(task_id))
-            .await
-            .unwrap_err();
-        match evicted {
-            ServiceError::McpError(mcp_err) => {
-                assert_eq!(mcp_err.code, ErrorCode::INVALID_PARAMS);
-            }
-            other => panic!("expected INVALID_PARAMS after eviction, got {other:?}"),
-        }
-
-        let _ = client.cancel().await;
-        running.shutdown().await;
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn restart_loses_in_memory_tasks_but_keeps_conversation_continuity() {
-    within(async {
-        let env = TestEnv::new(60, "reject", &[]);
-        let (_, secret) = env.store().token_create("restart").unwrap();
-
-        let running = start_serve(env.config()).await.unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
-        let (old_task_id, create) = start_ask(&client, "session", None).await;
-        let done =
-            poll_task_to_terminal(&client, &old_task_id, create.task.poll_interval_ms, None).await;
-        assert_eq!(done.status(), TaskStatus::Completed);
-        let (answer, conv_id) = answer_of(&result_from_task(done));
-        let session = session_id_of(&answer, false);
-
-        let check = client
-            .peer()
-            .get_task(GetTaskParams::new(old_task_id.clone()))
-            .await
-            .unwrap();
-        assert_eq!(check.task.status(), TaskStatus::Completed);
-
-        let _ = client.cancel().await;
-        running.shutdown().await;
-
-        // After restart, the in-memory task is gone (-32602), while SQLite conversation routing survives.
-        let running = start_serve(env.config()).await.unwrap();
-        let client = http_client(&running, &secret, &ProgressCounter::default()).await;
-        let err = client
-            .peer()
-            .get_task(GetTaskParams::new(old_task_id))
-            .await
-            .unwrap_err();
-        match err {
-            ServiceError::McpError(mcp_err) => {
-                assert_eq!(mcp_err.code, ErrorCode::INVALID_PARAMS);
-            }
-            other => panic!("expected INVALID_PARAMS after restart, got {other:?}"),
-        }
-
-        let (resumed_answer, _) = answer_of(&ask(&client, "session", Some(&conv_id)).await);
-        assert_eq!(session_id_of(&resumed_answer, true), session);
-
-        let _ = client.cancel().await;
-        running.shutdown().await;
-    })
-    .await;
 }

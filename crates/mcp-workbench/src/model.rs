@@ -103,7 +103,7 @@ impl ProgressCategory {
     }
 }
 
-/// Single progress event captured from task `statusMessage` polling (or `notifications/progress`).
+/// Single `notifications/progress` event captured by the MCP client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProgressEvent {
     pub request_id: String,
@@ -330,7 +330,7 @@ impl ScenarioId {
         match self {
             Self::ToolsContract => "MCP tools/list contract",
             Self::HttpAuth => "HTTP Bearer token, Origin, and Host validation",
-            Self::AskProgress => "ask_assistant and task statusMessage progress",
+            Self::AskProgress => "task_create/task_get and status_message progress",
             Self::ConversationResume => "Multi-turn conversation_id resume",
             Self::RestartResume => "Conversation resume across server restart",
             Self::ConcurrentBusy => "Concurrent turn Busy error and release",

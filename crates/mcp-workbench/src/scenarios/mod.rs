@@ -23,7 +23,7 @@ pub(super) const BUSY_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Canonical sorted list of MCP tools advertised by `scomp-core`, derived from
 /// [`EXPECTED_MCP_TOOL_DESCRIPTIONS`].
-pub const EXPECTED_MCP_TOOLS: [&str; 8] = {
+pub const EXPECTED_MCP_TOOLS: [&str; 9] = {
     let mut names = [""; EXPECTED_MCP_TOOL_DESCRIPTIONS.len()];
     let mut i = 0;
     while i < EXPECTED_MCP_TOOL_DESCRIPTIONS.len() {
@@ -36,22 +36,14 @@ pub const EXPECTED_MCP_TOOLS: [&str; 8] = {
 /// Verbatim `tools/list` descriptions advertised by `scomp-core`, paired with the sorted tool
 /// names from [`EXPECTED_MCP_TOOLS`]. Mirrors `crates/server-core/src/mcp/assistant.rs` and
 /// `crates/server-core/src/mcp/memory.rs`.
-pub const EXPECTED_MCP_TOOL_DESCRIPTIONS: [(&str, &str); 8] = [
-    (
-        "ask_assistant",
-        "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation.",
-    ),
-    (
-        "clarify",
-        "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it.",
-    ),
+pub const EXPECTED_MCP_TOOL_DESCRIPTIONS: [(&str, &str); 9] = [
     (
         "forget",
         "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context.",
     ),
     (
         "guide",
-        "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory.",
+        "Return the global workflow guide for using these tools together, the live list of enabled task types for task_create, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory.",
     ),
     (
         "note",
@@ -66,8 +58,20 @@ pub const EXPECTED_MCP_TOOL_DESCRIPTIONS: [(&str, &str); 8] = [
         "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves.",
     ),
     (
-        "ship",
-        "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first.",
+        "task_cancel",
+        "Cancel an active async task created by task_create. Idempotent when the task is already completed, failed, or cancelled.",
+    ),
+    (
+        "task_create",
+        "Start an asynchronous assistant task for an enabled task kind from guide (such as ask, clarify, ship, or an operator-defined kind). Returns immediately with a task_id, initial status, and suggested poll_interval_ms; poll task_get until status is completed, failed, or cancelled. Pass the returned conversation_id to continue the same conversation.",
+    ),
+    (
+        "task_get",
+        "Retrieve the current status, progress message, timestamps, conversation_id, and final answer or error for an async task created by task_create.",
+    ),
+    (
+        "task_list",
+        "List active and recently retained terminal async tasks ordered newest first.",
     ),
 ];
 
@@ -375,7 +379,7 @@ mod tests {
             ScenarioId::ToolsContract,
             Instant::now(),
             "tools/list ok".to_owned(),
-            vec![step("Verify tools/list", true, "[\"ask_assistant\"]")],
+            vec![step("Verify tools/list", true, "[\"task_create\"]")],
         );
         assert!(pass.passed);
         assert!(format_report_line(&pass).starts_with("[PASS] tools-contract"));

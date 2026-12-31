@@ -7,7 +7,7 @@ use super::{
     ScenarioOutcome, ask_turn, is_conversation_id, sorted_tool_names, step, with_http_target,
     with_sandbox,
 };
-use crate::mcp_client::{McpEndpoint, list_tools, probe_http_auth};
+use crate::mcp_client::{McpEndpoint, ProgressRelay, connect, probe_http_auth};
 use crate::model::{
     AuthProbeRequest, AuthProbeResponse, SandboxOptions, ScenarioStep, TargetMode, WorkbenchError,
     WorkbenchEvent,
@@ -23,13 +23,21 @@ pub(super) async fn run_tools_contract(ctx: &ScenarioContext) -> ScenarioOutcome
 
 async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> ScenarioOutcome {
     let endpoint = McpEndpoint::http(mcp_url, bearer_token);
-    let tools = list_tools(&endpoint).await?;
-    let names = sorted_tool_names(tools.iter().map(|t| t.name.as_str()));
+    let relay = ProgressRelay::new("scenario-tools-contract", None);
+    let client = connect(&endpoint, relay).await?;
+    let result = client
+        .list_all_tools()
+        .await
+        .map_err(|err| WorkbenchError::Mcp(format!("tools/list failed: {err}")));
+    let _ = client.cancel().await;
+    let tools = result?;
+
+    let names = sorted_tool_names(tools.iter().map(|t| t.name.as_ref()));
     let mut advertised: Vec<(&str, &str)> = tools
         .iter()
         .map(|tool| {
             (
-                tool.name.as_str(),
+                tool.name.as_ref(),
                 tool.description.as_deref().unwrap_or_default(),
             )
         })
@@ -38,6 +46,32 @@ async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> Scenari
 
     let names_ok = names == EXPECTED_MCP_TOOLS;
     let descriptions_ok = advertised.as_slice() == EXPECTED_MCP_TOOL_DESCRIPTIONS;
+    let kind_schema_detail = tools
+        .iter()
+        .find(|t| t.name.as_ref() == "task_create")
+        .and_then(|t| t.input_schema.get("properties"))
+        .and_then(|p| p.get("kind"))
+        .and_then(serde_json::Value::as_object);
+    let (kind_ok, kind_msg) = match kind_schema_detail {
+        Some(kind) => {
+            let has_enum = kind.contains_key("enum");
+            let desc = kind
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let lists_defaults =
+                desc.contains("ask") && desc.contains("clarify") && desc.contains("ship");
+            (
+                !has_enum && lists_defaults,
+                format!("has_enum={has_enum}, description=\"{desc}\""),
+            )
+        }
+        None => (
+            false,
+            "task_create.inputSchema.properties.kind missing".to_owned(),
+        ),
+    };
+
     let (_passed, summary) =
         contract_summary(names_ok, descriptions_ok, &names, advertised.as_slice());
 
@@ -48,6 +82,11 @@ async fn verify_tools_list(mcp_url: &str, bearer_token: Option<&str>) -> Scenari
             "Verify verbatim tool descriptions",
             descriptions_ok,
             format!("advertised descriptions: {advertised:?}"),
+        ),
+        step(
+            "Verify task_create.kind schema (no enum, lists enabled kinds)",
+            kind_ok,
+            kind_msg,
         ),
     ];
     Ok((summary, steps))
@@ -175,7 +214,7 @@ async fn verify_ask_progress(
         resp.ok && !answer.trim().is_empty()
     };
     steps.push(step(
-        "ask_assistant answer",
+        "task_create/task_get answer",
         answer_ok,
         if resp.ok {
             format!("answer=\"{answer}\"")
@@ -194,12 +233,9 @@ async fn verify_ask_progress(
 
     let progress_ok = !resp.progress.is_empty();
     steps.push(step(
-        "Task statusMessage progress",
+        "Task status_message progress events",
         progress_ok,
-        format!(
-            "received {} statusMessage progress event(s)",
-            resp.progress.len()
-        ),
+        format!("received {} progress event(s)", resp.progress.len()),
     ));
 
     let all_ok = steps.iter().all(|s| s.passed);
@@ -210,7 +246,7 @@ async fn verify_ask_progress(
             resp.duration_ms
         )
     } else {
-        "ask_assistant or progress assertions failed".to_owned()
+        "task_create/task_get or progress assertions failed".to_owned()
     };
     Ok((summary, steps))
 }
@@ -231,19 +267,19 @@ mod tests {
         assert!(summary.contains("returned exact contract"));
 
         let mut advertised = EXPECTED_MCP_TOOL_DESCRIPTIONS;
-        advertised[1].1 = "drifted clarify description";
-        advertised[7].1 = "drifted ship description";
+        advertised[5].1 = "drifted task_cancel description";
+        advertised[6].1 = "drifted task_create description";
         let (passed, summary) =
             contract_summary(true, false, &EXPECTED_MCP_TOOLS, advertised.as_slice());
         assert!(!passed);
         assert_eq!(
             summary,
             format!(
-                "tools/list matched {EXPECTED_MCP_TOOLS:?} but description(s) mismatched for: [\"clarify\", \"ship\"]"
+                "tools/list matched {EXPECTED_MCP_TOOLS:?} but description(s) mismatched for: [\"task_cancel\", \"task_create\"]"
             )
         );
 
-        let wrong_names = ["ask_assistant"];
+        let wrong_names = ["task_create"];
         let (passed, summary) = contract_summary(false, false, &wrong_names, &[]);
         assert!(!passed);
         assert_eq!(

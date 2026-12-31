@@ -27,7 +27,7 @@ Usage: scomp-mcp-workbench <command> [options]
 
 Commands:
   serve       Start the dev MCP Client Simulator web UI
-  ask         Send a single ask_assistant turn over HTTP or stdio
+  ask         Send a single async task (kind=ask) over HTTP or stdio
   verify      Run automated MCP end-to-end verification scenarios
   probe-auth  Probe HTTP Bearer token, Origin, and Host enforcement
 
@@ -47,7 +47,7 @@ Ask options:
   --config <path>          Path to scomp.toml
   --conversation-id <id>   Resume an existing conversation ID
   --timeout <secs>         Turn timeout in seconds
-  <question>               Question to send to ask_assistant
+  <question>               Question to send via task_create (kind=ask)
 
 Verify options:
   [all|<scenario-id>]      Scenario to run (default: all)
@@ -178,7 +178,7 @@ async fn run_ask(args: AskArgs) -> Result<ExitCode, WorkbenchError> {
     if !resp.ok {
         let err_msg = resp
             .error
-            .unwrap_or_else(|| "ask_assistant returned an error".to_owned());
+            .unwrap_or_else(|| "task returned an error".to_owned());
         return Err(WorkbenchError::Mcp(err_msg));
     }
 

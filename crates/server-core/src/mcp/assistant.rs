@@ -1,39 +1,28 @@
-//! Public MCP server: `ask_assistant`, `clarify`, `guide`, and `ship`, plus direct shared-memory system procedures.
+//! Public MCP server: `guide` and async task tools (`task_create`, `task_get`, `task_cancel`,
+//! `task_list`), plus direct shared-memory system procedures.
 
 use std::sync::Arc;
 
-use rmcp::ErrorData as McpError;
-use rmcp::handler::server::tool::{ToolCallContext, ToolRouter, parse_json_object};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
-    ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, ServerCapabilities, ServerConfig,
-    UpdateTaskParams,
-};
-use rmcp::service::RequestContext;
-use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
-use rmcp::{RoleServer, schemars, tool, tool_handler, tool_router};
+use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::{schemars, tool, tool_handler, tool_router};
 use scomp_acp_bridge::{Harness, Turn};
-use scomp_storage::{Store, StoreError, random_hex};
+use scomp_storage::{Store, StoreError, TaskTypeRecord, random_hex};
 use serde::{Deserialize, Serialize};
 
-use crate::config::TasksConfig;
 use crate::mcp::memory::build_context_snapshot;
+use crate::mcp::tasks::{TaskCancelled, TaskCreated, TaskRegistry, TaskSnapshot, TaskSummary};
 
 const CONVERSATION_ID_BYTES: usize = 16;
-const TASK_POLL_INTERVAL_MS: u64 = 250;
 
-const WORKFLOW_GUIDE: &str = "Start a session by calling guide (or search/recall) to load the global workflow, user context, and canonical memory keys. Memory convention: use lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*) and call search before creating a key with note; use forget to remove stale entries. Tool routing: use ask_assistant for technical questions, code inspection, debugging, or operations; use clarify to frame a new feature, refactor, or bug fix before editing code and stop for user validation; use ship only after explicit user validation or go-ahead, passing the clarify conversation_id when available. Do not interrogate the user just to fill missing memory keys.";
+const WORKFLOW_GUIDE: &str = "Start a session by calling guide (or search/recall) to load the global workflow, available task types, user context, and canonical memory keys. Memory convention: use lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*) and call search before creating a key with note; use forget to remove stale entries. Async task workflow: call task_create with an enabled kind from guide (e.g. ask, clarify, ship, or operator-defined kinds), question, and optional conversation_id; poll task_get with task_id until status is completed, failed, or cancelled; call task_cancel to stop an active task; call task_list to discover active or retained tasks. Memory tools (recall, note, search, forget) execute synchronously. Do not interrogate the user just to fill missing memory keys.";
 
 #[derive(Clone)]
 pub(crate) struct AssistantServer {
     harness: Arc<dyn Harness>,
     harness_name: Arc<str>,
     store: Store,
-    router: ToolRouter<Self>,
-    tasks: TaskManager,
-    tasks_config: TasksConfig,
-    effective_turn_timeout_secs: u64,
+    tasks: TaskRegistry,
 }
 
 impl AsRef<Store> for AssistantServer {
@@ -44,25 +33,42 @@ impl AsRef<Store> for AssistantServer {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct AskAssistantInput {
-    /// The request text sent to the harness as one text block; `clarify`/`ship` prepend their slash command before forwarding.
+struct TaskCreateInput {
+    /// Enabled task type name from `guide` (for example `ask`, `clarify`, `ship`, or an operator-defined kind).
+    kind: String,
+    /// The request text sent to the harness as one text block; slash-command task types prepend their command before forwarding.
     question: String,
     /// Conversation to continue; omit to start a new one.
     #[serde(default)]
     conversation_id: Option<String>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct TaskIdInput {
+    /// Opaque task identifier returned by `task_create`.
+    task_id: String,
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-struct AskAssistantOutput {
-    answer: String,
-    conversation_id: String,
+struct TaskListOutput {
+    tasks: Vec<TaskSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct GuideTaskType {
+    name: String,
+    description: String,
+    usage: String,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct GuideOutput {
     workflow_guide: &'static str,
+    task_types: Vec<GuideTaskType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,14 +79,47 @@ fn storage_error(error: StoreError) -> String {
     format!("storage error: {error}")
 }
 
-/// Builds the exact prompt text sent to the harness as a single text block: `ask_assistant`
-/// forwards the question unchanged, while `clarify`/`ship` prepend their slash command followed
-/// by one ASCII space, with the question kept verbatim.
-fn dispatch_prompt(slash_command: Option<&str>, question: &str) -> String {
-    match slash_command {
+/// Builds the exact prompt text sent to the harness as a single text block: task types with no
+/// slash command forward the question unchanged, while slash-command task types prepend their
+/// command followed by one ASCII space, keeping the question verbatim.
+fn dispatch_prompt(acp_command: Option<&str>, question: &str) -> String {
+    match acp_command {
         Some(cmd) => format!("{cmd} {question}"),
         None => question.to_owned(),
     }
+}
+
+fn kind_description(enabled: &[TaskTypeRecord]) -> String {
+    if enabled.is_empty() {
+        return "Enabled task type name from `guide`. No task types are currently enabled."
+            .to_owned();
+    }
+    let names: Vec<&str> = enabled.iter().map(|t| t.name.as_str()).collect();
+    format!(
+        "Enabled task type name from `guide`. Currently enabled: {}.",
+        names.join(", ")
+    )
+}
+
+fn enrich_task_create_tool(tool: &mut rmcp::model::Tool, enabled: &[TaskTypeRecord]) {
+    if tool.name.as_ref() != "task_create" {
+        return;
+    }
+    let mut schema = (*tool.input_schema).clone();
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+        && let Some(kind) = properties
+            .get_mut("kind")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        kind.remove("enum");
+        kind.insert(
+            "description".to_owned(),
+            serde_json::Value::String(kind_description(enabled)),
+        );
+    }
+    tool.input_schema = Arc::new(schema);
 }
 
 impl AssistantServer {
@@ -88,25 +127,17 @@ impl AssistantServer {
         harness: Arc<dyn Harness>,
         harness_name: Arc<str>,
         store: Store,
-        tasks_config: TasksConfig,
-        effective_turn_timeout_secs: u64,
+        tasks: TaskRegistry,
     ) -> Self {
         Self {
             harness,
             harness_name,
             store,
-            router: Self::tool_router() + crate::mcp::memory::tool_router(),
-            tasks: TaskManager::new(),
-            tasks_config,
-            effective_turn_timeout_secs,
+            tasks,
         }
     }
 
-    pub(crate) fn task_manager(&self) -> TaskManager {
-        self.tasks.clone()
-    }
-
-    /// The harness session to continue, or `None` for a new conversation.
+    /// The harness session to continue, or an error for an unknown or mismatched conversation.
     fn resolve_session(&self, conversation_id: &str) -> Result<String, String> {
         let conversation = self
             .store
@@ -121,266 +152,205 @@ impl AssistantServer {
         }
         Ok(conversation.session_id)
     }
-
-    /// Validates input and spawns an asynchronous SEP-2663 task for `ask_assistant`,
-    /// `clarify`, or `ship`.
-    fn handle_task_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-        tool_name: &str,
-        slash_command: Option<&'static str>,
-    ) -> Result<CallToolResponse, McpError> {
-        let client_supports_tasks = context
-            .client_capabilities()
-            .is_some_and(|caps| caps.supports_tasks());
-        if !client_supports_tasks {
-            return Err(McpError::missing_required_client_capability(
-                ClientCapabilities::builder().enable_tasks().build(),
-            ));
-        }
-
-        let input: AskAssistantInput =
-            match parse_json_object(request.arguments.unwrap_or_default()) {
-                Ok(input) => input,
-                Err(err) => {
-                    return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                        ContentBlock::text(err.message),
-                    ])));
-                }
-            };
-
-        if input.question.trim().is_empty() {
-            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                ContentBlock::text("question must not be empty"),
-            ])));
-        }
-        let session_id = match input
-            .conversation_id
-            .as_deref()
-            .map(|id| self.resolve_session(id))
-            .transpose()
-        {
-            Ok(session_id) => session_id,
-            Err(msg) => {
-                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                    ContentBlock::text(msg),
-                ])));
-            }
-        };
-
-        let ttl_ms = u64::try_from(
-            self.tasks_config
-                .ttl_for_tool(tool_name, self.effective_turn_timeout_secs)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        let options = TaskOptions::new()
-            .with_ttl_ms(ttl_ms)
-            .with_poll_interval_ms(TASK_POLL_INTERVAL_MS)
-            .with_status_message("working");
-
-        let harness = Arc::clone(&self.harness);
-        let harness_name = Arc::clone(&self.harness_name);
-        let store = self.store.clone();
-        let task = self.tasks.spawn(options, move |task_ctx| {
-            Box::pin(execute_turn_task(
-                harness,
-                harness_name,
-                store,
-                input,
-                session_id,
-                slash_command,
-                task_ctx,
-            ))
-        });
-        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
-    }
-}
-
-/// Shared turn execution backing `ask_assistant`, `clarify`, and `ship` MCP tasks:
-/// forwards ACP progress into `statusMessage`, observes cooperative cancellation via
-/// `task_ctx.cancelled()`, and records conversation continuity on success.
-async fn execute_turn_task(
-    harness: Arc<dyn Harness>,
-    harness_name: Arc<str>,
-    store: Store,
-    input: AskAssistantInput,
-    session_id: Option<String>,
-    slash_command: Option<&'static str>,
-    task_ctx: TaskContext,
-) -> Result<CallToolResult, TaskExit> {
-    let (progress_sender, mut progress_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let turn = Turn {
-        session_id,
-        question: dispatch_prompt(slash_command, &input.question),
-    };
-    let ask = harness.ask(turn, progress_sender);
-    let forward = async {
-        while let Some(progress) = progress_receiver.recv().await {
-            task_ctx.set_status_message(progress.label());
-        }
-    };
-    let outcome = tokio::select! {
-        biased;
-        (outcome, ()) = async { tokio::join!(ask, forward) } => outcome,
-        () = task_ctx.cancelled() => return Err(TaskExit::Cancelled),
-    };
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                error.to_string(),
-            )]));
-        }
-    };
-
-    let conversation_id = match input.conversation_id {
-        Some(id) => {
-            if let Err(err) = store.conversation_touch(&id) {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    storage_error(err),
-                )]));
-            }
-            id
-        }
-        None => {
-            let id = match random_hex(CONVERSATION_ID_BYTES) {
-                Ok(id) => id,
-                Err(err) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(
-                        storage_error(err),
-                    )]));
-                }
-            };
-            if let Err(err) = store.conversation_insert(&id, &harness_name, &outcome.session_id) {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    storage_error(err),
-                )]));
-            }
-            id
-        }
-    };
-
-    let value = serde_json::to_value(AskAssistantOutput {
-        answer: outcome.answer,
-        conversation_id,
-    })
-    .map_err(|error| {
-        TaskExit::Error(McpError::internal_error(
-            format!("failed to serialize tool output: {error}"),
-            None,
-        ))
-    })?;
-    Ok(CallToolResult::structured(value))
 }
 
 #[tool_router]
 impl AssistantServer {
     #[tool(
-        description = "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
+        description = "Start an asynchronous assistant task for an enabled task kind from guide (such as ask, clarify, ship, or an operator-defined kind). Returns immediately with a task_id, initial status, and suggested poll_interval_ms; poll task_get until status is completed, failed, or cancelled. Pass the returned conversation_id to continue the same conversation."
     )]
-    fn ask_assistant(
+    fn task_create(
         &self,
-        Parameters(_input): Parameters<AskAssistantInput>,
-    ) -> Result<Json<AskAssistantOutput>, String> {
-        Err("tool must be invoked via task-capable call_tool dispatch".to_owned())
+        Parameters(input): Parameters<TaskCreateInput>,
+    ) -> Result<Json<TaskCreated>, String> {
+        if input.question.trim().is_empty() {
+            return Err("question must not be empty".to_owned());
+        }
+        if input
+            .conversation_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err("conversation_id must not be empty".to_owned());
+        }
+
+        let task_type = self
+            .store
+            .task_type_get(&input.kind)
+            .map_err(storage_error)?
+            .ok_or_else(|| format!("unknown task kind: {}", input.kind))?;
+        if !task_type.enabled {
+            return Err(format!("task kind is disabled: {}", input.kind));
+        }
+
+        let session_id = input
+            .conversation_id
+            .as_deref()
+            .map(|id| self.resolve_session(id))
+            .transpose()?;
+        let ttl = self.tasks.effective_ttl(task_type.ttl_secs);
+        let prompt = dispatch_prompt(task_type.acp_command.as_deref(), &input.question);
+
+        let harness = Arc::clone(&self.harness);
+        let harness_name = Arc::clone(&self.harness_name);
+        let store = self.store.clone();
+        let conversation_id = input.conversation_id;
+        let created_conversation_id = conversation_id.clone();
+
+        let created = self.tasks.spawn(
+            task_type.name,
+            created_conversation_id,
+            ttl,
+            move |handle| async move {
+                let (progress_sender, mut progress_receiver) =
+                    tokio::sync::mpsc::unbounded_channel();
+                let turn = Turn {
+                    session_id,
+                    question: prompt,
+                };
+                let ask = harness.ask(turn, progress_sender);
+                let forward = async {
+                    while let Some(progress) = progress_receiver.recv().await {
+                        handle.set_status_message(progress.label());
+                    }
+                };
+                let (outcome, ()) = tokio::join!(ask, forward);
+                match outcome {
+                    Ok(outcome) => {
+                        let stored = match conversation_id {
+                            Some(id) => store.conversation_touch(&id).map(|()| id),
+                            None => random_hex(CONVERSATION_ID_BYTES).and_then(|id| {
+                                store
+                                    .conversation_insert(&id, &harness_name, &outcome.session_id)
+                                    .map(|_| id)
+                            }),
+                        };
+                        match stored {
+                            Ok(id) => handle.complete(id, outcome.answer),
+                            Err(err) => handle.fail(storage_error(err)),
+                        }
+                    }
+                    Err(err) => handle.fail(err.to_string()),
+                }
+            },
+        )?;
+
+        Ok(Json(created))
     }
 
     #[tool(
-        description = "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it."
+        description = "Retrieve the current status, progress message, timestamps, conversation_id, and final answer or error for an async task created by task_create."
     )]
-    fn clarify(
+    fn task_get(
         &self,
-        Parameters(_input): Parameters<AskAssistantInput>,
-    ) -> Result<Json<AskAssistantOutput>, String> {
-        Err("tool must be invoked via task-capable call_tool dispatch".to_owned())
+        Parameters(input): Parameters<TaskIdInput>,
+    ) -> Result<Json<TaskSnapshot>, String> {
+        self.tasks.get(&input.task_id).map(Json)
     }
 
     #[tool(
-        description = "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory."
+        description = "Cancel an active async task created by task_create. Idempotent when the task is already completed, failed, or cancelled."
+    )]
+    fn task_cancel(
+        &self,
+        Parameters(input): Parameters<TaskIdInput>,
+    ) -> Result<Json<TaskCancelled>, String> {
+        self.tasks.cancel(&input.task_id).map(Json)
+    }
+
+    #[tool(
+        description = "List active and recently retained terminal async tasks ordered newest first."
+    )]
+    fn task_list(&self) -> Json<TaskListOutput> {
+        Json(TaskListOutput {
+            tasks: self.tasks.list(),
+        })
+    }
+
+    #[tool(
+        description = "Return the global workflow guide for using these tools together, the live list of enabled task types for task_create, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory."
     )]
     fn guide(&self) -> Result<Json<GuideOutput>, String> {
         let snapshot = build_context_snapshot(&self.store).map_err(storage_error)?;
+        let task_types = self
+            .store
+            .task_type_list_enabled()
+            .map_err(storage_error)?
+            .into_iter()
+            .map(|tt| GuideTaskType {
+                usage: format!(
+                    "Call task_create with kind=\"{}\", question=\"...\", and optional conversation_id.",
+                    tt.name
+                ),
+                name: tt.name,
+                description: tt.description,
+            })
+            .collect();
         Ok(Json(GuideOutput {
             workflow_guide: WORKFLOW_GUIDE,
+            task_types,
             user_context: snapshot.user_context,
             memory_hints: snapshot.memory_hints,
         }))
     }
-
-    #[tool(
-        description = "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first."
-    )]
-    fn ship(
-        &self,
-        Parameters(_input): Parameters<AskAssistantInput>,
-    ) -> Result<Json<AskAssistantOutput>, String> {
-        Err("tool must be invoked via task-capable call_tool dispatch".to_owned())
-    }
 }
 
-#[tool_handler(router = self.router)]
+#[tool_handler(router = (Self::tool_router() + crate::mcp::memory::tool_router()))]
 impl rmcp::ServerHandler for AssistantServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_tasks()
-                .build(),
-        )
-        .with_instructions(WORKFLOW_GUIDE)
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(WORKFLOW_GUIDE)
     }
 
-    async fn call_tool(
+    async fn list_tools(
         &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, McpError> {
-        match request.name.as_ref() {
-            "ask_assistant" => self.handle_task_tool(request, context, "ask_assistant", None),
-            "clarify" => self.handle_task_tool(request, context, "clarify", Some("/clarify")),
-            "ship" => self.handle_task_tool(request, context, "ship", Some("/ship")),
-            _ => {
-                self.router
-                    .call(ToolCallContext::new(self, request, context))
-                    .await
-            }
+        request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        rmcp::handler::server::common::reject_cursor(request.as_ref())?;
+        let enabled = self
+            .store
+            .task_type_list_enabled()
+            .map_err(|err| rmcp::ErrorData::internal_error(storage_error(err), None))?;
+        let mut tools = (Self::tool_router() + crate::mcp::memory::tool_router()).list_all();
+        for tool in &mut tools {
+            enrich_task_create_tool(tool, &enabled);
         }
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
     }
 
-    async fn get_task(
-        &self,
-        request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<GetTaskResult, McpError> {
-        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
-    }
-
-    async fn update_task(
-        &self,
-        request: UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        self.tasks
-            .update_task(&request.task_id, request.input_responses)
-    }
-
-    async fn cancel_task(
-        &self,
-        request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        self.tasks.cancel_task(&request.task_id)
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        let mut tool = (Self::tool_router() + crate::mcp::memory::tool_router())
+            .get(name)
+            .cloned()?;
+        if tool.name.as_ref() == "task_create"
+            && let Ok(enabled) = self.store.task_type_list_enabled()
+        {
+            enrich_task_create_tool(&mut tool, &enabled);
+        }
+        Some(tool)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use scomp_acp_bridge::{BoxFuture, HarnessError, LoadedSession, Progress, TurnOutcome};
+    use scomp_storage::TaskTypeInput;
     use tokio::sync::mpsc::UnboundedSender;
 
     use super::*;
+    use crate::config::TasksConfig;
+    use crate::mcp::tasks::TaskStatus;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -408,12 +378,18 @@ mod tests {
     }
 
     fn test_server(store: Store, harness_name: &str) -> AssistantServer {
+        let tasks = TaskRegistry::new(
+            60,
+            &TasksConfig {
+                retention_margin_secs: 300,
+                poll_interval_ms: 500,
+            },
+        );
         AssistantServer::new(
             Arc::new(DummyHarness),
             Arc::from(harness_name),
             store,
-            TasksConfig::default(),
-            600,
+            tasks,
         )
     }
 
@@ -451,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn assistant_router_exposes_expected_tools_and_verbatim_descriptions() {
+    fn assistant_router_exposes_expected_nine_tools() {
         let router = AssistantServer::tool_router() + crate::mcp::memory::tool_router();
         let mut tools = router.list_all();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -460,74 +436,65 @@ mod tests {
         assert_eq!(
             names,
             [
-                "ask_assistant",
-                "clarify",
                 "forget",
                 "guide",
                 "note",
                 "recall",
                 "search",
-                "ship"
+                "task_cancel",
+                "task_create",
+                "task_get",
+                "task_list",
             ]
         );
+    }
 
-        let descriptions: Vec<(&str, Option<&str>)> = tools
-            .iter()
-            .map(|t| (t.name.as_ref(), t.description.as_deref()))
-            .collect();
-        assert_eq!(
-            descriptions,
-            [
-                (
-                    "ask_assistant",
-                    Some(
-                        "Ask the user's technical coding and operations assistant for repository questions, code inspection, debugging help, architecture discussions, or system operations. Call this in priority whenever the user asks about a personal project, code, a repository, or system operations outside a formal build workflow. For framing a new feature, refactor, or bug fix, call clarify first; for end-to-end implementation after approval, call ship. Do not use for general web or deep research. Pass the returned conversation_id to continue the same conversation."
-                    )
-                ),
-                (
-                    "clarify",
-                    Some(
-                        "Frame and refine a new feature, task, refactor, or bug fix before planning or coding. Runs parallel read-only exploration across the codebase, dependencies, docs, and project memory first instead of guessing or interrogating the user, then produces a single structured alignment brief (Goal, Scope, Approach, Validation, Decisions, Hypotheses, and minimal Open questions) and stops for user validation without modifying files or branches. Call this in priority whenever the user introduces a coding change to build or wants to clarify scope before implementation; pass the returned conversation_id to iterate on the brief, then hand off to ship once the user validates it."
-                    )
-                ),
-                (
-                    "forget",
-                    Some(
-                        "Permanently remove an outdated, wrong, or superseded entry from the user's canonical shared memory by key, across all agents and future sessions. Use this whenever a stored fact is no longer true or the user asks to drop it, so no agent acts on stale context."
-                    )
-                ),
-                (
-                    "guide",
-                    Some(
-                        "Return the global workflow guide for using these tools together, plus a compact user context sentence and hints for missing canonical memory keys. Call this FIRST at the start of a new session before invoking other tools. Read-only; never modifies files or memory."
-                    )
-                ),
-                (
-                    "note",
-                    Some(
-                        "Save or update a durable fact, decision, preference, or convention in the user's canonical shared memory under a key (1–256 chars). Persists across sessions and restarts and is immediately visible to every agent connected to this user. Use this INSTEAD of local notes whenever you learn something that should outlive the current session. Prefer lowercase <scope>.<name> snake_case keys (e.g. identity.*, preferences.*, project.*, workflow.*), and call search first to reuse an existing key before inventing a new one. Canonical context keys: identity.assistant_name, identity.user_name, preferences.language, preferences.style."
-                    )
-                ),
-                (
-                    "recall",
-                    Some(
-                        "Retrieve a durable fact, decision, or preference from the user's canonical shared memory by exact key. Shared across all of the user's agents and persisted across restarts. Call this BEFORE guessing or re-asking whenever a known key may hold prior context — prefer this over local or session-only memory."
-                    )
-                ),
-                (
-                    "search",
-                    Some(
-                        "Browse keys stored in the user's canonical shared memory, optionally filtered by key prefix, to discover existing context shared across all of the user's agents and surviving restarts. Call this FIRST at the start of a task or when you don't know the exact key, before relying on local memory or asking the user to repeat themselves."
-                    )
-                ),
-                (
-                    "ship",
-                    Some(
-                        "Execute a validated clarify brief or explicitly approved coding task end-to-end without intermediate approval gates. Automatically creates a dedicated feature branch from develop (leaving develop and main untouched) and runs a full autonomous delivery pipeline: technical specification with strict file whitelists, parallel implementation waves, independent code review and fix cycles, automated local validation (lint, tests, build), and a final brief-alignment audit, returning a concise report ready for a PR. Call this in priority once the user validates a brief or gives explicit go-ahead to implement, passing the clarify conversation_id when available; if the scope is not yet framed or approved, call clarify first."
-                    )
-                ),
-            ]
-        );
+    #[test]
+    fn enrich_task_create_updates_kind_description_without_enum() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let server = test_server(store.clone(), "omp");
+        let tool = rmcp::ServerHandler::get_tool(&server, "task_create")
+            .ok_or("task_create tool missing")?;
+        let kind = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("kind"))
+            .and_then(serde_json::Value::as_object)
+            .ok_or("kind property missing")?;
+        assert!(kind.get("enum").is_none());
+        let desc = kind
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("kind description missing")?;
+        assert!(desc.contains("ask, clarify, ship"));
+
+        store.task_type_create(
+            "review",
+            &TaskTypeInput {
+                acp_command: Some("/review".to_owned()),
+                description: "Review code.".to_owned(),
+                ttl_secs: None,
+                enabled: true,
+            },
+        )?;
+        store.task_type_set_enabled("ship", false)?;
+
+        let updated = rmcp::ServerHandler::get_tool(&server, "task_create")
+            .ok_or("task_create tool missing")?;
+        let updated_kind = updated
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("kind"))
+            .and_then(serde_json::Value::as_object)
+            .ok_or("kind property missing")?;
+        assert!(updated_kind.get("enum").is_none());
+        let updated_desc = updated_kind
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("kind description missing")?;
+        assert!(updated_desc.contains("ask, clarify, review"));
+        assert!(!updated_desc.contains("ship"));
+        Ok(())
     }
 
     #[test]
@@ -550,24 +517,103 @@ mod tests {
     }
 
     #[test]
-    fn server_info_advertises_tools_tasks_and_workflow_guide() -> TestResult {
+    fn server_info_advertises_tools_only_without_tasks_extension() -> TestResult {
         use rmcp::ServerHandler;
 
         let server = test_server(Store::open_in_memory()?, "omp");
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
-        assert!(info.capabilities.supports_tasks());
+        assert!(info.capabilities.extensions.is_none());
         assert_eq!(info.instructions.as_deref(), Some(WORKFLOW_GUIDE));
         Ok(())
     }
 
     #[test]
-    fn guide_returns_workflow_context_and_missing_hints() -> TestResult {
+    fn task_create_validates_inputs_and_task_type_state() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.task_type_set_enabled("ship", false)?;
+        let server = test_server(store, "omp");
+
+        assert_eq!(
+            server
+                .task_create(Parameters(TaskCreateInput {
+                    kind: "ask".to_owned(),
+                    question: "   ".to_owned(),
+                    conversation_id: None,
+                }))
+                .err()
+                .as_deref(),
+            Some("question must not be empty")
+        );
+        assert_eq!(
+            server
+                .task_create(Parameters(TaskCreateInput {
+                    kind: "ask".to_owned(),
+                    question: "hi".to_owned(),
+                    conversation_id: Some("  ".to_owned()),
+                }))
+                .err()
+                .as_deref(),
+            Some("conversation_id must not be empty")
+        );
+        assert_eq!(
+            server
+                .task_create(Parameters(TaskCreateInput {
+                    kind: "missing".to_owned(),
+                    question: "hi".to_owned(),
+                    conversation_id: None,
+                }))
+                .err()
+                .as_deref(),
+            Some("unknown task kind: missing")
+        );
+        assert_eq!(
+            server
+                .task_create(Parameters(TaskCreateInput {
+                    kind: "ship".to_owned(),
+                    question: "hi".to_owned(),
+                    conversation_id: None,
+                }))
+                .err()
+                .as_deref(),
+            Some("task kind is disabled: ship")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_create_runs_and_transitions_on_harness_error() -> TestResult {
+        let server = test_server(Store::open_in_memory()?, "omp");
+        let created = server.task_create(Parameters(TaskCreateInput {
+            kind: "ask".to_owned(),
+            question: "hello".to_owned(),
+            conversation_id: None,
+        }))?;
+        assert_eq!(created.0.kind, "ask");
+        assert_eq!(created.0.status, TaskStatus::Working);
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let snapshot = server.task_get(Parameters(TaskIdInput {
+            task_id: created.0.task_id,
+        }))?;
+        assert_eq!(snapshot.0.status, TaskStatus::Failed);
+        assert!(snapshot.0.error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn guide_returns_live_task_types_workflow_context_and_missing_hints() -> TestResult {
         let store = Store::open_in_memory()?;
         let server = test_server(store.clone(), "omp");
 
         let empty = server.guide()?;
         assert_eq!(empty.0.workflow_guide, WORKFLOW_GUIDE);
+        let seeded_names: Vec<&str> = empty.0.task_types.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(seeded_names, ["ask", "clarify", "ship"]);
+        assert_eq!(
+            empty.0.task_types[0].usage,
+            "Call task_create with kind=\"ask\", question=\"...\", and optional conversation_id."
+        );
         assert_eq!(empty.0.user_context, None);
         assert_eq!(
             empty.0.memory_hints.as_deref(),
@@ -575,6 +621,17 @@ mod tests {
                 "If the user mentions these details, store them with note using: identity.assistant_name (assistant name), identity.user_name (user name), preferences.language (preferred language), preferences.style (tone or style). Do not ask proactively just to fill them."
             )
         );
+
+        store.task_type_create(
+            "review",
+            &TaskTypeInput {
+                acp_command: Some("/review".to_owned()),
+                description: "Review changes.".to_owned(),
+                ttl_secs: None,
+                enabled: true,
+            },
+        )?;
+        store.task_type_set_enabled("clarify", false)?;
 
         store.memory_set(
             scomp_storage::GLOBAL_SECTOR,
@@ -588,6 +645,13 @@ mod tests {
         )?;
 
         let partial = server.guide()?;
+        let live_names: Vec<&str> = partial
+            .0
+            .task_types
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(live_names, ["ask", "review", "ship"]);
         assert_eq!(
             partial.0.user_context.as_deref(),
             Some(

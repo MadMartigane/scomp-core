@@ -236,7 +236,7 @@ async function sendAsk() {
   let userMessagePending = true;
   state.messages.push(userMessage);
   renderThread();
-  setResponseMeta(`Running ask_assistant (${state.transport})...`, "", {});
+  setResponseMeta(`Running task (ask) (${state.transport})...`, "", {});
 
   const rollbackUserMessage = () => {
     if (!userMessagePending) {

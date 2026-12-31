@@ -14,7 +14,7 @@ All repository artifacts MUST be written in **English**, regardless of chat lang
 
 | Domain / Paths | Document | When to read |
 | :--- | :--- | :--- |
-| Architecture, ACP bridge, storage, replay & trust model (`crates/acp-bridge/`, `crates/storage/`, `crates/server-core/`, `crates/mcp-workbench/`) | [docs/rules/architecture.md](docs/rules/architecture.md) | Read before adding storage, caching, fallback logic, harness protocol emulation, or multi-client task isolation. |
+| Architecture, ACP bridge, storage, replay & trust model (`crates/acp-bridge/`, `crates/storage/`, `crates/server-core/`, `crates/mcp-workbench/`) | [docs/rules/architecture.md](docs/rules/architecture.md) | Read before adding storage, caching, fallback logic, task sharing, or harness protocol emulation. |
 | Admin UI, static assets & UI guardrails (`crates/admin-ui/`, `crates/admin-api/src/assets.rs`, `crates/xtask/`) | [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) | Read before editing Admin UI CSS, DOM/WASM, CSP, static assets, or `cargo xtask check-ui`. |
 
 ## Command Entry Point Policy (Strict)

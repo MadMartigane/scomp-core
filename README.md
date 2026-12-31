@@ -4,13 +4,13 @@ A standalone MCP (Model Context Protocol) server written in Rust. It bridges MCP
 
 ## What it does
 
-Scomp Core exposes 8 MCP tools over stdio or Streamable HTTP: `ask_assistant` (for technical coding and operations, excluding general web or deep research), `clarify` and `ship` (framing and end-to-end execution of approved coding tasks), read-only `guide` (returning the global workflow guide, compact user context, and hints for missing canonical memory keys), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). `ask_assistant` forwards the question unchanged to an agent harness that Scomp Core drives as an ACP client — Antigravity (`agy`) by default, `omp`, or Vibe (`vibe-acp`) — while `clarify` and `ship` prepend `/clarify` and `/ship` to the prompt before forwarding. The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
+Scomp Core exposes 9 MCP tools over stdio or Streamable HTTP: 4 custom async task tools (`task_create`, `task_get`, `task_cancel`, `task_list`), read-only `guide` (returning the global workflow guide, live enabled `task_types` from SQLite, compact user context, and hints for missing canonical memory keys), and 4 canonical shared-memory tools (`recall`, `note`, `search`, `forget`). Because async tasks are exposed as ordinary MCP tools (rather than the SEP-2663 `io.modelcontextprotocol/tasks` extension), Scomp Core works with all MCP clients (`2025-11-25` and `2026-07-28` without the tasks extension). Task type definitions (`ask`, `clarify`, `ship`, and operator-defined entries) live in SQLite and are hot-editable via the Admin UI **Task Types** panel without rebuild or restart; `task_create` also enriches its `kind` schema description dynamically on every `tools/list` response. `task_create` forwards the prompt — verbatim when `acp_command` is unset, or prefixed with `acp_command` (e.g., `/clarify`, `/ship`) — to an agent harness that Scomp Core drives as an ACP client: Antigravity (`agy`) by default, `omp`, or Vibe (`vibe-acp`). The harness owns the skills, the sub-agents, the model and the security. Scomp Core is a pass-through that adds a SQLite memory shared with the harness and an embedded WASM admin UI, all in one binary.
 
 ## Design notes
 
 The original design brief planned for the server to discover skills itself (section 3.2) and a second milestone around that (milestone 2). Both are replaced by delegation to the harness, which discovers and reloads the files of `skills/` on its own.
 
-- The three ACP tools relate to harness skills: `clarify` and `ship` dispatch the corresponding agy slash-command skills by prefixing the prompt with `/clarify` / `/ship`, while `ask_assistant` is a plain pass-through; the shared-memory tools remain unrelated to skills. `clarify`'s read-only exploration and `ship`'s validated-brief/approval gating are prompt-level skill conventions in the harness rather than server-enforced guarantees.
+- Task types stored in SQLite (`ask`, `clarify`, `ship`, and operator-defined entries) map a `kind` name to an optional `acp_command` prefix: `clarify` and `ship` dispatch the corresponding harness slash-command skills by prefixing the prompt with `/clarify` / `/ship`, while `ask` forwards the prompt verbatim; the shared-memory tools remain unrelated to skills. `clarify`'s read-only exploration and `ship`'s validated-brief/approval gating are prompt-level skill conventions in the harness rather than server-enforced guarantees.
 - ACP is the only way to drive a harness.
 - The `Harness` trait keeps a future headless mode possible.
 
@@ -58,19 +58,16 @@ Over stdio:
 
 Over Streamable HTTP: endpoint `http://127.0.0.1:8787/mcp` with the header `Authorization: Bearer <token>`.
 
-The input of the three ACP tools (`ask_assistant`, `clarify`, `ship`) is `{question, conversation_id?}` and their output is `{answer, conversation_id}`. Pass the returned `conversation_id` back to continue the conversation.
+Long-running harness turns use 4 ordinary async task tools compatible with all MCP clients (`2025-11-25` and `2026-07-28` without the tasks extension):
 
-### Async MCP Tasks (`io.modelcontextprotocol/tasks`)
+- `task_create({ kind, question, conversation_id? })` → `{ task_id, kind, status, status_message, poll_interval_ms }`. `kind` is validated live against enabled rows in SQLite `task_types` and its description on `tools/list` is populated dynamically (no static JSON Schema `enum`).
+- `task_get({ task_id })` → `{ task_id, kind, status, status_message, created_at, updated_at, conversation_id?, answer?, error? }`. Pass the returned `conversation_id` back to `task_create` to continue the conversation.
+- `task_cancel({ task_id })` → `{ task_id, status }` (idempotent when already terminal).
+- `task_list()` → `{ tasks: [{ task_id, kind, status, status_message, created_at, updated_at, conversation_id? }] }`.
 
-`ask_assistant`, `clarify`, and `ship` execute asynchronously via the native **MCP Tasks extension (SEP-2663, `io.modelcontextprotocol/tasks`, protocol `2026-07-28`)** and return `{answer, conversation_id}` when polled to terminal `completed`.
+Call `guide()` first for `{ workflow_guide, task_types: [{ name, description, usage }], user_context?, memory_hints? }`, reflecting the live enabled task catalog from SQLite.
 
-- **Required client capability**: Clients that do not declare `io.modelcontextprotocol/tasks` are explicitly rejected with JSON-RPC `-32021` (`missing_required_client_capability`). There is no silent synchronous fallback.
-- **Synchronous tools**: `guide`, `recall`, `note`, `search`, and `forget` remain synchronous and do not require the tasks extension.
-- **Progress and polling**: Progress updates are exposed via `statusMessage` when polling `tasks/get` (not `notifications/progress` or `subscriptions/listen`).
-- **Cancellation**: Calling `tasks/cancel` cooperatively cancels the running turn by forwarding ACP `session/cancel` to the harness and settling the task as `cancelled`.
-- **Concurrency**: Concurrent turns targeting the same `conversation_id` fail with `HarnessError::Busy` (returned as a completed task result with `isError: true`).
-- **Error semantics**: Pre-spawn validation errors (such as an empty question or unknown `conversation_id`) return an immediate `CallToolResult` error without creating a task. Runtime harness or storage errors complete the task with `isError: true`. Unknown or evicted task IDs return JSON-RPC `-32602` (`INVALID_PARAMS`).
-- **Trust model and restarts**: A single `scomp-core` instance serves a single operator over Streamable HTTP; all authenticated HTTP clients share the server's in-memory task manager with no per-token task isolation, and `stdio` remains single-client with no cross-client task sharing. Task state is ephemeral in memory and is lost on server restart (both in-flight and completed tasks), while SQLite `conversation_id` routing metadata survives and can still resume sessions.
+**Deployment & trust model:** Scomp Core is designed for a single-operator, single-process deployment (see [docs/rules/architecture.md](docs/rules/architecture.md) §7). Over Streamable HTTP, all authenticated Bearer clients share in-memory task instances (no per-token isolation, no multi-replica state); `stdio` does not support cross-client task sharing. Task *instances* are ephemeral in memory and are lost on process restart, while SQLite `task_types` definitions and `conversation_id` routing metadata are preserved so sessions can be resumed after restart.
 
 ### Conversation history
 
@@ -96,23 +93,19 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | `assistant.workdir`           | `"workspace"`                        | `SCOMP_WORKDIR`               |
 | `assistant.turn_timeout_secs` | `600` (at least 1)                   | `SCOMP_TURN_TIMEOUT_SECS`     |
 | `assistant.permission_default`| `"reject"` (or `"allow"`)            | `SCOMP_PERMISSION_DEFAULT`    |
+| `tasks.retention_margin_secs` | `300`                                | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
+| `tasks.poll_interval_ms`      | `500` (at least 1)                   | `SCOMP_TASK_POLL_INTERVAL_MS` |
 | `http.bind`                   | `"127.0.0.1:8787"`                   | `SCOMP_HTTP_BIND`             |
 | `http.allowed_hosts`          | `["localhost", "127.0.0.1", "::1"]`  |                               |
 | `http.allowed_origins`        | `[]`                                 | `SCOMP_HTTP_ALLOWED_ORIGINS` (comma-separated) |
 | `admin.bind`                  | `"127.0.0.1:8788"`                   | `SCOMP_ADMIN_BIND`            |
 | `admin.password_hash`         | absent (login disabled)              | `SCOMP_ADMIN_PASSWORD_HASH`   |
-| `tasks.retention_margin_secs` | `300`                                | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
-| `tasks.ask_assistant_ttl_secs`| unset (at least 1 when set)          | `SCOMP_TASK_ASK_ASSISTANT_TTL_SECS` |
-| `tasks.clarify_ttl_secs`      | unset (at least 1 when set)          | `SCOMP_TASK_CLARIFY_TTL_SECS` |
-| `tasks.ship_ttl_secs`         | unset (at least 1 when set)          | `SCOMP_TASK_SHIP_TTL_SECS`    |
 
-Each task's TTL defaults to `effective_turn_timeout_secs + tasks.retention_margin_secs` (`600 + 300 = 900s` with defaults, not `rmcp`'s 300s default), unless overridden for that tool. Because `rmcp`'s `TaskManager` retains terminal tasks for an additional `ttl_ms` past `terminal_at` (sweeping opportunistically on subsequent task calls), this margin keeps completed results observable after `turn_timeout` fires.
-
-Hot runtime configuration (ACP harnesses, default harness, router policy, and routing rules) is stored in SQLite and managed via the Admin UI.
+Hot runtime configuration (task types, ACP harnesses, default harness, router policy, and routing rules) is stored in SQLite and managed via the Admin UI — including the **Task Types** panel, where task types can be created, edited, enabled, disabled, or deleted without rebuild or restart.
 
 Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent; `SCOMP_LOG` (`error`, `warn`, `info`, `debug`, `trace`; default `info`) sets the log level.
 
-`assistant.permission_default` is the only security knob: the answer given to the harness's `session/request_permission`, `reject` by default. The effective `permission_default` (per-harness or `assistant.permission_default`) applies uniformly to `ask_assistant`, `clarify`, and `ship` until per-session permission overrides (`docs/ACP_ROUTER_SPEC.md`) land. Everything else is up to the harness — including `clarify`'s read-only exploration and `ship`'s validated-brief/approval gating, which are prompt-level skill conventions rather than server-enforced guarantees.
+`assistant.permission_default` is the only security knob: the answer given to the harness's `session/request_permission`, `reject` by default. The effective `permission_default` (per-harness or `assistant.permission_default`) applies uniformly across all task types (`ask`, `clarify`, `ship`, and operator-defined entries) until per-session permission overrides (`docs/ACP_ROUTER_SPEC.md`) land. Everything else is up to the harness — including `clarify`'s read-only exploration and `ship`'s validated-brief/approval gating, which are prompt-level skill conventions rather than server-enforced guarantees.
 
 ## Harnesses
 
@@ -145,7 +138,7 @@ The tests use the in-repo fake ACP agent: no network and no real harness. `just 
 - `just dev-all`: start the Real Server (`scomp-core` from `scomp.toml`) and the MCP Client Simulator together.
 - `just workbench`: start the MCP Client Simulator web UI standalone.
 - `just verify-mcp all --target sandbox`: run all 10 automated MCP verification scenarios from the CLI.
-- `just mcp-ask "<question>"`: send a single `ask_assistant` task request with `statusMessage` progress output.
+- `just mcp-ask "<question>"`: send a request via `task_create` and poll `task_get` with live progress output.
 
 ## Releases
 

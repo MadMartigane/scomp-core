@@ -134,6 +134,6 @@ box *ARGS: ensure-dev-bins
 verify-mcp *ARGS: ensure-dev-bins
     cargo run --locked -p scomp-mcp-workbench -- verify {{ARGS}}
 
-# Send a single ask_assistant request via the MCP Client Simulator CLI
+# Run a single async task (kind="ask") via the MCP Client Simulator CLI
 mcp-ask *ARGS: ensure-dev-bins
     cargo run --locked -p scomp-mcp-workbench -- ask {{ARGS}}

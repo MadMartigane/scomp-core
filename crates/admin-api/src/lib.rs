@@ -6,6 +6,7 @@ mod auth;
 pub mod history;
 mod router_routes;
 mod routes;
+mod task_types_routes;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
