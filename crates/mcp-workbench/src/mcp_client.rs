@@ -334,57 +334,66 @@ async fn call_tool_raw(
         .map_err(|err| WorkbenchError::Mcp(format!("{tool_name} failed: {err}")))
 }
 
-/// Calls `task_create` and returns its structured JSON payload.
+/// Calls `task_create` and deserializes its typed payload.
 ///
 /// # Errors
 ///
-/// Returns [`WorkbenchError::Mcp`] if the RPC fails or the tool returns an error.
+/// Returns [`WorkbenchError::Mcp`] if the RPC fails, returns an error, or has invalid fields.
 pub async fn call_task_create(
     client: &RunningService<RoleClient, ProgressRelay>,
     kind: &str,
     question: &str,
     conversation_id: Option<&str>,
-) -> Result<serde_json::Value, WorkbenchError> {
+) -> Result<crate::model::TaskCreated, WorkbenchError> {
     let result = call_tool_raw(client, task_create_params(kind, question, conversation_id)).await?;
-    extract_structured_or_error("task_create", &result)
+    deserialize_tool_output("task_create", &result)
 }
 
-/// Calls `task_get` and returns its structured JSON payload.
+/// Calls `task_get` and deserializes its typed payload.
 ///
 /// # Errors
 ///
-/// Returns [`WorkbenchError::Mcp`] if the RPC fails or the tool returns an error.
+/// Returns [`WorkbenchError::Mcp`] if the RPC fails, returns an error, or has invalid fields.
 pub async fn call_task_get(
     client: &RunningService<RoleClient, ProgressRelay>,
     task_id: &str,
-) -> Result<serde_json::Value, WorkbenchError> {
+) -> Result<crate::model::TaskSnapshot, WorkbenchError> {
     let result = call_tool_raw(client, task_get_params(task_id)).await?;
-    extract_structured_or_error("task_get", &result)
+    deserialize_tool_output("task_get", &result)
 }
 
-/// Calls `task_cancel` and returns its structured JSON payload.
+/// Calls `task_cancel` and deserializes its typed payload.
 ///
 /// # Errors
 ///
-/// Returns [`WorkbenchError::Mcp`] if the RPC fails or the tool returns an error.
+/// Returns [`WorkbenchError::Mcp`] if the RPC fails, returns an error, or has invalid fields.
 pub async fn call_task_cancel(
     client: &RunningService<RoleClient, ProgressRelay>,
     task_id: &str,
-) -> Result<serde_json::Value, WorkbenchError> {
+) -> Result<crate::model::TaskCancelled, WorkbenchError> {
     let result = call_tool_raw(client, task_cancel_params(task_id)).await?;
-    extract_structured_or_error("task_cancel", &result)
+    deserialize_tool_output("task_cancel", &result)
 }
 
-/// Calls `task_list` and returns its structured JSON payload.
+/// Calls `task_list` and deserializes its typed payload.
 ///
 /// # Errors
 ///
-/// Returns [`WorkbenchError::Mcp`] if the RPC fails or the tool returns an error.
+/// Returns [`WorkbenchError::Mcp`] if the RPC fails, returns an error, or has invalid fields.
 pub async fn call_task_list(
     client: &RunningService<RoleClient, ProgressRelay>,
-) -> Result<serde_json::Value, WorkbenchError> {
+) -> Result<crate::model::TaskListResponse, WorkbenchError> {
     let result = call_tool_raw(client, task_list_params()).await?;
-    extract_structured_or_error("task_list", &result)
+    deserialize_tool_output("task_list", &result)
+}
+
+fn deserialize_tool_output<T: serde::de::DeserializeOwned>(
+    tool_name: &str,
+    result: &CallToolResult,
+) -> Result<T, WorkbenchError> {
+    let value = extract_structured_or_error(tool_name, result)?;
+    serde_json::from_value(value)
+        .map_err(|err| WorkbenchError::Mcp(format!("{tool_name} returned invalid payload: {err}")))
 }
 
 fn extract_structured_or_error(
@@ -405,7 +414,58 @@ fn extract_structured_or_error(
         .map_err(|err| WorkbenchError::Mcp(format!("{tool_name} returned invalid JSON: {err}")))
 }
 
-/// Polls `task_get` until `status != "working"` or `timeout` elapses.
+async fn poll_task_to_terminal(
+    client: &RunningService<RoleClient, ProgressRelay>,
+    task_id: &str,
+    relay: Option<&ProgressRelay>,
+    cancel_token: Option<&CancellationToken>,
+    initial_status_message: &str,
+    timeout: Option<Duration>,
+    poll_interval: Duration,
+) -> Result<crate::model::TaskSnapshot, WorkbenchError> {
+    let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
+    let mut progress_step = 0.0_f64;
+    let mut last_status_message = initial_status_message.to_owned();
+
+    loop {
+        let snapshot = run_with_cancel_and_deadline(
+            call_task_get(client, task_id),
+            client,
+            task_id,
+            cancel_token,
+            deadline,
+            timeout,
+        )
+        .await??;
+
+        if let Some(relay) = relay
+            && !snapshot.status_message.is_empty()
+            && snapshot.status_message != last_status_message
+        {
+            progress_step += 1.0;
+            last_status_message.clone_from(&snapshot.status_message);
+            relay
+                .record_status_message(task_id, &snapshot.status_message, progress_step)
+                .await;
+        }
+
+        if snapshot.status.is_terminal() {
+            return Ok(snapshot);
+        }
+
+        run_with_cancel_and_deadline(
+            tokio::time::sleep(poll_interval),
+            client,
+            task_id,
+            cancel_token,
+            deadline,
+            timeout,
+        )
+        .await?;
+    }
+}
+
+/// Polls `task_get` until the task reaches a terminal state or `timeout` elapses.
 ///
 /// # Errors
 ///
@@ -415,21 +475,17 @@ pub async fn wait_for_task_terminal(
     task_id: &str,
     timeout: Duration,
     poll_interval: Duration,
-) -> Result<serde_json::Value, WorkbenchError> {
-    let deadline = Instant::now().checked_add(timeout);
-    loop {
-        let snap = call_task_get(client, task_id).await?;
-        if snap.get("status").and_then(serde_json::Value::as_str) != Some("working") {
-            return Ok(snap);
-        }
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(WorkbenchError::Mcp(format!(
-                "task {task_id} timed out after {}s",
-                timeout.as_secs()
-            )));
-        }
-        tokio::time::sleep(poll_interval).await;
-    }
+) -> Result<crate::model::TaskSnapshot, WorkbenchError> {
+    poll_task_to_terminal(
+        client,
+        task_id,
+        None,
+        None,
+        "",
+        Some(timeout),
+        poll_interval,
+    )
+    .await
 }
 
 async fn run_with_cancel_and_deadline<F, T>(
@@ -470,7 +526,7 @@ where
 }
 
 /// Executes an async task (`kind="ask"`) by calling `task_create` and polling `task_get` until
-/// a terminal state is reached, forwarding `status_message` updates to `relay`.
+/// a terminal state is reached, forwarding post-create `status_message` transitions to `relay`.
 ///
 /// # Errors
 ///
@@ -486,7 +542,6 @@ pub async fn ask_with_client(
     cancel_token: Option<CancellationToken>,
 ) -> Result<AskResponse, WorkbenchError> {
     let started = Instant::now();
-    let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
 
     let create_result =
         call_tool_raw(client, task_create_params("ask", question, conversation_id)).await?;
@@ -505,81 +560,31 @@ pub async fn ask_with_client(
         });
     }
 
-    let created = extract_structured_or_error("task_create", &create_result)?;
-    let task_id = created
-        .get("task_id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| WorkbenchError::Mcp("task_create response missing task_id".to_owned()))?
-        .to_owned();
-    let poll_ms = created
-        .get("poll_interval_ms")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(100)
-        .clamp(25, 250);
-    let poll_interval = Duration::from_millis(poll_ms);
+    let created: crate::model::TaskCreated =
+        deserialize_tool_output("task_create", &create_result)?;
+    let poll_interval = Duration::from_millis(created.poll_interval_ms.clamp(25, 250));
 
-    let mut progress_step = 0.0_f64;
-    let mut last_status_message = String::new();
-    if let Some(msg) = created
-        .get("status_message")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        progress_step += 1.0;
-        last_status_message = msg.to_owned();
-        relay
-            .record_status_message(&task_id, msg, progress_step)
-            .await;
-    }
+    // Seed last_status_message from task_create without recording its synthetic "starting" label
+    // as a real ACP progress event.
+    let snapshot = poll_task_to_terminal(
+        client,
+        &created.task_id,
+        Some(relay),
+        cancel_token.as_ref(),
+        &created.status_message,
+        timeout,
+        poll_interval,
+    )
+    .await?;
 
-    loop {
-        let snapshot = run_with_cancel_and_deadline(
-            call_task_get(client, &task_id),
-            client,
-            &task_id,
-            cancel_token.as_ref(),
-            deadline,
-            timeout,
-        )
-        .await??;
-
-        if let Some(msg) = snapshot
-            .get("status_message")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty() && *s != last_status_message)
-        {
-            progress_step += 1.0;
-            last_status_message = msg.to_owned();
-            relay
-                .record_status_message(&task_id, msg, progress_step)
-                .await;
-        }
-
-        let status = snapshot
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("working");
-        if status != "working" {
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let progress = relay.events().await;
-            return Ok(parse_task_snapshot(
-                request_id.to_owned(),
-                &snapshot,
-                duration_ms,
-                progress,
-            ));
-        }
-
-        run_with_cancel_and_deadline(
-            tokio::time::sleep(poll_interval),
-            client,
-            &task_id,
-            cancel_token.as_ref(),
-            deadline,
-            timeout,
-        )
-        .await?;
-    }
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let progress = relay.events().await;
+    Ok(parse_task_snapshot(
+        request_id.to_owned(),
+        &snapshot,
+        duration_ms,
+        progress,
+    ))
 }
 
 /// Connects to an [`McpEndpoint`], executes an async `ask` task, and closes the client cleanly.
@@ -607,47 +612,36 @@ pub async fn ask(
     outcome
 }
 
-/// Converts a terminal `task_get` JSON snapshot into an [`AskResponse`].
+/// Converts a terminal [`crate::model::TaskSnapshot`] into an [`AskResponse`].
 #[must_use]
 pub fn parse_task_snapshot(
     request_id: String,
-    snapshot: &serde_json::Value,
+    snapshot: &crate::model::TaskSnapshot,
     duration_ms: u64,
     progress: Vec<ProgressEvent>,
 ) -> AskResponse {
-    let status = snapshot
-        .get("status")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("failed");
-    let conversation_id = snapshot
-        .get("conversation_id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned);
-    if status == "completed" {
-        let answer = snapshot
-            .get("answer")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned);
+    if snapshot.status == crate::model::TaskStatus::Completed {
         AskResponse {
             request_id,
             ok: true,
-            answer,
-            conversation_id,
+            answer: snapshot.answer.clone(),
+            conversation_id: snapshot.conversation_id.clone(),
             error: None,
             duration_ms,
             progress,
         }
     } else {
-        let error = snapshot
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| Some(format!("task ended with status: {status}")));
+        let error = snapshot.error.clone().or_else(|| {
+            Some(format!(
+                "task ended with status: {}",
+                snapshot.status.as_str()
+            ))
+        });
         AskResponse {
             request_id,
             ok: false,
             answer: None,
-            conversation_id,
+            conversation_id: snapshot.conversation_id.clone(),
             error,
             duration_ms,
             progress,
@@ -972,12 +966,19 @@ mod tests {
 
     #[test]
     fn parse_task_snapshot_handles_completed_failed_and_cancelled() -> TestResult {
-        let completed = serde_json::json!({
-            "task_id": "t-1",
-            "status": "completed",
-            "answer": "echo: hello",
-            "conversation_id": "0123456789abcdef0123456789abcdef"
-        });
+        use crate::model::{TaskSnapshot, TaskStatus};
+
+        let completed = TaskSnapshot {
+            task_id: "t-1".to_owned(),
+            kind: "ask".to_owned(),
+            status: TaskStatus::Completed,
+            status_message: "completed".to_owned(),
+            created_at: None,
+            updated_at: None,
+            conversation_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            answer: Some("echo: hello".to_owned()),
+            error: None,
+        };
 
         let parsed_ok = parse_task_snapshot("req-1".to_owned(), &completed, 42, Vec::new());
         assert!(parsed_ok.ok);
@@ -989,11 +990,17 @@ mod tests {
         assert!(parsed_ok.error.is_none());
         assert_eq!(parsed_ok.duration_ms, 42);
 
-        let failed = serde_json::json!({
-            "task_id": "t-2",
-            "status": "failed",
-            "error": "a turn is already running in this conversation"
-        });
+        let failed = TaskSnapshot {
+            task_id: "t-2".to_owned(),
+            kind: "ask".to_owned(),
+            status: TaskStatus::Failed,
+            status_message: "failed".to_owned(),
+            created_at: None,
+            updated_at: None,
+            conversation_id: None,
+            answer: None,
+            error: Some("a turn is already running in this conversation".to_owned()),
+        };
         let parsed_err = parse_task_snapshot("req-2".to_owned(), &failed, 15, Vec::new());
         assert!(!parsed_err.ok);
         assert!(parsed_err.answer.is_none());
@@ -1003,10 +1010,17 @@ mod tests {
             Some("a turn is already running in this conversation")
         );
 
-        let cancelled = serde_json::json!({
-            "task_id": "t-3",
-            "status": "cancelled"
-        });
+        let cancelled = TaskSnapshot {
+            task_id: "t-3".to_owned(),
+            kind: "ask".to_owned(),
+            status: TaskStatus::Cancelled,
+            status_message: "cancelled".to_owned(),
+            created_at: None,
+            updated_at: None,
+            conversation_id: None,
+            answer: None,
+            error: None,
+        };
         let parsed_cancel = parse_task_snapshot("req-3".to_owned(), &cancelled, 5, Vec::new());
         assert!(!parsed_cancel.ok);
         assert_eq!(

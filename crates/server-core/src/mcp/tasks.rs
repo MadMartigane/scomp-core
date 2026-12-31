@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rmcp::schemars;
-use scomp_storage::random_hex;
+use scomp_storage::{MAX_TTL_SECS, random_hex};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,10 @@ use crate::config::TasksConfig;
 const TASK_ID_BYTES: usize = 16;
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SECONDS_PER_DAY: u64 = 86_400;
+const MAX_TASK_TTL: Duration = Duration::from_secs(MAX_TTL_SECS);
+const DEFAULT_MAX_ACTIVE_TASKS: usize = 128;
+const DEFAULT_MAX_RETAINED_TERMINAL_TASKS: usize = 512;
+const DEFAULT_MAX_LIST_TASKS: usize = 100;
 
 /// Lifecycle state of an async MCP task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -136,7 +140,8 @@ impl TaskEntry {
         self.status = status;
         self.status_message = message.to_owned();
         self.updated_at = format_utc_iso8601(SystemTime::now());
-        self.expires_at = now.checked_add(self.ttl);
+        let capped_ttl = self.ttl.min(MAX_TASK_TTL);
+        self.expires_at = Some(now.checked_add(capped_ttl).unwrap_or(now));
         true
     }
 }
@@ -155,6 +160,9 @@ pub(crate) struct TaskRegistry {
     default_ttl: Duration,
     poll_interval_ms: u64,
     shutdown_timeout: Duration,
+    max_active_tasks: usize,
+    max_retained_terminal_tasks: usize,
+    max_list_tasks: usize,
 }
 
 /// Handle passed into a spawned task future to report progress and terminal state.
@@ -171,8 +179,14 @@ struct HandleGuard {
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
+        let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         inner.handles.remove(&self.task_id);
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
+            && entry.transition_terminal(TaskStatus::Failed, "failed", now)
+        {
+            entry.error = Some("task terminated unexpectedly".to_owned());
+        }
     }
 }
 
@@ -183,9 +197,26 @@ fn lock_inner(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 }
 
 fn prune_expired(inner: &mut Inner, now: Instant) {
-    inner
+    inner.tasks.retain(|_, entry| {
+        !entry.status.is_terminal() || entry.expires_at.is_some_and(|exp| exp > now)
+    });
+}
+
+fn evict_excess_terminal(inner: &mut Inner, max_retained: usize) {
+    let mut terminal: Vec<(u64, String)> = inner
         .tasks
-        .retain(|_, entry| entry.expires_at.is_none_or(|exp| exp > now));
+        .values()
+        .filter(|entry| entry.status.is_terminal())
+        .map(|entry| (entry.seq, entry.task_id.clone()))
+        .collect();
+    if terminal.len() <= max_retained {
+        return;
+    }
+    terminal.sort_by_key(|(seq, _)| *seq);
+    let to_remove = terminal.len() - max_retained;
+    for (_, task_id) in terminal.into_iter().take(to_remove) {
+        inner.tasks.remove(&task_id);
+    }
 }
 
 fn validate_task_id(task_id: &str) -> Result<(), String> {
@@ -244,6 +275,14 @@ pub(crate) fn format_utc_iso8601(time: SystemTime) -> String {
 }
 
 impl TaskHandle {
+    /// Returns `true` when the task has been cancelled or removed.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        let inner = lock_inner(&self.inner);
+        inner.tasks.get(&self.task_id).is_none_or(|entry| {
+            entry.cancel.is_cancelled() || entry.status == TaskStatus::Cancelled
+        })
+    }
+
     /// Updates `status_message` while the task is still `Working`.
     pub(crate) fn set_status_message(&self, message: impl Into<String>) {
         let mut inner = lock_inner(&self.inner);
@@ -256,7 +295,8 @@ impl TaskHandle {
     }
 
     /// Marks the task `Completed` with its final answer and conversation ID if still `Working`.
-    pub(crate) fn complete(&self, conversation_id: String, answer: String) {
+    /// Returns `true` if this call performed the transition to `Completed`.
+    pub(crate) fn complete(&self, conversation_id: String, answer: String) -> bool {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
@@ -264,7 +304,9 @@ impl TaskHandle {
         {
             entry.conversation_id = Some(conversation_id);
             entry.answer = Some(answer);
+            return true;
         }
+        false
     }
 
     /// Marks the task `Failed` with an error message if still `Working`.
@@ -296,15 +338,29 @@ impl TaskRegistry {
             inner: Arc::new(Mutex::new(Inner::default())),
             default_ttl: Duration::from_secs(
                 effective_turn_timeout_secs.saturating_add(tasks_config.retention_margin_secs),
-            ),
+            )
+            .min(MAX_TASK_TTL),
             poll_interval_ms: tasks_config.poll_interval_ms,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            max_active_tasks: DEFAULT_MAX_ACTIVE_TASKS,
+            max_retained_terminal_tasks: DEFAULT_MAX_RETAINED_TERMINAL_TASKS,
+            max_list_tasks: DEFAULT_MAX_LIST_TASKS,
         }
     }
 
     /// Resolves the terminal retention TTL for a task type override or the registry default.
     pub(crate) fn effective_ttl(&self, task_type_ttl_secs: Option<u64>) -> Duration {
-        task_type_ttl_secs.map_or(self.default_ttl, Duration::from_secs)
+        task_type_ttl_secs
+            .map_or(self.default_ttl, Duration::from_secs)
+            .min(MAX_TASK_TTL)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_task(&self, task_id: &str) {
+        let handle = lock_inner(&self.inner).handles.remove(task_id);
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
     }
 
     /// Registers a new `Working` task and spawns `runner` on the current Tokio runtime.
@@ -336,6 +392,18 @@ impl TaskRegistry {
         {
             let mut inner = lock_inner(&self.inner);
             prune_expired(&mut inner, Instant::now());
+            evict_excess_terminal(&mut inner, self.max_retained_terminal_tasks);
+            let active = inner
+                .tasks
+                .values()
+                .filter(|entry| !entry.status.is_terminal())
+                .count();
+            if active >= self.max_active_tasks {
+                return Err(format!(
+                    "maximum active tasks limit reached ({})",
+                    self.max_active_tasks
+                ));
+            }
             inner.seq += 1;
             let seq = inner.seq;
             inner.tasks.insert(
@@ -351,7 +419,7 @@ impl TaskRegistry {
                     conversation_id,
                     answer: None,
                     error: None,
-                    ttl,
+                    ttl: ttl.min(MAX_TASK_TTL),
                     expires_at: None,
                     cancel,
                 },
@@ -401,12 +469,14 @@ impl TaskRegistry {
                 .tasks
                 .get_mut(task_id)
                 .ok_or_else(|| format!("unknown task_id: {task_id}"))?;
-            if entry.status.is_terminal() {
+            let result = if entry.status.is_terminal() {
                 (None, entry.status)
             } else {
                 entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now);
                 (Some(entry.cancel.clone()), TaskStatus::Cancelled)
-            }
+            };
+            evict_excess_terminal(&mut inner, self.max_retained_terminal_tasks);
+            result
         };
         if let Some(cancel) = token {
             cancel.cancel();
@@ -421,8 +491,10 @@ impl TaskRegistry {
     pub(crate) fn list(&self) -> Vec<TaskSummary> {
         let mut inner = lock_inner(&self.inner);
         prune_expired(&mut inner, Instant::now());
+        evict_excess_terminal(&mut inner, self.max_retained_terminal_tasks);
         let mut entries: Vec<&TaskEntry> = inner.tasks.values().collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
+        entries.truncate(self.max_list_tasks);
         entries.into_iter().map(TaskEntry::summary).collect()
     }
 
@@ -517,7 +589,8 @@ mod tests {
             },
         )?;
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        registry.wait_for_task(&first.task_id).await;
+        registry.wait_for_task(&second.task_id).await;
 
         let snap = registry.get(&first.task_id)?;
         assert_eq!(snap.status, TaskStatus::Completed);
@@ -544,7 +617,7 @@ mod tests {
                 handle.fail("boom".to_owned());
             },
         )?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        registry.wait_for_task(&created.task_id).await;
 
         let snap = registry.get(&created.task_id)?;
         assert_eq!(snap.status, TaskStatus::Failed);
@@ -585,7 +658,7 @@ mod tests {
         let first_cancel = registry.cancel(&created.task_id)?;
         assert_eq!(first_cancel.status, TaskStatus::Cancelled);
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        registry.wait_for_task(&created.task_id).await;
         assert!(dropped.load(Ordering::SeqCst));
 
         let snap = registry.get(&created.task_id)?;
@@ -617,7 +690,15 @@ mod tests {
             },
         )?;
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        registry.wait_for_task(&short.task_id).await;
+        // Advance past the 30ms TTL deterministically using an injected Instant.
+        let after_ttl = Instant::now() + Duration::from_secs(1);
+        {
+            let mut inner = lock_inner(&registry.inner);
+            prune_expired(&mut inner, after_ttl);
+            assert!(!inner.tasks.contains_key(&short.task_id));
+            assert!(inner.tasks.contains_key(&active.task_id));
+        }
 
         let err = registry.get(&short.task_id);
         assert!(err.is_err());
@@ -676,5 +757,132 @@ mod tests {
             registry.cancel("").err().as_deref(),
             Some("task_id must not be empty")
         );
+    }
+
+    #[test]
+    fn unknown_non_empty_task_id_returns_error() {
+        let registry = test_registry(60);
+        assert_eq!(
+            registry.get("nonexistent-id").err().as_deref(),
+            Some("unknown task_id: nonexistent-id")
+        );
+        assert_eq!(
+            registry.cancel("nonexistent-id").err().as_deref(),
+            Some("unknown task_id: nonexistent-id")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_on_terminal_returns_existing_status_and_handle_calls_are_noops()
+    -> Result<(), String> {
+        let registry = test_registry(60);
+        let completed = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            |handle| async move {
+                assert!(handle.complete("conv-1".to_owned(), "done".to_owned()));
+                // Post-terminal Handle calls must be no-ops.
+                handle.set_status_message("late");
+                assert!(!handle.complete("conv-2".to_owned(), "overwrite".to_owned()));
+                handle.fail("late error".to_owned());
+                handle.mark_cancelled();
+            },
+        )?;
+        registry.wait_for_task(&completed.task_id).await;
+        assert_eq!(
+            registry.cancel(&completed.task_id)?.status,
+            TaskStatus::Completed
+        );
+        let snap = registry.get(&completed.task_id)?;
+        assert_eq!(snap.status, TaskStatus::Completed);
+        assert_eq!(snap.status_message, "completed");
+        assert_eq!(snap.conversation_id.as_deref(), Some("conv-1"));
+        assert_eq!(snap.answer.as_deref(), Some("done"));
+        assert_eq!(snap.error, None);
+
+        let failed = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            |handle| async move {
+                handle.fail("boom".to_owned());
+                handle.set_status_message("late");
+                assert!(!handle.complete("conv-x".to_owned(), "nope".to_owned()));
+                handle.mark_cancelled();
+            },
+        )?;
+        registry.wait_for_task(&failed.task_id).await;
+        assert_eq!(registry.cancel(&failed.task_id)?.status, TaskStatus::Failed);
+        let snap = registry.get(&failed.task_id)?;
+        assert_eq!(snap.status, TaskStatus::Failed);
+        assert_eq!(snap.status_message, "failed");
+        assert_eq!(snap.error.as_deref(), Some("boom"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_guard_drop_marks_aborted_task_failed() -> Result<(), String> {
+        let registry = test_registry(60);
+        let created = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            |_handle| async move {
+                // Return without calling complete/fail/mark_cancelled.
+            },
+        )?;
+        registry.wait_for_task(&created.task_id).await;
+        let snap = registry.get(&created.task_id)?;
+        assert_eq!(snap.status, TaskStatus::Failed);
+        assert_eq!(snap.error.as_deref(), Some("task terminated unexpectedly"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_enforces_active_retained_and_list_caps() -> Result<(), String> {
+        let mut registry = test_registry(60);
+        registry.max_active_tasks = 2;
+        registry.max_retained_terminal_tasks = 2;
+        registry.max_list_tasks = 2;
+
+        let a = registry.spawn("ask".to_owned(), None, Duration::from_secs(60), |_| async {
+            std::future::pending::<()>().await;
+        })?;
+        let _b = registry.spawn("ask".to_owned(), None, Duration::from_secs(60), |_| async {
+            std::future::pending::<()>().await;
+        })?;
+        assert!(
+            registry
+                .spawn("ask".to_owned(), None, Duration::from_secs(60), |_| async {
+                })
+                .is_err()
+        );
+
+        let _ = registry.cancel(&a.task_id)?;
+        let c = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            |handle| async move {
+                handle.complete("c".to_owned(), "ok".to_owned());
+            },
+        )?;
+        registry.wait_for_task(&c.task_id).await;
+        let d = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            |handle| async move {
+                handle.complete("d".to_owned(), "ok".to_owned());
+            },
+        )?;
+        registry.wait_for_task(&d.task_id).await;
+        let list = registry.list();
+        assert_eq!(list.len(), 2);
+        assert!(registry.get(&a.task_id).is_err());
+
+        registry.shutdown().await;
+        Ok(())
     }
 }

@@ -2626,6 +2626,36 @@ async fn task_types_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::e
     assert_eq!(created.body["ttl_secs"], 120);
     assert_eq!(created.body["enabled"], true);
 
+    // Invalid PUT inputs rejected with 400 + no-store.
+    for payload in [
+        json!({ "acp_command": "review", "description": "Missing slash.", "enabled": true }),
+        json!({ "acp_command": "/", "description": "Bare slash.", "enabled": true }),
+        json!({ "acp_command": "/rev\niew", "description": "Newline.", "enabled": true }),
+        json!({ "acp_command": null, "description": "   ", "enabled": true }),
+        json!({ "acp_command": null, "description": "Zero TTL.", "ttl_secs": 0, "enabled": true }),
+    ] {
+        let bad = call(&app, "PUT", "/api/task-types/review", cookie, Some(payload)).await?;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad.cache_control.as_deref(), Some("no-store"));
+    }
+
+    // Create disabled task type explicitly.
+    let created_disabled = call(
+        &app,
+        "POST",
+        "/api/task-types",
+        cookie,
+        Some(json!({
+            "name": "draft",
+            "description": "Initially disabled task type.",
+            "enabled": false
+        })),
+    )
+    .await?;
+    assert_eq!(created_disabled.status, StatusCode::CREATED);
+    assert_eq!(created_disabled.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created_disabled.body["enabled"], false);
+
     // Duplicate create returns 409.
     let duplicate = call(
         &app,

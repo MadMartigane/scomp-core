@@ -7,6 +7,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Document, Element, Event, Request, RequestInit, Response};
 
+mod forms;
+mod parsers;
 mod router;
 mod task_types;
 

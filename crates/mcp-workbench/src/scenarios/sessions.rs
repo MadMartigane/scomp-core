@@ -11,7 +11,7 @@ use super::{
 use crate::mcp_client::{
     McpEndpoint, ProgressRelay, call_task_create, call_task_get, connect, wait_for_task_terminal,
 };
-use crate::model::{SandboxOptions, WorkbenchError, WorkbenchEvent};
+use crate::model::{SandboxOptions, TaskStatus, WorkbenchError, WorkbenchEvent};
 
 pub(super) async fn run_conversation_resume(ctx: &ScenarioContext) -> ScenarioOutcome {
     with_http_target(ctx, async |mcp_url, bearer_token, is_sandbox| {
@@ -120,11 +120,7 @@ pub(super) async fn run_restart_resume(ctx: &ScenarioContext) -> ScenarioOutcome
             let endpoint1 = McpEndpoint::http(mcp_url, Some(token));
             let client1 = connect(&endpoint1, ProgressRelay::new("scenario-restart-1", None)).await?;
             let created = call_task_create(&client1, "ask", "session", None).await?;
-            let pre_task_id = created
-                .get("task_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| WorkbenchError::Mcp("task_create missing task_id".to_owned()))?
-                .to_owned();
+            let pre_task_id = created.task_id;
             let snap1 = wait_for_task_terminal(
                 &client1,
                 &pre_task_id,
@@ -134,18 +130,9 @@ pub(super) async fn run_restart_resume(ctx: &ScenarioContext) -> ScenarioOutcome
             .await?;
             let _ = client1.cancel().await;
 
-            let conv_id = snap1
-                .get("conversation_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let answer1 = snap1
-                .get("answer")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let turn1_ok =
-                snap1.get("status").and_then(serde_json::Value::as_str) == Some("completed");
+            let conv_id = snap1.conversation_id.unwrap_or_default();
+            let answer1 = snap1.answer.unwrap_or_default();
+            let turn1_ok = snap1.status == TaskStatus::Completed;
             let session_before = parse_session_answer(&answer1, false, 0)?;
             steps.push(step(
                 "Pre-restart session",

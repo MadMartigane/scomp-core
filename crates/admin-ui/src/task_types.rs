@@ -8,11 +8,11 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlInputElement, HtmlTextAreaElement};
 
-use crate::router::parsers::{opt_trimmed, parse_err, parse_optional_uint};
-use crate::router::{
+use crate::forms::{
     clear_status, run_row_action, set_status, status_banner, typed_checkbox_field,
     typed_input_field, typed_textarea_field, wrap_group_field,
 };
+use crate::parsers::{opt_trimmed, parse_err, parse_optional_uint};
 use crate::{
     TableRow, append, button, call, clear_error, element, element_with_class, field, fill_table,
     on, on_click, report, section, submit_button, text_cell,
@@ -353,6 +353,7 @@ fn task_type_row(view: &TaskTypesView, item: &Value) -> Result<TableRow, JsValue
         } else {
             format!("Enabled task type '{toggle_name}'.")
         };
+        let toggle_editing_name = toggle_name.clone();
         spawn_local(async move {
             report(
                 run_row_action(
@@ -360,8 +361,8 @@ fn task_type_row(view: &TaskTypesView, item: &Value) -> Result<TableRow, JsValue
                     "POST",
                     &path,
                     &msg,
-                    None,
-                    || {},
+                    Some((&view.editing, &toggle_editing_name)),
+                    || view.form.enabled.set_checked(!enabled),
                     || load_task_types(&view),
                 )
                 .await,

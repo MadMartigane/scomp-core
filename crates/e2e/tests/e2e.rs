@@ -2148,6 +2148,53 @@ async fn task_create_rejects_mismatched_harness() {
     .await;
 }
 
+async fn wait_for_turn_lock(client: &Client, conv_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let probe = ask(client, "hello", Some(conv_id)).await;
+        if probe["status"] == "failed"
+            && probe["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("a turn is already running in this conversation"))
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for turn lock on conversation {conv_id}: {probe:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_session_cancelled(client: &Client, conv_id: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let probe = ask(client, "session", Some(conv_id)).await;
+        if probe["status"] == "failed"
+            && probe["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("a turn is already running in this conversation"))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for cancelled turn to release lock on {conv_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let (session_ans, _) = answer_of(&probe);
+        if session_ans.ends_with("cancelled=1") {
+            return session_ans;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for cancelled=1 on {conv_id}, last={session_ans}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn task_cancel_stops_active_sleep_and_is_idempotent() {
     within(async {
@@ -2164,8 +2211,8 @@ async fn task_cancel_stops_active_sleep_and_is_idempotent() {
             .unwrap()
             .to_owned();
 
-        // Give the harness a brief window to dispatch the prompt to the fake agent before cancel.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait deterministically until TurnGuard is registered for the active turn.
+        wait_for_turn_lock(&client, &conv_id).await;
 
         let cancelled = cancel_task(&client, &task_id).await;
         let cancel_body = structured_ok(&cancelled);
@@ -2181,9 +2228,8 @@ async fn task_cancel_stops_active_sleep_and_is_idempotent() {
         let snapshot = get_task(&client, &task_id).await;
         assert_eq!(structured_ok(&snapshot)["status"], "cancelled");
 
-        // Wait briefly for session/cancel to settle, then confirm fake agent saw cancelled=1.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (session_ans, _) = answer_of(&ask(&client, "session", Some(&conv_id)).await);
+        // Poll deterministically until the cancelled turn finishes tearing down and ACP reports cancelled=1.
+        let session_ans = wait_for_session_cancelled(&client, &conv_id).await;
         assert!(session_ans.ends_with("cancelled=1"), "{session_ans}");
 
         let _ = client.cancel().await;
@@ -2202,17 +2248,30 @@ async fn cross_client_http_sharing_list_get_and_cancel() {
         let client_a = http_client(&running, &secret_a).await;
         let client_b = http_client(&running, &secret_b).await;
 
-        // Client A runs a task; Client B discovers it in task_list and reads the answer.
-        let created = create_task(&client_a, "ask", "shared-hello", None).await;
+        // Client A starts a long-running task; Client B observes Working + "writing answer".
+        let created = create_task(&client_a, "ask", "slow-busy", None).await;
         let task_id = structured_ok(&created)["task_id"]
             .as_str()
             .unwrap()
             .to_owned();
+        assert_eq!(structured_ok(&created)["status"], "working");
 
-        let (snapshot_b, _) = poll_task_to_terminal(&client_b, &task_id, 25).await;
-        let (answer_b, _) = answer_of(&snapshot_b);
-        assert_eq!(answer_b, "echo: shared-hello");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let info_b = get_task(&client_b, &task_id).await;
+            let body_b = structured_ok(&info_b);
+            assert_eq!(body_b["status"], "working");
+            if body_b["status_message"].as_str() == Some("writing answer") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for Client B to observe writing answer: {body_b}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
+        // Client B discovers the task in task_list, releases slow-busy, and reads completion.
         let listed_b = list_tasks(&client_b).await;
         assert!(
             listed_b["tasks"]
@@ -2223,14 +2282,28 @@ async fn cross_client_http_sharing_list_get_and_cancel() {
             "expected client B to see client A's task in task_list: {listed_b}"
         );
 
-        // Client A starts an active sleep task; Client B cancels it.
-        let active_created = create_task(&client_a, "ask", "sleep", None).await;
+        answer_of(&ask(&client_b, "release-slow", None).await);
+        let (snapshot_b, _) = poll_task_to_terminal(&client_b, &task_id, 25).await;
+        let (answer_b, conv_id) = answer_of(&snapshot_b);
+        assert_eq!(answer_b, "slow-busy: done");
+        assert!(is_conversation_id(&conv_id), "bad id {conv_id}");
+
+        // Client A starts a sleep task on the conversation; wait for turn lock before Client B cancels.
+        let active_created = create_task(&client_a, "ask", "sleep", Some(&conv_id)).await;
         let active_id = structured_ok(&active_created)["task_id"]
             .as_str()
             .unwrap()
             .to_owned();
+        wait_for_turn_lock(&client_b, &conv_id).await;
+
         let cancel_b = cancel_task(&client_b, &active_id).await;
         assert_eq!(structured_ok(&cancel_b)["status"], "cancelled");
+
+        let (snapshot_a, _) = poll_task_to_terminal(&client_a, &active_id, 25).await;
+        assert_eq!(snapshot_a["status"], "cancelled");
+
+        let session_ans = wait_for_session_cancelled(&client_a, &conv_id).await;
+        assert!(session_ans.ends_with("cancelled=1"), "{session_ans}");
 
         let _ = client_a.cancel().await;
         let _ = client_b.cancel().await;

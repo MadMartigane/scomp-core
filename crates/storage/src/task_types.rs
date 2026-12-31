@@ -1,5 +1,6 @@
 use rusqlite::{OptionalExtension, Row, params};
 
+use crate::router_config::{collect_rows, from_sqlite_bool, from_sqlite_u64, map_insert_error};
 use crate::{Store, StoreError};
 
 const TASK_TYPE_COLUMNS: &str =
@@ -8,6 +9,8 @@ const TASK_TYPE_COLUMNS: &str =
 const MAX_NAME_BYTES: usize = 64;
 const MAX_ACP_COMMAND_CHARS: usize = 128;
 const MAX_DESCRIPTION_CHARS: usize = 512;
+/// Maximum allowed task TTL in seconds (30 days).
+pub const MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Stored custom async task type definition.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -35,44 +38,6 @@ struct ValidatedInput {
     description: String,
     ttl_secs: Option<i64>,
     enabled: i64,
-}
-
-fn from_sqlite_bool(value: i64, field: &str) -> Result<bool, StoreError> {
-    match value {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(StoreError::InvalidData(format!(
-            "{field} must be 0 or 1, got {value}"
-        ))),
-    }
-}
-
-fn from_sqlite_u64(value: i64, field: &str) -> Result<u64, StoreError> {
-    u64::try_from(value)
-        .map_err(|_| StoreError::InvalidData(format!("{field} must be non-negative")))
-}
-
-fn map_insert_error(err: rusqlite::Error, conflict_msg: String) -> StoreError {
-    if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err
-        && ffi_err.code == rusqlite::ErrorCode::ConstraintViolation
-        && matches!(
-            ffi_err.extended_code.get(),
-            rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-        )
-    {
-        return StoreError::Conflict(conflict_msg);
-    }
-    StoreError::Sqlite(err)
-}
-
-fn collect_rows<T>(
-    rows: impl Iterator<Item = rusqlite::Result<Result<T, StoreError>>>,
-) -> Result<Vec<T>, StoreError> {
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row??);
-    }
-    Ok(out)
 }
 
 fn validate_task_type_name(raw: &str) -> Result<String, StoreError> {
@@ -124,10 +89,7 @@ fn validate_acp_command(raw: Option<&str>) -> Result<Option<String>, StoreError>
             "acp_command must be at most {MAX_ACP_COMMAND_CHARS} characters"
         )));
     }
-    if trimmed
-        .chars()
-        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(StoreError::InvalidInput(
             "acp_command must not contain whitespace or control characters".to_owned(),
         ));
@@ -142,9 +104,12 @@ fn validate_description(raw: &str) -> Result<String, StoreError> {
             "description must not be empty".to_owned(),
         ));
     }
-    if trimmed.contains('\0') {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
         return Err(StoreError::InvalidInput(
-            "description must not contain NUL bytes".to_owned(),
+            "description must not contain control characters".to_owned(),
         ));
     }
     if trimmed.chars().count() > MAX_DESCRIPTION_CHARS {
@@ -163,6 +128,11 @@ fn validate_ttl_secs(ttl: Option<u64>) -> Result<Option<i64>, StoreError> {
         return Err(StoreError::InvalidInput(
             "ttl_secs must be at least 1".to_owned(),
         ));
+    }
+    if value > MAX_TTL_SECS {
+        return Err(StoreError::InvalidInput(format!(
+            "ttl_secs must be at most {MAX_TTL_SECS}"
+        )));
     }
     i64::try_from(value)
         .map(Some)
@@ -484,22 +454,34 @@ mod tests {
         assert!(validate_acp_command(Some("/rev\niew")).is_err());
         assert!(validate_acp_command(Some("/rev\riew")).is_err());
         assert!(validate_acp_command(Some("/rev\0iew")).is_err());
+        assert!(validate_acp_command(Some("/rev\x1biew")).is_err());
+        assert!(validate_acp_command(Some("/rev\x07iew")).is_err());
+        assert!(validate_acp_command(Some("/rev\x7fiew")).is_err());
         let max_cmd = format!("/{}", "a".repeat(MAX_ACP_COMMAND_CHARS - 1));
         assert!(validate_acp_command(Some(&max_cmd)).is_ok());
         let too_long_cmd = format!("/{}", "a".repeat(MAX_ACP_COMMAND_CHARS));
         assert!(validate_acp_command(Some(&too_long_cmd)).is_err());
 
         assert_eq!(validate_description("  ok  ").unwrap(), "ok");
+        assert!(validate_description("line1\nline2\tok").is_ok());
         assert!(validate_description("").is_err());
         assert!(validate_description("   ").is_err());
         assert!(validate_description("bad\0desc").is_err());
+        assert!(validate_description("bad\x1bdesc").is_err());
+        assert!(validate_description("bad\x07desc").is_err());
+        assert!(validate_description("bad\x7fdesc").is_err());
         let max_desc = "x".repeat(MAX_DESCRIPTION_CHARS);
         assert!(validate_description(&max_desc).is_ok());
         assert!(validate_description(&"x".repeat(MAX_DESCRIPTION_CHARS + 1)).is_err());
 
         assert_eq!(validate_ttl_secs(None).unwrap(), None);
         assert_eq!(validate_ttl_secs(Some(1)).unwrap(), Some(1));
+        assert_eq!(
+            validate_ttl_secs(Some(MAX_TTL_SECS)).unwrap(),
+            Some(i64::try_from(MAX_TTL_SECS).unwrap())
+        );
         assert!(validate_ttl_secs(Some(0)).is_err());
+        assert!(validate_ttl_secs(Some(MAX_TTL_SECS + 1)).is_err());
         assert!(validate_ttl_secs(Some(u64::MAX)).is_err());
     }
 }

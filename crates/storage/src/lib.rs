@@ -22,7 +22,7 @@ pub use router_config::{
     HarnessInput, HarnessRecord, HarnessReferences, PermissionMode, RouterConfigInput,
     RouterConfigRecord, RouterRuleInput, RouterRuleRecord, RouterStrategy, RuleOrigin,
 };
-pub use task_types::{TaskTypeInput, TaskTypeRecord};
+pub use task_types::{MAX_TTL_SECS, TaskTypeInput, TaskTypeRecord};
 pub use tokens::ApiToken;
 
 /// Sector holding the memory shared by the whole assistant in V1.

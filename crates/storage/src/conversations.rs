@@ -88,6 +88,17 @@ impl Store {
             Ok(conversations)
         })
     }
+
+    /// Deletes a conversation routing row, returning `true` when a row was removed.
+    pub fn conversation_delete(&self, conversation_id: &str) -> Result<bool, StoreError> {
+        self.with_conn(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM conversations WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +115,9 @@ mod tests {
         assert_eq!(store.conversation_get("missing")?, None);
         store.conversation_touch("c1")?;
         assert_eq!(store.conversation_list()?.len(), 1);
+        assert!(store.conversation_delete("c1")?);
+        assert!(!store.conversation_delete("c1")?);
+        assert_eq!(store.conversation_get("c1")?, None);
         Ok(())
     }
 }

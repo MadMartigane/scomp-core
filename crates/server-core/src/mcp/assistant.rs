@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router};
@@ -23,6 +24,7 @@ pub(crate) struct AssistantServer {
     harness_name: Arc<str>,
     store: Store,
     tasks: TaskRegistry,
+    router: ToolRouter<Self>,
 }
 
 impl AsRef<Store> for AssistantServer {
@@ -122,6 +124,17 @@ fn enrich_task_create_tool(tool: &mut rmcp::model::Tool, enabled: &[TaskTypeReco
     tool.input_schema = Arc::new(schema);
 }
 
+fn cache_hints_for_protocol(
+    version: Option<rmcp::model::ProtocolVersion>,
+) -> (Option<u64>, Option<rmcp::model::CacheScope>) {
+    let supports_cache_hints =
+        version.is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
+    (
+        supports_cache_hints.then_some(0),
+        supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+    )
+}
+
 impl AssistantServer {
     pub(crate) fn new(
         harness: Arc<dyn Harness>,
@@ -134,6 +147,7 @@ impl AssistantServer {
             harness_name,
             store,
             tasks,
+            router: Self::tool_router() + crate::mcp::memory::tool_router(),
         }
     }
 
@@ -217,6 +231,10 @@ impl AssistantServer {
                 let (outcome, ()) = tokio::join!(ask, forward);
                 match outcome {
                     Ok(outcome) => {
+                        if handle.is_cancelled() {
+                            return;
+                        }
+                        let inserted_new = conversation_id.is_none();
                         let stored = match conversation_id {
                             Some(id) => store.conversation_touch(&id).map(|()| id),
                             None => random_hex(CONVERSATION_ID_BYTES).and_then(|id| {
@@ -226,7 +244,18 @@ impl AssistantServer {
                             }),
                         };
                         match stored {
-                            Ok(id) => handle.complete(id, outcome.answer),
+                            Ok(id) => {
+                                if !handle.complete(id.clone(), outcome.answer)
+                                    && inserted_new
+                                    && let Err(del_err) = store.conversation_delete(&id)
+                                {
+                                    tracing::warn!(
+                                        conversation_id = %id,
+                                        %del_err,
+                                        "failed to delete orphaned conversation after task cancellation"
+                                    );
+                                }
+                            }
                             Err(err) => handle.fail(storage_error(err)),
                         }
                     }
@@ -295,7 +324,7 @@ impl AssistantServer {
     }
 }
 
-#[tool_handler(router = (Self::tool_router() + crate::mcp::memory::tool_router()))]
+#[tool_handler(router = self.router)]
 impl rmcp::ServerHandler for AssistantServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -312,31 +341,30 @@ impl rmcp::ServerHandler for AssistantServer {
             .store
             .task_type_list_enabled()
             .map_err(|err| rmcp::ErrorData::internal_error(storage_error(err), None))?;
-        let mut tools = (Self::tool_router() + crate::mcp::memory::tool_router()).list_all();
+        let mut tools = self.router.list_all();
         for tool in &mut tools {
             enrich_task_create_tool(tool, &enabled);
         }
-        let supports_cache_hints = context
-            .protocol_version()
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let (ttl_ms, cache_scope) = cache_hints_for_protocol(context.protocol_version());
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
             tools,
             meta: None,
             next_cursor: None,
-            ttl_ms: supports_cache_hints.then_some(0),
-            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+            ttl_ms,
+            cache_scope,
         })
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        let mut tool = (Self::tool_router() + crate::mcp::memory::tool_router())
-            .get(name)
-            .cloned()?;
-        if tool.name.as_ref() == "task_create"
-            && let Ok(enabled) = self.store.task_type_list_enabled()
-        {
-            enrich_task_create_tool(&mut tool, &enabled);
+        let mut tool = self.router.get(name).cloned()?;
+        if tool.name.as_ref() == "task_create" {
+            match self.store.task_type_list_enabled() {
+                Ok(enabled) => enrich_task_create_tool(&mut tool, &enabled),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to load enabled task types for task_create schema");
+                }
+            }
         }
         Some(tool)
     }
@@ -592,13 +620,34 @@ mod tests {
         assert_eq!(created.0.kind, "ask");
         assert_eq!(created.0.status, TaskStatus::Working);
 
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        server.tasks.wait_for_task(&created.0.task_id).await;
         let snapshot = server.task_get(Parameters(TaskIdInput {
             task_id: created.0.task_id,
         }))?;
         assert_eq!(snapshot.0.status, TaskStatus::Failed);
         assert!(snapshot.0.error.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn kind_description_handles_empty_list() {
+        assert_eq!(
+            kind_description(&[]),
+            "Enabled task type name from `guide`. No task types are currently enabled."
+        );
+    }
+
+    #[test]
+    fn cache_hints_gated_by_protocol_version() {
+        assert_eq!(cache_hints_for_protocol(None), (None, None));
+        assert_eq!(
+            cache_hints_for_protocol(Some(rmcp::model::ProtocolVersion::V_2025_03_26)),
+            (None, None)
+        );
+        assert_eq!(
+            cache_hints_for_protocol(Some(rmcp::model::ProtocolVersion::V_2026_07_28)),
+            (Some(0), Some(rmcp::model::CacheScope::Public))
+        );
     }
 
     #[test]

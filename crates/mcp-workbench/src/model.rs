@@ -243,6 +243,90 @@ pub struct CancelRequest {
     pub request_id: Option<String>,
 }
 
+/// Lifecycle state of an async MCP task returned by `task_*` tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Working,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Returns `true` when the task has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Working)
+    }
+
+    /// Lowercase wire representation matching the MCP JSON schema.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Response payload returned by `task_create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCreated {
+    pub task_id: String,
+    pub kind: String,
+    pub status: TaskStatus,
+    pub status_message: String,
+    pub poll_interval_ms: u64,
+}
+
+/// Detailed task view returned by `task_get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    pub task_id: String,
+    pub kind: String,
+    pub status: TaskStatus,
+    pub status_message: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Response payload returned by `task_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCancelled {
+    pub task_id: String,
+    pub status: TaskStatus,
+}
+
+/// Compact task entry returned by `task_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSummary {
+    pub task_id: String,
+    pub kind: String,
+    pub status: TaskStatus,
+    pub status_message: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+}
+
+/// Response payload returned by `task_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskListResponse {
+    pub tasks: Vec<TaskSummary>,
+}
+
 /// Request payload for `POST /api/mcp/probe-auth`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthProbeRequest {

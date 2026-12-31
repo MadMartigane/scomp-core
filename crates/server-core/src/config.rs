@@ -232,6 +232,12 @@ fn parse_raw(
     if turn_timeout_secs < 1 {
         return Err(invalid("assistant.turn_timeout_secs", "must be at least 1"));
     }
+    if turn_timeout_secs > scomp_storage::MAX_TTL_SECS {
+        return Err(invalid(
+            "assistant.turn_timeout_secs",
+            format!("must be at most {}", scomp_storage::MAX_TTL_SECS),
+        ));
+    }
     let permission_default = parse_env(env, "SCOMP_PERMISSION_DEFAULT")?
         .or(raw.assistant.permission_default)
         .unwrap_or_default();
@@ -239,6 +245,12 @@ fn parse_raw(
     let retention_margin_secs = parse_env(env, "SCOMP_TASK_RETENTION_MARGIN_SECS")?
         .or(raw.tasks.retention_margin_secs)
         .unwrap_or(DEFAULT_TASK_RETENTION_MARGIN_SECS);
+    if retention_margin_secs > scomp_storage::MAX_TTL_SECS {
+        return Err(invalid(
+            "tasks.retention_margin_secs",
+            format!("must be at most {}", scomp_storage::MAX_TTL_SECS),
+        ));
+    }
     let poll_interval_ms = parse_env(env, "SCOMP_TASK_POLL_INTERVAL_MS")?
         .or(raw.tasks.poll_interval_ms)
         .unwrap_or(DEFAULT_TASK_POLL_INTERVAL_MS);

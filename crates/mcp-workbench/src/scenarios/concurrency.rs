@@ -10,7 +10,7 @@ use crate::mcp_client::{
     McpEndpoint, ProgressRelay, call_task_cancel, call_task_create, call_task_get, connect,
     wait_for_task_terminal,
 };
-use crate::model::{SandboxOptions, WorkbenchError};
+use crate::model::{SandboxOptions, TaskStatus, WorkbenchError};
 
 pub(super) async fn run_concurrent_busy(ctx: &ScenarioContext) -> ScenarioOutcome {
     with_sandbox(ctx, SandboxOptions::default(), async |_, mcp_url, token| {
@@ -40,21 +40,13 @@ pub(super) async fn run_concurrent_busy(ctx: &ScenarioContext) -> ScenarioOutcom
         let client = connect(&endpoint, relay).await?;
 
         let created = call_task_create(&client, "ask", "slow-busy", Some(&conv_id)).await?;
-        let slow_task_id = created
-            .get("task_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| WorkbenchError::Mcp("slow-busy task_create missing task_id".to_owned()))?
-            .to_owned();
+        let slow_task_id = created.task_id;
 
         // Wait until the slow-busy turn has started and acquired the ACP session lock.
         let started = std::time::Instant::now();
         loop {
             let snap = call_task_get(&client, &slow_task_id).await?;
-            let status_msg = snap
-                .get("status_message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if status_msg != "starting" {
+            if snap.status_message != "starting" {
                 break;
             }
             if started.elapsed() > BUSY_PROGRESS_TIMEOUT {
@@ -112,16 +104,16 @@ pub(super) async fn run_concurrent_busy(ctx: &ScenarioContext) -> ScenarioOutcom
         .await?;
         let _ = client.cancel().await;
 
-        let slow_status = slow_snap
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let slow_answer = slow_snap.get("answer").and_then(serde_json::Value::as_str);
-        let slow_ok = slow_status == "completed" && slow_answer == Some("slow-busy: done");
+        let slow_ok = slow_snap.status == TaskStatus::Completed
+            && slow_snap.answer.as_deref() == Some("slow-busy: done");
         steps.push(step(
             "In-flight slow-busy completes",
             slow_ok,
-            format!("status={slow_status}, answer={slow_answer:?}"),
+            format!(
+                "status={}, answer={:?}",
+                slow_snap.status.as_str(),
+                slow_snap.answer
+            ),
         ));
 
         let all_ok = steps.iter().all(|s| s.passed);
@@ -208,27 +200,114 @@ pub(super) async fn run_timeout_cancel(ctx: &ScenarioContext) -> ScenarioOutcome
         let cancel_url = restarted.mcp_url.ok_or_else(|| {
             WorkbenchError::Sandbox("restarted sandbox missing mcp_url".to_owned())
         })?;
+
+        let cancel_seed = ask_turn(
+            &cancel_url,
+            Some(token),
+            "scenario-cancel-seed",
+            "hello",
+            None,
+            ASK_TIMEOUT,
+            ctx.broadcaster.clone(),
+        )
+        .await?;
+        let cancel_conv_id = cancel_seed.conversation_id.ok_or_else(|| {
+            WorkbenchError::Mcp("cancel seed turn did not return conversation_id".to_owned())
+        })?;
+
         let endpoint = McpEndpoint::http(&cancel_url, Some(token));
         let client = connect(&endpoint, ProgressRelay::new("scenario-task-cancel", None)).await?;
-        let created = call_task_create(&client, "ask", "sleep", None).await?;
-        let task_id = created
-            .get("task_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| WorkbenchError::Mcp("task_create missing task_id".to_owned()))?
-            .to_owned();
-        let cancel_res = call_task_cancel(&client, &task_id).await?;
+        let created = call_task_create(&client, "ask", "sleep", Some(&cancel_conv_id)).await?;
+
+        // `fake-acp-agent`'s "sleep" turn emits no progress updates before waiting on cancel, so
+        // probe the conversation turn lock to confirm TurnGuard is registered before cancelling.
+        let started = std::time::Instant::now();
+        loop {
+            let probe = ask_turn(
+                &cancel_url,
+                Some(token),
+                "scenario-cancel-probe",
+                "hello",
+                Some(&cancel_conv_id),
+                ASK_TIMEOUT,
+                None,
+            )
+            .await?;
+            if !probe.ok
+                && probe
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("a turn is already running in this conversation"))
+            {
+                break;
+            }
+            if started.elapsed() > BUSY_PROGRESS_TIMEOUT {
+                let _ = client.cancel().await;
+                return Err(WorkbenchError::Mcp(
+                    "timed out waiting for sleep task to acquire turn lock".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let cancel_res = call_task_cancel(&client, &created.task_id).await?;
+        let terminal = wait_for_task_terminal(
+            &client,
+            &created.task_id,
+            ASK_TIMEOUT,
+            Duration::from_millis(50),
+        )
+        .await?;
         let _ = client.cancel().await;
         let cancel_ok =
-            cancel_res.get("status").and_then(serde_json::Value::as_str) == Some("cancelled");
+            cancel_res.status == TaskStatus::Cancelled && terminal.status == TaskStatus::Cancelled;
         steps.push(step(
             "task_cancel cancels active sleep task",
             cancel_ok,
-            format!("response={cancel_res}"),
+            format!(
+                "cancel_status={}, terminal_status={}",
+                cancel_res.status.as_str(),
+                terminal.status.as_str()
+            ),
+        ));
+
+        let verify_started = std::time::Instant::now();
+        let cancel_session_resp = loop {
+            let resp = ask_turn(
+                &cancel_url,
+                Some(token),
+                "scenario-cancel-verify",
+                "session",
+                Some(&cancel_conv_id),
+                ASK_TIMEOUT,
+                ctx.broadcaster.clone(),
+            )
+            .await?;
+            if !resp.ok
+                && resp
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("a turn is already running in this conversation"))
+                && verify_started.elapsed() < BUSY_PROGRESS_TIMEOUT
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            break resp;
+        };
+        let cancel_session_answer = cancel_session_resp.answer.clone().unwrap_or_default();
+        let cancel_acp_ok = cancel_session_resp.ok
+            && parse_session_answer(&cancel_session_answer, false, 1).is_ok();
+        steps.push(step(
+            "Verify ACP cancelled=1 after task_cancel",
+            cancel_acp_ok,
+            format!("answer=\"{cancel_session_answer}\""),
         ));
 
         let all_ok = steps.iter().all(|s| s.passed);
         let summary = if all_ok {
-            "Turn timed out after 1s (cancelled=1) and task_cancel stopped active task".to_owned()
+            "Turn timed out after 1s (cancelled=1) and task_cancel stopped active task (cancelled=1)"
+                .to_owned()
         } else {
             "Timeout or task_cancel check failed".to_owned()
         };

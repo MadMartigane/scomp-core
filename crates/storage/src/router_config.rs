@@ -418,7 +418,7 @@ fn to_sqlite_i64(value: u64, field: &str) -> Result<i64, StoreError> {
         .map_err(|_| StoreError::InvalidData(format!("{field} exceeds SQLite integer range")))
 }
 
-fn from_sqlite_u64(value: i64, field: &str) -> Result<u64, StoreError> {
+pub(crate) fn from_sqlite_u64(value: i64, field: &str) -> Result<u64, StoreError> {
     u64::try_from(value)
         .map_err(|_| StoreError::InvalidData(format!("{field} must be non-negative")))
 }
@@ -431,7 +431,7 @@ fn from_sqlite_i32(value: i64, field: &str) -> Result<i32, StoreError> {
     i32::try_from(value).map_err(|_| StoreError::InvalidData(format!("{field} out of i32 range")))
 }
 
-fn from_sqlite_bool(value: i64, field: &str) -> Result<bool, StoreError> {
+pub(crate) fn from_sqlite_bool(value: i64, field: &str) -> Result<bool, StoreError> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
@@ -441,7 +441,7 @@ fn from_sqlite_bool(value: i64, field: &str) -> Result<bool, StoreError> {
     }
 }
 
-fn map_insert_error(err: rusqlite::Error, conflict_msg: String) -> StoreError {
+pub(crate) fn map_insert_error(err: rusqlite::Error, conflict_msg: String) -> StoreError {
     if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err
         && ffi_err.code == rusqlite::ErrorCode::ConstraintViolation
         && matches!(
@@ -454,7 +454,7 @@ fn map_insert_error(err: rusqlite::Error, conflict_msg: String) -> StoreError {
     StoreError::Sqlite(err)
 }
 
-fn collect_rows<T>(
+pub(crate) fn collect_rows<T>(
     rows: impl Iterator<Item = rusqlite::Result<Result<T, StoreError>>>,
 ) -> Result<Vec<T>, StoreError> {
     let mut out = Vec::new();
