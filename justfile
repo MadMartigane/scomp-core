@@ -96,6 +96,11 @@ hash-password:
 config-init *ARGS:
     cargo run --locked -q -p scomp-core -- init "$@"
 
+# Test an ACP harness connection with a "ping" prompt (and run interactive login if auth is required)
+[positional-arguments]
+check-harness *ARGS:
+    cargo run --locked -q -p scomp-core -- check-harness "$@"
+
 # Update dependencies in Cargo.lock to the latest SemVer-compatible versions (respects pins in Cargo.toml)
 update:
     cargo update
