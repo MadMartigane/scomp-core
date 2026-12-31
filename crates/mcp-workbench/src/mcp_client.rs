@@ -380,27 +380,30 @@ pub async fn poll_task_to_completion(
     let deadline = timeout.map(|dur| Instant::now() + dur);
     let mut last_status_message: Option<String> = None;
 
-    loop {
-        tokio::select! {
-            () = wait_for_cancel(cancel_token.as_ref()) => {
-                let _ = client
+    tokio::select! {
+        () = wait_for_cancel(cancel_token.as_ref()) => {
+            let _ = client
+                .peer()
+                .cancel_task(CancelTaskParams::new(task_id.clone()))
+                .await;
+            Err(WorkbenchError::Cancelled)
+        }
+        () = wait_for_deadline(deadline) => {
+            let _ = client
+                .peer()
+                .cancel_task(CancelTaskParams::new(task_id.clone()))
+                .await;
+            let secs = timeout.map_or(0, |d| d.as_secs());
+            Err(WorkbenchError::Mcp(format!(
+                "ask_assistant timed out after {secs}s"
+            )))
+        }
+        res = async {
+            loop {
+                let info = client
                     .peer()
-                    .cancel_task(CancelTaskParams::new(task_id.clone()))
-                    .await;
-                return Err(WorkbenchError::Cancelled);
-            }
-            () = wait_for_deadline(deadline) => {
-                let _ = client
-                    .peer()
-                    .cancel_task(CancelTaskParams::new(task_id.clone()))
-                    .await;
-                let secs = timeout.map_or(0, |d| d.as_secs());
-                return Err(WorkbenchError::Mcp(format!(
-                    "ask_assistant timed out after {secs}s"
-                )));
-            }
-            info_res = client.peer().get_task(GetTaskParams::new(task_id.clone())) => {
-                let info = info_res
+                    .get_task(GetTaskParams::new(task_id.clone()))
+                    .await
                     .map_err(|err| WorkbenchError::Mcp(format!("tasks/get failed: {err}")))?;
                 if let Some(msg) = info.task.task.status_message.as_deref()
                     && !msg.is_empty()
@@ -436,29 +439,9 @@ pub async fn poll_task_to_completion(
                         )));
                     }
                 }
+                tokio::time::sleep(poll_interval).await;
             }
-        }
-
-        tokio::select! {
-            () = tokio::time::sleep(poll_interval) => {}
-            () = wait_for_cancel(cancel_token.as_ref()) => {
-                let _ = client
-                    .peer()
-                    .cancel_task(CancelTaskParams::new(task_id.clone()))
-                    .await;
-                return Err(WorkbenchError::Cancelled);
-            }
-            () = wait_for_deadline(deadline) => {
-                let _ = client
-                    .peer()
-                    .cancel_task(CancelTaskParams::new(task_id.clone()))
-                    .await;
-                let secs = timeout.map_or(0, |d| d.as_secs());
-                return Err(WorkbenchError::Mcp(format!(
-                    "ask_assistant timed out after {secs}s"
-                )));
-            }
-        }
+        } => res,
     }
 }
 

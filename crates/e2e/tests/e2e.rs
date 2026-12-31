@@ -190,8 +190,8 @@ struct ProgressCounter {
 }
 
 impl ProgressCounter {
-    fn count(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
+    fn messages(&self) -> Vec<String> {
+        self.messages.lock().unwrap().clone()
     }
 
     fn record_status(&self, message: &str) {
@@ -567,7 +567,11 @@ async fn http_answers_with_progress() {
         let client = http_client(&running, &secret, &progress).await;
         let (answer, _) = answer_of(&ask_with_progress(&client, &progress, "hello", None).await);
         assert_eq!(answer, "echo: hello");
-        assert!(progress.count() >= 1);
+        let messages = progress.messages();
+        assert!(
+            messages.iter().any(|msg| msg == "writing answer"),
+            "expected ACP progress label in statusMessage updates, got {messages:?}"
+        );
         let _ = client.cancel().await;
         running.shutdown().await;
     })
@@ -2096,8 +2100,19 @@ async fn http_cross_client_task_share_poll_and_cancel() {
         assert_eq!(answer, "slow-busy: done");
         assert!(is_conversation_id(&conv_id), "bad id {conv_id}");
 
-        // Client A starts a sleeping turn; Client B cancels it; Client A observes Cancelled.
+        // Client A starts a sleeping turn; confirm it holds the conversation turn lock before
+        // Client B cancels it so TurnGuard is registered and fake-acp-agent records cancelled=1.
         let (sleep_task_id, sleep_create) = start_ask(&client_a, "sleep", Some(&conv_id)).await;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let probe = ask(&client_b, "hello", Some(&conv_id)).await;
+            if probe.is_error == Some(true)
+                && error_text(&probe).contains("a turn is already running in this conversation")
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
         client_b
             .peer()
             .cancel_task(CancelTaskParams::new(sleep_task_id.clone()))
