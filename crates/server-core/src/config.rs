@@ -12,6 +12,7 @@ const DEFAULT_CONFIG_FILE: &str = "scomp.toml";
 const DEFAULT_DATABASE: &str = "data/scomp.db";
 const DEFAULT_WORKDIR: &str = "workspace";
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_TASK_RETENTION_MARGIN_SECS: u64 = 300;
 const DEFAULT_HTTP_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 const DEFAULT_ADMIN_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788);
 const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -22,8 +23,50 @@ const EXAMPLE_CONFIG: &str = include_str!("../../../scomp.example.toml");
 pub struct Config {
     pub database: PathBuf,
     pub assistant: AssistantConfig,
+    pub tasks: TasksConfig,
     pub http: HttpConfig,
     pub admin: AdminConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TasksConfig {
+    pub retention_margin_secs: u64,
+    pub ask_assistant_ttl_secs: Option<u64>,
+    pub clarify_ttl_secs: Option<u64>,
+    pub ship_ttl_secs: Option<u64>,
+}
+
+impl Default for TasksConfig {
+    fn default() -> Self {
+        Self {
+            retention_margin_secs: DEFAULT_TASK_RETENTION_MARGIN_SECS,
+            ask_assistant_ttl_secs: None,
+            clarify_ttl_secs: None,
+            ship_ttl_secs: None,
+        }
+    }
+}
+
+impl TasksConfig {
+    /// Returns the effective MCP task TTL for `tool_name`.
+    pub fn ttl_for_tool(
+        &self,
+        tool_name: &str,
+        effective_turn_timeout_secs: u64,
+    ) -> std::time::Duration {
+        let override_secs = match tool_name {
+            "ask_assistant" => self.ask_assistant_ttl_secs,
+            "clarify" => self.clarify_ttl_secs,
+            "ship" => self.ship_ttl_secs,
+            _ => None,
+        };
+        let secs = override_secs
+            .unwrap_or_else(|| {
+                effective_turn_timeout_secs.saturating_add(self.retention_margin_secs)
+            })
+            .max(1);
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,9 +135,20 @@ struct RawConfig {
     #[serde(default)]
     assistant: RawAssistant,
     #[serde(default)]
+    tasks: RawTasks,
+    #[serde(default)]
     http: RawHttp,
     #[serde(default)]
     admin: RawAdmin,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawTasks {
+    retention_margin_secs: Option<u64>,
+    ask_assistant_ttl_secs: Option<u64>,
+    clarify_ttl_secs: Option<u64>,
+    ship_ttl_secs: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -218,6 +272,30 @@ fn parse_raw(
         .or(raw.assistant.permission_default)
         .unwrap_or_default();
 
+    let retention_margin_secs = parse_env(env, "SCOMP_TASK_RETENTION_MARGIN_SECS")?
+        .or(raw.tasks.retention_margin_secs)
+        .unwrap_or(DEFAULT_TASK_RETENTION_MARGIN_SECS);
+    let ask_assistant_ttl_secs =
+        parse_env(env, "SCOMP_TASK_ASK_ASSISTANT_TTL_SECS")?.or(raw.tasks.ask_assistant_ttl_secs);
+    let clarify_ttl_secs =
+        parse_env(env, "SCOMP_TASK_CLARIFY_TTL_SECS")?.or(raw.tasks.clarify_ttl_secs);
+    let ship_ttl_secs = parse_env(env, "SCOMP_TASK_SHIP_TTL_SECS")?.or(raw.tasks.ship_ttl_secs);
+    for (field, value) in [
+        ("tasks.ask_assistant_ttl_secs", ask_assistant_ttl_secs),
+        ("tasks.clarify_ttl_secs", clarify_ttl_secs),
+        ("tasks.ship_ttl_secs", ship_ttl_secs),
+    ] {
+        if value == Some(0) {
+            return Err(invalid(field, "must be at least 1"));
+        }
+    }
+    let tasks = TasksConfig {
+        retention_margin_secs,
+        ask_assistant_ttl_secs,
+        clarify_ttl_secs,
+        ship_ttl_secs,
+    };
+
     let allowed_hosts = match raw.http.allowed_hosts {
         Some(hosts) if hosts.is_empty() => {
             return Err(invalid("http.allowed_hosts", "must not be empty"));
@@ -254,6 +332,7 @@ fn parse_raw(
             turn_timeout_secs,
             permission_default,
         },
+        tasks,
         http,
         admin,
     })
@@ -445,6 +524,11 @@ mod tests {
         assert_eq!(config.database, Path::new("/base/data/scomp.db"));
         assert_eq!(config.assistant.workdir, Path::new("/base/workspace"));
         assert_eq!(config.assistant.turn_timeout_secs, 600);
+        assert_eq!(config.tasks.retention_margin_secs, 300);
+        assert_eq!(
+            config.tasks.ttl_for_tool("ask_assistant", 600),
+            std::time::Duration::from_secs(900)
+        );
         assert_eq!(
             config.assistant.permission_default,
             PermissionDefault::Reject
@@ -691,5 +775,57 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
         let summary = summarize_text(true, text, Path::new(BASE))?;
         assert_eq!(summary.database, "dir\nscomp.db");
         Ok(())
+    }
+
+    #[test]
+    fn tasks_env_overrides_and_zero_retention_margin() -> TestResult {
+        let env = |name: &str| match name {
+            "SCOMP_TASK_RETENTION_MARGIN_SECS" => Some("0".to_owned()),
+            "SCOMP_TASK_ASK_ASSISTANT_TTL_SECS" => Some("45".to_owned()),
+            _ => None,
+        };
+        let config = parse_with(
+            "[tasks]\nretention_margin_secs = 120\nask_assistant_ttl_secs = 90\nclarify_ttl_secs = 180\n",
+            &env,
+        )?;
+        assert_eq!(config.tasks.retention_margin_secs, 0);
+        assert_eq!(config.tasks.ask_assistant_ttl_secs, Some(45));
+        assert_eq!(config.tasks.clarify_ttl_secs, Some(180));
+        assert_eq!(config.tasks.ship_ttl_secs, None);
+        assert_eq!(
+            config.tasks.ttl_for_tool("ask_assistant", 600),
+            std::time::Duration::from_secs(45)
+        );
+        assert_eq!(
+            config.tasks.ttl_for_tool("clarify", 600),
+            std::time::Duration::from_secs(180)
+        );
+        assert_eq!(
+            config.tasks.ttl_for_tool("ship", 600),
+            std::time::Duration::from_secs(600)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tasks_zero_per_tool_ttl_and_unknown_key_are_rejected() {
+        for (toml, expected) in [
+            (
+                "[tasks]\nask_assistant_ttl_secs = 0\n",
+                "tasks.ask_assistant_ttl_secs",
+            ),
+            ("[tasks]\nclarify_ttl_secs = 0\n", "tasks.clarify_ttl_secs"),
+            ("[tasks]\nship_ttl_secs = 0\n", "tasks.ship_ttl_secs"),
+        ] {
+            let result = parse_with(toml, &no_env);
+            assert!(matches!(
+                result,
+                Err(ConfigError::Invalid { ref name, .. }) if name == expected
+            ));
+        }
+        assert!(matches!(
+            parse_with("[tasks]\nbogus = 1\n", &no_env),
+            Err(ConfigError::Toml(_))
+        ));
     }
 }
