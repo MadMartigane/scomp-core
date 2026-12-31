@@ -60,6 +60,18 @@ Over Streamable HTTP: endpoint `http://127.0.0.1:8787/mcp` with the header `Auth
 
 The input of the three ACP tools (`ask_assistant`, `clarify`, `ship`) is `{question, conversation_id?}` and their output is `{answer, conversation_id}`. Pass the returned `conversation_id` back to continue the conversation.
 
+### Async MCP Tasks (`io.modelcontextprotocol/tasks`)
+
+`ask_assistant`, `clarify`, and `ship` execute asynchronously via the native **MCP Tasks extension (SEP-2663, `io.modelcontextprotocol/tasks`, protocol `2026-07-28`)** and return `{answer, conversation_id}` when polled to terminal `completed`.
+
+- **Required client capability**: Clients that do not declare `io.modelcontextprotocol/tasks` are explicitly rejected with JSON-RPC `-32021` (`missing_required_client_capability`). There is no silent synchronous fallback.
+- **Synchronous tools**: `guide`, `recall`, `note`, `search`, and `forget` remain synchronous and do not require the tasks extension.
+- **Progress and polling**: Progress updates are exposed via `statusMessage` when polling `tasks/get` (not `notifications/progress` or `subscriptions/listen`).
+- **Cancellation**: Calling `tasks/cancel` cooperatively cancels the running turn by forwarding ACP `session/cancel` to the harness and settling the task as `cancelled`.
+- **Concurrency**: Concurrent turns targeting the same `conversation_id` fail with `HarnessError::Busy` (returned as a completed task result with `isError: true`).
+- **Error semantics**: Pre-spawn validation errors (such as an empty question or unknown `conversation_id`) return an immediate `CallToolResult` error without creating a task. Runtime harness or storage errors complete the task with `isError: true`. Unknown or evicted task IDs return JSON-RPC `-32602` (`INVALID_PARAMS`).
+- **Trust model and restarts**: A single `scomp-core` instance serves a single operator over Streamable HTTP; all authenticated HTTP clients share the server's in-memory task manager with no per-token task isolation, and `stdio` remains single-client with no cross-client task sharing. Task state is ephemeral in memory and is lost on server restart (both in-flight and completed tasks), while SQLite `conversation_id` routing metadata survives and can still resume sessions.
+
 ### Conversation history
 
 `GET http://127.0.0.1:8787/conversations/{id}/history` with `Authorization: Bearer <token>` replays a conversation directly via ACP `session/load` (no message history is persisted in SQLite). Responses include `Cache-Control: no-store`.
@@ -89,6 +101,12 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | `http.allowed_origins`        | `[]`                                 | `SCOMP_HTTP_ALLOWED_ORIGINS` (comma-separated) |
 | `admin.bind`                  | `"127.0.0.1:8788"`                   | `SCOMP_ADMIN_BIND`            |
 | `admin.password_hash`         | absent (login disabled)              | `SCOMP_ADMIN_PASSWORD_HASH`   |
+| `tasks.retention_margin_secs` | `300`                                | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
+| `tasks.ask_assistant_ttl_secs`| unset (at least 1 when set)          | `SCOMP_TASK_ASK_ASSISTANT_TTL_SECS` |
+| `tasks.clarify_ttl_secs`      | unset (at least 1 when set)          | `SCOMP_TASK_CLARIFY_TTL_SECS` |
+| `tasks.ship_ttl_secs`         | unset (at least 1 when set)          | `SCOMP_TASK_SHIP_TTL_SECS`    |
+
+Each task's TTL defaults to `effective_turn_timeout_secs + tasks.retention_margin_secs` (`600 + 300 = 900s` with defaults, not `rmcp`'s 300s default), unless overridden for that tool. Because `rmcp`'s `TaskManager` retains terminal tasks for an additional `ttl_ms` past `terminal_at` (sweeping opportunistically on subsequent task calls), this margin keeps completed results observable after `turn_timeout` fires.
 
 Hot runtime configuration (ACP harnesses, default harness, router policy, and routing rules) is stored in SQLite and managed via the Admin UI.
 
@@ -127,7 +145,7 @@ The tests use the in-repo fake ACP agent: no network and no real harness. `just 
 - `just dev-all`: start the Real Server (`scomp-core` from `scomp.toml`) and the MCP Client Simulator together.
 - `just workbench`: start the MCP Client Simulator web UI standalone.
 - `just verify-mcp all --target sandbox`: run all 10 automated MCP verification scenarios from the CLI.
-- `just mcp-ask "<question>"`: send a single `ask_assistant` request with live progress output.
+- `just mcp-ask "<question>"`: send a single `ask_assistant` task request with `statusMessage` progress output.
 
 ## Releases
 
