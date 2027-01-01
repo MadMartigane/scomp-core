@@ -4,6 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+use crate::util::constant_time_eq;
+
 /// RFC 7636 unreserved characters (ALPHA / DIGIT / "-" / "." / "_" / "~").
 fn is_unreserved(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
@@ -19,24 +21,12 @@ pub fn s256_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// Constant-time equality for equal-length strings.
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.bytes().zip(right.bytes()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 /// Verifies a PKCE S256 pair against a stored challenge. Any method other
 /// than `S256` (notably `plain`) is refused.
 pub fn verify_s256(verifier: &str, challenge: &str, method: &str) -> bool {
     method == "S256"
         && valid_verifier(verifier)
-        && constant_time_eq(&s256_challenge(verifier), challenge)
+        && constant_time_eq(s256_challenge(verifier).as_bytes(), challenge.as_bytes())
 }
 
 #[cfg(test)]

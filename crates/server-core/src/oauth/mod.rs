@@ -8,6 +8,7 @@ pub mod metadata;
 pub mod pkce;
 pub mod register;
 pub mod token;
+pub(crate) mod util;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -5,6 +5,7 @@ pub mod config;
 mod http_security;
 mod mcp;
 pub mod oauth;
+pub(crate) mod util;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -677,6 +678,7 @@ pub fn main_entry() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::now_secs;
     use axum::http::StatusCode;
     use axum::http::header::CACHE_CONTROL;
     use axum::response::Response;
@@ -1490,13 +1492,6 @@ has_password=true
             .oneshot(builder.body(body).unwrap())
             .await
             .unwrap()
-    }
-
-    fn now_secs() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or(0)
     }
 
     #[tokio::test]

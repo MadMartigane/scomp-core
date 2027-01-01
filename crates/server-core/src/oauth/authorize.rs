@@ -3,8 +3,7 @@
 //! Errors are always answered directly with 400, never via redirect
 //! (open-redirect prevention).
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
@@ -16,7 +15,9 @@ use axum::routing::{get, post};
 use scomp_admin_api::session_cookie_header;
 use scomp_storage::{OAuthCodeInput, random_hex};
 
-use super::{OAuthState, PendingAuth};
+use super::{OAuthState, PendingAuth, util::parse_form};
+
+use crate::util::now_secs;
 
 /// Session cookie max age, matching admin-api's 8 h session TTL.
 const SESSION_MAX_AGE: Duration = Duration::from_secs(28_800);
@@ -35,13 +36,6 @@ pub fn router() -> Router<OAuthState> {
         .route("/oauth/authorize/decision", post(authorize_decision))
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 /// Escapes text interpolated into HTML (elements and attributes).
 fn html_escape(value: &str) -> String {
     value
@@ -50,13 +44,6 @@ fn html_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
-}
-
-/// Parses a query string or `application/x-www-form-urlencoded` body.
-fn parse_form(input: &[u8]) -> HashMap<String, String> {
-    form_urlencoded::parse(input)
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect()
 }
 
 fn error_response(status: StatusCode, code: &str) -> Response {
@@ -309,6 +296,7 @@ async fn authorize_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::now_secs;
     use axum::body::Body;
     use axum::http::Request;
     use scomp_storage::Store;

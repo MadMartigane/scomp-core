@@ -1,9 +1,6 @@
 //! Token endpoint: authorization-code exchange and refresh-token rotation
 //! (RFC 6749 + OAuth 2.1 rotation with family reuse detection).
 
-use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -13,25 +10,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use scomp_storage::{OAuthTokenPair, OAuthTokenTtl, hash_secret};
 
-use super::OAuthState;
+use super::{OAuthState, util::parse_form};
+
+use crate::util::now_secs;
 
 /// Token route (public; public clients are PKCE-bound, no client auth).
 pub fn router() -> Router<OAuthState> {
     Router::new().route("/oauth/token", post(token))
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Parses an `application/x-www-form-urlencoded` body.
-fn parse_form(input: &[u8]) -> HashMap<String, String> {
-    form_urlencoded::parse(input)
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect()
 }
 
 /// Token endpoint responses always carry `Cache-Control: no-store`.
@@ -128,6 +113,7 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::now_secs;
     use axum::body::Body;
     use axum::http::Request;
     use scomp_storage::{OAuthCodeInput, random_hex};

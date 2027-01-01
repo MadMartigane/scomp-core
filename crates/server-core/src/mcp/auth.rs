@@ -53,18 +53,13 @@ pub(crate) async fn require_api_token(
 
 pub(crate) use crate::oauth::OAuthAuthInfo;
 
+use crate::util::{constant_time_eq, now_secs};
+
 /// Middleware state for the dual static-Bearer/OAuth token check.
 #[derive(Clone)]
 pub(crate) struct McpAuthState {
     pub store: Store,
     pub oauth: Option<OAuthAuthInfo>,
-}
-
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// D18 401 shape: OAuth enabled → parameterized header (plus
@@ -131,17 +126,6 @@ pub(crate) async fn require_mcp_auth(
     unauthorized_oauth(state.oauth.as_ref(), true)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 /// Lets a request through only when it carries the per-process internal token.
 pub(crate) async fn require_internal_token(
     State(expected_hash): State<Arc<str>>,
@@ -160,6 +144,7 @@ pub(crate) async fn require_internal_token(
 
 #[cfg(test)]
 mod tests {
+    use crate::util::{constant_time_eq, now_secs};
     use axum::Router;
     use axum::body::Body;
     use axum::http::{HeaderValue, Request};
