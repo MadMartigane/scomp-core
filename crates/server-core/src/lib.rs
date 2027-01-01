@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use config::{Config, ConfigError};
 use http_security::{HttpSecurity, validate_host_and_origin};
 use mcp::assistant::AssistantServer;
-use mcp::auth::require_api_token;
+use mcp::auth::{McpAuthState, OAuthAuthInfo, require_mcp_auth};
 use mcp::memory::{self, InternalMcp};
 use mcp::tasks::TaskRegistry;
 
@@ -231,12 +231,33 @@ fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken
     })
 }
 
+/// Splits an absolute URL into its origin (`scheme://authority`) and host
+/// part, for augmenting the Host/Origin allowlists with the issuer.
+fn url_origin_and_host(url: &str) -> (String, String) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (String::new(), String::new());
+    };
+    let end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed
+            .find(']')
+            .map_or(authority, |end| &bracketed[..end])
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        &authority[..end]
+    };
+    (format!("{scheme}://{authority}"), host.to_owned())
+}
+
 /// Starts the Streamable HTTP MCP endpoint and the admin server.
 pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let core = setup(&config).await?;
     let Config { http, admin, .. } = config;
-    let history_security =
-        HttpSecurity::new(http.allowed_hosts.clone(), http.allowed_origins.clone());
+    let oauth_config = config.oauth;
+    let allowed_hosts = http.allowed_hosts.clone();
+    let allowed_origins = http.allowed_origins.clone();
+    let history_security = HttpSecurity::new(allowed_hosts.clone(), allowed_origins.clone());
 
     let server = core.server;
     let service = StreamableHttpService::new(
@@ -244,8 +265,8 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
-            .with_allowed_hosts(http.allowed_hosts)
-            .with_allowed_origins(http.allowed_origins)
+            .with_allowed_hosts(allowed_hosts.clone())
+            .with_allowed_origins(allowed_origins.clone())
             .enforce_origin_validation()
             .with_cancellation_token(core.cancel.child_token()),
     );
@@ -255,18 +276,84 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         Arc::clone(&core.harness_name),
         Arc::clone(&core.harness),
     );
-    let mcp_router = Router::new()
-        .route_service("/mcp", service)
-        .merge(history_router(history_state, history_security))
-        .layer(middleware::from_fn_with_state(mcp_store, require_api_token));
     let mcp_listener = TcpListener::bind(http.bind).await?;
     let mcp_addr = mcp_listener.local_addr()?;
 
-    let admin_router = scomp_admin_api::router(
-        AdminState::new(core.store, admin.password_hash, core.base_workdir)?
-            .with_harness(core.harness_name, Arc::clone(&core.harness))
-            .with_active_task_counter(core.task_registry.active_count_handle()),
-    );
+    // D17: issuer resolution after binding the MCP listener. An explicit
+    // `oauth.issuer` wins; otherwise a loopback bind derives
+    // `http://<bound addr>`; a non-loopback bind without an issuer is a
+    // startup error.
+    let bind_loopback = match mcp_addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback(),
+    };
+    let oauth_target = if oauth_config.enabled {
+        let issuer = match &oauth_config.issuer {
+            Some(issuer) => issuer.clone(),
+            None if bind_loopback => format!("http://{mcp_addr}"),
+            None => {
+                return Err(RunError::Config(ConfigError::Invalid {
+                    name: "oauth.issuer".to_owned(),
+                    message: "oauth.issuer is required when oauth.enabled = true and http.bind is not a loopback address".to_owned(),
+                }));
+            }
+        };
+        let resource = oauth_config
+            .resource
+            .clone()
+            .unwrap_or_else(|| format!("{issuer}/mcp"));
+        Some((issuer, resource))
+    } else {
+        None
+    };
+
+    // One shared AdminState: cloned into the admin router and the OAuth
+    // state, so both surfaces share the same session map (Arc<Mutex>).
+    let admin_state = AdminState::new(
+        core.store.clone(),
+        admin.password_hash.clone(),
+        core.base_workdir,
+    )?
+    .with_harness(core.harness_name, Arc::clone(&core.harness))
+    .with_active_task_counter(core.task_registry.active_count_handle());
+    let admin_router = scomp_admin_api::router(admin_state.clone());
+
+    let auth_state = McpAuthState {
+        store: mcp_store,
+        oauth: oauth_target.as_ref().map(|(issuer, resource)| OAuthAuthInfo {
+            issuer: issuer.clone(),
+            resource: resource.clone(),
+        }),
+    };
+    // The auth layer applies only to the routes added before it; the OAuth
+    // router is merged afterwards so its endpoints stay public (D19).
+    let mut mcp_router = Router::new()
+        .route_service("/mcp", service)
+        .merge(history_router(history_state, history_security))
+        .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
+
+    if let Some((issuer, resource)) = oauth_target {
+        let oauth_state = oauth::OAuthState::new(
+            core.store.clone(),
+            issuer.clone(),
+            resource,
+            &oauth_config,
+            admin_state,
+            admin.password_hash.clone(),
+        );
+        // Same-issuer browser form posts must pass Host/Origin validation
+        // while foreign Host/Origin values are rejected (403).
+        let (issuer_origin, issuer_host) = url_origin_and_host(&issuer);
+        let mut hosts = allowed_hosts.clone();
+        hosts.push(issuer_host);
+        let mut origins = allowed_origins.clone();
+        origins.push(issuer_origin);
+        let oauth_router = oauth::router(oauth_state).layer(middleware::from_fn_with_state(
+            HttpSecurity::new(hosts, origins),
+            validate_host_and_origin,
+        ));
+        mcp_router = mcp_router.merge(oauth_router);
+    }
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
 
@@ -1061,7 +1148,7 @@ has_password=true
     ) -> Router {
         let state = HistoryState::new(store.clone(), Arc::from(harness_name), harness);
         history_router(state, HttpSecurity::new(allowed_hosts, allowed_origins)).layer(
-            middleware::from_fn_with_state(store.clone(), require_api_token),
+            middleware::from_fn_with_state(store.clone(), mcp::auth::require_api_token),
         )
     }
 

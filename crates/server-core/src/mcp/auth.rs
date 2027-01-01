@@ -28,6 +28,9 @@ fn unauthorized() -> Response {
 }
 
 /// Lets a request through only when it carries a live API token.
+/// Test-only: production wiring uses [`require_mcp_auth`], which keeps the
+/// same static-token compat path.
+#[cfg(test)]
 pub(crate) async fn require_api_token(
     State(store): State<Store>,
     request: Request,
