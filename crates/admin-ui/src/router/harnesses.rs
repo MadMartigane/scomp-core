@@ -41,7 +41,64 @@ impl Default for HarnessOptions {
     }
 }
 
-pub(super) type HarnessSyncFn = Rc<dyn Fn(&[String]) -> Result<(), JsValue>>;
+/// Shared owned row model of one configured harness from `GET /api/router/harnesses`.
+/// Parsed once by `load_harnesses` and pushed through the sync funnel so dependent
+/// views (Runtime Status) reuse the identical config snapshot — no second config
+/// GET and no duplicate parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfiguredHarnessRow {
+    pub(crate) name: String,
+    pub(crate) command: String,
+    /// Display-ready model (`"-"` when the server returns no model).
+    pub(crate) model: String,
+    pub(crate) enabled: bool,
+}
+
+/// Parses the `GET /api/router/harnesses` response once into the shared row model.
+fn parse_configured_rows(body: &Value) -> Vec<ConfiguredHarnessRow> {
+    body.as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let model = field(item, "model");
+            ConfiguredHarnessRow {
+                name: field(item, "name"),
+                command: field(item, "command"),
+                model: if model.is_empty() {
+                    "-".to_owned()
+                } else {
+                    model
+                },
+                enabled: item["enabled"].as_bool().unwrap_or(false),
+            }
+        })
+        .collect()
+}
+
+/// Enabled harness names derived from the same parsed rows pushed to dependents.
+fn enabled_names_from_rows(rows: &[ConfiguredHarnessRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.enabled)
+        .map(|row| row.name.clone())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Owned payload pushed through the harnesses sync funnel on mount and after
+/// admin CRUD: enabled names for the policy/rules selects plus the parsed
+/// configured rows for dependent views. Borrowed only for the synchronous callback.
+pub(super) struct HarnessSyncPayload {
+    pub(super) enabled_names: Vec<String>,
+    pub(super) rows: Vec<ConfiguredHarnessRow>,
+}
+
+/// Expanded sync funnel: carries both the enabled names and the parsed rows.
+pub(super) type HarnessSyncFn = Rc<dyn Fn(&HarnessSyncPayload) -> Result<(), JsValue>>;
+
+/// Callback receiving the parsed configured rows pushed through the sync funnel
+/// on mount and after explicit admin CRUD (e.g. the Runtime Status reload).
+pub(crate) type HarnessesChangedFn = Rc<dyn Fn(&[ConfiguredHarnessRow])>;
 
 #[derive(Clone)]
 struct HarnessForm {
@@ -636,21 +693,23 @@ pub(super) async fn load_harness_options(view: &HarnessesView) -> Result<(), JsV
     Ok(())
 }
 
-/// Fetches harnesses, updates dependent panel `<select>` options, and renders the table.
+/// Fetches harnesses once, pushes the shared sync payload (enabled names + parsed
+/// rows) to dependent views, and renders the table.
 pub(super) async fn load_harnesses(view: &HarnessesView) -> Result<(), JsValue> {
     let Some(reply) = call("GET", "/api/router/harnesses", None).await? else {
         return Ok(());
     };
-    let harnesses = reply.body.as_array().map(Vec::as_slice).unwrap_or_default();
-    let enabled_names: Vec<String> = harnesses
-        .iter()
-        .filter(|item| item["enabled"].as_bool().unwrap_or(false))
-        .map(|item| field(item, "name"))
-        .filter(|name| !name.is_empty())
-        .collect();
-    (view.sync_harnesses)(&enabled_names)?;
+    // Parse the single config response once into the shared owned row model;
+    // enabled names and dependent views (Runtime Status) derive from these rows.
+    let configured_rows = parse_configured_rows(&reply.body);
+    let payload = HarnessSyncPayload {
+        enabled_names: enabled_names_from_rows(&configured_rows),
+        rows: configured_rows,
+    };
+    (view.sync_harnesses)(&payload)?;
 
-    let rows = harnesses
+    let items = reply.body.as_array().map(Vec::as_slice).unwrap_or_default();
+    let table_rows = items
         .iter()
         .map(|item| harness_row(view, item))
         .collect::<Result<Vec<_>, _>>()?;
@@ -659,7 +718,7 @@ pub(super) async fn load_harnesses(view: &HarnessesView) -> Result<(), JsValue> 
         &[
             "Name", "Command", "Status", "Domains", "Priority", "Timeout", "Actions",
         ],
-        &rows,
+        &table_rows,
     )
 }
 
@@ -919,5 +978,46 @@ mod tests {
         let err = build_harness_payload(&empty_cmd, true, &BTreeSet::new())
             .expect_err("empty command should fail");
         assert_eq!(err, "Command is required.");
+    }
+
+    #[test]
+    fn parse_configured_rows_projects_name_command_model_and_enabled() {
+        let body = json!([
+            {
+                "name": "claude-code",
+                "command": "agy",
+                "model": "gemini-test",
+                "enabled": true
+            },
+            { "name": "legacy", "command": "omp", "model": null, "enabled": false }
+        ]);
+        let rows = parse_configured_rows(&body);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "claude-code");
+        assert_eq!(rows[0].command, "agy");
+        assert_eq!(rows[0].model, "gemini-test");
+        assert!(rows[0].enabled);
+        assert_eq!(rows[1].name, "legacy");
+        assert_eq!(rows[1].command, "omp");
+        assert_eq!(rows[1].model, "-");
+        assert!(!rows[1].enabled);
+    }
+
+    #[test]
+    fn parse_configured_rows_handles_non_array_body() {
+        assert!(parse_configured_rows(&json!({ "error": "nope" })).is_empty());
+    }
+
+    #[test]
+    fn enabled_names_from_rows_derives_from_the_same_parsed_rows() {
+        let rows = parse_configured_rows(&json!([
+            { "name": "claude-code", "command": "agy", "model": null, "enabled": true },
+            { "name": "legacy", "command": "omp", "model": null, "enabled": false },
+            { "name": "", "command": "vibe-acp", "model": null, "enabled": true }
+        ]));
+        assert_eq!(
+            enabled_names_from_rows(&rows),
+            vec!["claude-code".to_owned()]
+        );
     }
 }

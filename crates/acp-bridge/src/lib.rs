@@ -154,6 +154,21 @@ pub enum HarnessError {
     Refused,
 }
 
+/// Wait-free snapshot of a harness's runtime state.
+///
+/// Returned by [`Harness::status`], which never waits: it reads atomics and, when
+/// the live-connection mutex is free, probes that connection without blocking, so
+/// polling never blocks behind a process spawn or an in-flight turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessStatus {
+    /// Whether the harness process is currently spawned (a live connection that
+    /// has not terminated exists). A connection that terminated while the harness
+    /// was idle is reported as not spawned.
+    pub spawned: bool,
+    /// Number of turns (`ask`/`load_session`) currently in flight.
+    pub active_turns: u64,
+}
+
 /// An agent harness able to answer questions; the seam that keeps other
 /// harness kinds possible without touching routing.
 pub trait Harness: Send + Sync {
@@ -169,6 +184,11 @@ pub trait Harness: Send + Sync {
     ) -> BoxFuture<'a, Result<LoadedSession, HarnessError>>;
 
     fn shutdown(&self) -> BoxFuture<'_, ()>;
+
+    /// Synchronous, wait-free runtime status: atomic loads only, no lock and
+    /// no await. Required (no default) so an implementation cannot fabricate
+    /// state it does not actually track.
+    fn status(&self) -> HarnessStatus;
 }
 
 #[cfg(test)]

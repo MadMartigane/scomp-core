@@ -372,7 +372,9 @@ impl rmcp::ServerHandler for AssistantServer {
 
 #[cfg(test)]
 mod tests {
-    use scomp_acp_bridge::{BoxFuture, HarnessError, LoadedSession, Progress, TurnOutcome};
+    use scomp_acp_bridge::{
+        BoxFuture, HarnessError, HarnessStatus, LoadedSession, Progress, TurnOutcome,
+    };
     use scomp_storage::TaskTypeInput;
     use tokio::sync::mpsc::UnboundedSender;
 
@@ -402,6 +404,13 @@ mod tests {
 
         fn shutdown(&self) -> BoxFuture<'_, ()> {
             Box::pin(async {})
+        }
+
+        fn status(&self) -> HarnessStatus {
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0,
+            }
         }
     }
 

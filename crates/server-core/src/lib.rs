@@ -263,7 +263,8 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
 
     let admin_router = scomp_admin_api::router(
         AdminState::new(core.store, admin.password_hash, core.base_workdir)?
-            .with_harness(core.harness_name, Arc::clone(&core.harness)),
+            .with_harness(core.harness_name, Arc::clone(&core.harness))
+            .with_active_task_counter(core.task_registry.active_count_handle()),
     );
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
@@ -592,7 +593,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::http::header::CACHE_CONTROL;
     use axum::response::Response;
-    use scomp_acp_bridge::{HarnessError, ReplayedItem};
+    use scomp_acp_bridge::{HarnessError, HarnessStatus, ReplayedItem};
 
     fn parse(args: &[&str]) -> Option<Invocation> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -1029,6 +1030,13 @@ has_password=true
 
         fn shutdown(&self) -> scomp_acp_bridge::BoxFuture<'_, ()> {
             Box::pin(async {})
+        }
+
+        fn status(&self) -> HarnessStatus {
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0,
+            }
         }
     }
 

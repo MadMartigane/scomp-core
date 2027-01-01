@@ -1703,6 +1703,119 @@ async fn acp_load_timeout_resets_connection_without_cancelling() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn acp_harness_exposes_wait_free_runtime_status() {
+    use std::sync::Arc;
+
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessStatus, PermissionDefault, Turn,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let harness = Arc::new(AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_timeout: Duration::from_secs(30),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        }));
+
+        // Before any turn the harness is not spawned and has no active turns.
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0
+            }
+        );
+
+        // A normal turn spawns the harness and leaves no active turn behind.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = harness
+            .ask(
+                Turn {
+                    session_id: None,
+                    question: "hello".to_owned(),
+                },
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.answer, "echo: hello");
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: true,
+                active_turns: 0
+            }
+        );
+
+        // The "sleep" prompt parks in the fake agent until cancelled; while
+        // that turn is in flight the status reports exactly one active turn.
+        let sleep_harness = Arc::clone(&harness);
+        let sleep_task = tokio::spawn(async move {
+            sleep_harness
+                .ask(
+                    Turn {
+                        session_id: None,
+                        question: "sleep".to_owned(),
+                    },
+                    tx,
+                )
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = harness.status();
+            if status.active_turns == 1 {
+                assert!(status.spawned, "sleep turn must run spawned");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for active_turns == 1, last status: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Aborting the in-flight turn drops it: the active turn count returns
+        // to 0 while the harness stays spawned.
+        sleep_task.abort();
+        let _ = sleep_task.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = harness.status();
+            if status.active_turns == 0 {
+                assert!(
+                    status.spawned,
+                    "aborting a turn must not unspawn the harness"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for active_turns == 0 after abort, last status: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Shutdown unspawns the harness.
+        harness.shutdown().await;
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0
+            }
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn admin_conversation_history_replays_and_returns_501_when_unsupported() {
     within(async {
         let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
