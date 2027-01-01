@@ -216,7 +216,7 @@ fn purge_expired_tx(tx: &Transaction<'_>, now: i64) -> Result<usize, StoreError>
 
 /// RFC 7636 verifier syntax: 43..=128 unreserved characters (ASCII
 /// alphanumeric or `-`, `.`, `_`, `~`).
-fn valid_code_verifier(verifier: &str) -> bool {
+pub fn valid_code_verifier(verifier: &str) -> bool {
     let bytes = verifier.as_bytes();
     (43..=128).contains(&bytes.len())
         && bytes
@@ -225,7 +225,7 @@ fn valid_code_verifier(verifier: &str) -> bool {
 }
 
 /// RFC 7636 S256 code challenge: base64url-no-pad of SHA-256(verifier).
-fn s256_challenge(verifier: &str) -> String {
+pub fn s256_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
@@ -244,7 +244,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Verifies a PKCE S256 pair per RFC 7636: the method must be `S256`, the
 /// verifier must satisfy the RFC 7636 syntax and its S256 challenge must
 /// match `challenge` (constant-time comparison).
-fn verify_pkce_s256(method: &str, challenge: &str, verifier: &str) -> bool {
+pub fn verify_pkce_s256(method: &str, challenge: &str, verifier: &str) -> bool {
     method == "S256"
         && valid_code_verifier(verifier)
         && constant_time_eq(s256_challenge(verifier).as_bytes(), challenge.as_bytes())

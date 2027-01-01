@@ -1813,7 +1813,6 @@ name = "scomp-core"
 version = "0.2.0"
 dependencies = [
  "axum",
- "base64 0.23.1",
  "form_urlencoded",
  "rmcp",
  "rusqlite",
@@ -1822,7 +1821,6 @@ dependencies = [
  "scomp-storage",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",

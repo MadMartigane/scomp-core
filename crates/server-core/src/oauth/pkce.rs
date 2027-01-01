@@ -1,32 +1,19 @@
 //! PKCE (RFC 7636): S256 only, `plain` is refused.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest, Sha256};
-
-use crate::util::constant_time_eq;
-
-/// RFC 7636 unreserved characters (ALPHA / DIGIT / "-" / "." / "_" / "~").
-fn is_unreserved(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
-}
-
 /// Validates a code verifier: 43-128 unreserved characters (RFC 7636 §4.1).
 pub fn valid_verifier(verifier: &str) -> bool {
-    (43..=128).contains(&verifier.len()) && verifier.bytes().all(is_unreserved)
+    scomp_storage::valid_code_verifier(verifier)
 }
 
 /// Computes the S256 code challenge: base64url-no-pad(SHA-256(verifier)).
 pub fn s256_challenge(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    scomp_storage::s256_challenge(verifier)
 }
 
 /// Verifies a PKCE S256 pair against a stored challenge. Any method other
 /// than `S256` (notably `plain`) is refused.
 pub fn verify_s256(verifier: &str, challenge: &str, method: &str) -> bool {
-    method == "S256"
-        && valid_verifier(verifier)
-        && constant_time_eq(s256_challenge(verifier).as_bytes(), challenge.as_bytes())
+    scomp_storage::verify_pkce_s256(method, challenge, verifier)
 }
 
 #[cfg(test)]
@@ -71,5 +58,41 @@ mod tests {
         assert!(!valid_verifier(&"a".repeat(42)));
         assert!(!valid_verifier(&"a".repeat(129)));
         assert!(!valid_verifier(&format!("{}!", "a".repeat(42))));
+    }
+
+    #[test]
+    fn storage_delegates_share_the_rfc7636_contract() {
+        let invalid_verifier = format!("{}!", "a".repeat(42));
+        let tampered_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN";
+
+        assert_eq!(
+            valid_verifier(VERIFIER),
+            scomp_storage::valid_code_verifier(VERIFIER)
+        );
+        assert_eq!(
+            valid_verifier(invalid_verifier.as_str()),
+            scomp_storage::valid_code_verifier(invalid_verifier.as_str())
+        );
+        assert_eq!(
+            s256_challenge(VERIFIER),
+            scomp_storage::s256_challenge(VERIFIER)
+        );
+
+        for (verifier, challenge, method) in [
+            (VERIFIER, CHALLENGE, "S256"),
+            (VERIFIER, VERIFIER, "plain"),
+            (invalid_verifier.as_str(), CHALLENGE, "S256"),
+            (VERIFIER, tampered_challenge, "S256"),
+        ] {
+            assert_eq!(
+                verify_s256(verifier, challenge, method),
+                scomp_storage::verify_pkce_s256(method, challenge, verifier)
+            );
+        }
+
+        assert!(verify_s256(VERIFIER, CHALLENGE, "S256"));
+        assert!(!verify_s256(VERIFIER, VERIFIER, "plain"));
+        assert!(!verify_s256(invalid_verifier.as_str(), CHALLENGE, "S256"));
+        assert!(!verify_s256(VERIFIER, tampered_challenge, "S256"));
     }
 }

@@ -404,3 +404,18 @@ decision with Context / Decision / Consequences lines, in English.
 - **Consequences**: purge and issuance/rotation commit or roll back together;
   consumed/expired codes and revoked expired tokens are removed without
   deleting live rows.
+
+## D24: Storage owns the canonical PKCE implementation (RE2 N1)
+
+- **Context**: RFC 7636 verifier syntax, S256 challenge generation and PKCE
+  verification were duplicated in storage and server-core. The canonical
+  owner must be storage, and storage must never depend on server-core.
+- **Decision**: storage publicly owns and re-exports `valid_code_verifier`,
+  `s256_challenge` and `verify_pkce_s256`, including constant-time comparison.
+  `server-core::oauth::pkce` preserves its existing public API as thin
+  delegates, adapting the verification argument order. There is no dependency
+  reversal; A2a transaction behavior and plain-method refusal are unchanged,
+  and server-core's direct `base64`/`sha2` edges are removed.
+- **Consequences**: one canonical RFC 7636 implementation serves both crates,
+  while existing callers and RFC vectors retain their behavior and no new
+  package or dependency direction is introduced.
