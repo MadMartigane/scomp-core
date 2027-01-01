@@ -13,7 +13,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use scomp_admin_api::{session_cookie_header, verify_password};
+use scomp_admin_api::session_cookie_header;
 use scomp_storage::{OAuthCodeInput, random_hex};
 
 use super::{OAuthState, PendingAuth};
@@ -212,17 +212,20 @@ async fn authorize_login(State(state): State<OAuthState>, body: Bytes) -> Respon
     let return_to = params.get("return_to").cloned().unwrap_or_default();
     let password = params.get("password").cloned().unwrap_or_default();
 
-    let Some(hash) = state.admin_password_hash.as_deref() else {
-        return html_response(
-            StatusCode::UNAUTHORIZED,
-            login_form(&return_to, Some("sign-in is not configured")),
-        );
-    };
-    if !verify_password(hash, &password).await {
-        return html_response(
-            StatusCode::UNAUTHORIZED,
-            login_form(&return_to, Some("invalid password")),
-        );
+    match state.admin.verify_password(&password).await {
+        None => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                login_form(&return_to, Some("sign-in is not configured")),
+            );
+        }
+        Some(false) => {
+            return html_response(
+                StatusCode::UNAUTHORIZED,
+                login_form(&return_to, Some("invalid password")),
+            );
+        }
+        Some(true) => {}
     }
     let session_id = match state.admin.create_session() {
         Ok(id) => id,

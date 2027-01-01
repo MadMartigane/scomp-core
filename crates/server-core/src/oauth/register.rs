@@ -200,7 +200,6 @@ mod tests {
             "https://scomp.baudchon.net/mcp".to_owned(),
             &OAuthConfig::default(),
             admin,
-            None,
         );
     }
 }

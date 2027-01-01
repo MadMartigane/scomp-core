@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use config::{Config, ConfigError, OAuthConfig};
 use http_security::{HttpSecurity, validate_host_and_origin};
 use mcp::assistant::AssistantServer;
-use mcp::auth::{McpAuthState, OAuthAuthInfo, require_mcp_auth};
+use mcp::auth::{McpAuthState, require_mcp_auth};
 use mcp::memory::{self, InternalMcp};
 use mcp::tasks::TaskRegistry;
 
@@ -259,10 +259,9 @@ fn oauth_parts(
     bound_addr: SocketAddr,
     store: &Store,
     admin_state: AdminState,
-    admin_password_hash: Option<String>,
     allowed_hosts: &[String],
     allowed_origins: &[String],
-) -> Result<Option<(OAuthAuthInfo, Router)>, ConfigError> {
+) -> Result<Option<oauth::OAuthSurfaces>, ConfigError> {
     if !oauth_config.enabled {
         return Ok(None);
     }
@@ -290,7 +289,6 @@ fn oauth_parts(
         resource.clone(),
         oauth_config,
         admin_state,
-        admin_password_hash,
     );
     let (issuer_origin, issuer_host) = url_origin_and_host(&issuer);
     let mut hosts = allowed_hosts.to_vec();
@@ -301,7 +299,10 @@ fn oauth_parts(
         HttpSecurity::new(hosts, origins),
         validate_host_and_origin,
     ));
-    Ok(Some((OAuthAuthInfo { issuer, resource }, router)))
+    Ok(Some(oauth::OAuthSurfaces {
+        auth_info: oauth::OAuthAuthInfo { issuer, resource },
+        public_router: router,
+    }))
 }
 
 /// Starts the Streamable HTTP MCP endpoint and the admin server.
@@ -350,7 +351,6 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         mcp_addr,
         &core.store,
         admin_state,
-        admin.password_hash.clone(),
         &allowed_hosts,
         &allowed_origins,
     )?;
@@ -358,15 +358,18 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     // router is merged afterwards so its endpoints stay public (D19).
     let auth_state = McpAuthState {
         store: mcp_store,
-        oauth: oauth_parts.as_ref().map(|(info, _)| info.clone()),
+        oauth: oauth_parts
+            .as_ref()
+            .map(|surfaces| surfaces.auth_info.clone()),
     };
-    let mut mcp_router = Router::new()
+    let mcp_router = Router::new()
         .route_service("/mcp", service)
         .merge(history_router(history_state, history_security))
         .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
-    if let Some((_, oauth_router)) = oauth_parts {
-        mcp_router = mcp_router.merge(oauth_router);
-    }
+    let mcp_router = match oauth_parts {
+        Some(surfaces) => surfaces.mount_public(mcp_router),
+        None => mcp_router,
+    };
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
 
@@ -1468,22 +1471,21 @@ has_password=true
             oauth_bind(),
             store,
             admin_state,
-            None,
             &["localhost".to_owned()],
             &[],
         )
         .unwrap();
         let auth_state = McpAuthState {
             store: store.clone(),
-            oauth: parts.as_ref().map(|(info, _)| info.clone()),
+            oauth: parts.as_ref().map(|surfaces| surfaces.auth_info.clone()),
         };
-        let mut app = Router::new()
+        let app = Router::new()
             .route("/mcp", axum::routing::post(|| async { StatusCode::OK }))
             .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
-        if let Some((_, oauth_router)) = parts {
-            app = app.merge(oauth_router);
+        match parts {
+            Some(surfaces) => surfaces.mount_public(app),
+            None => app,
         }
-        app
     }
 
     use axum::body::Body;
@@ -1583,7 +1585,7 @@ has_password=true
         .layer(middleware::from_fn_with_state(
             McpAuthState {
                 store: store.clone(),
-                oauth: Some(OAuthAuthInfo {
+                oauth: Some(oauth::OAuthAuthInfo {
                     issuer: OAUTH_ISSUER.to_owned(),
                     resource: OAUTH_RESOURCE.to_owned(),
                 }),

@@ -79,6 +79,14 @@ impl AdminState {
         session_id(headers).is_some_and(|id| sessions.contains_key(id))
     }
 
+    /// Verifies a password against the configured admin hash. Returns `None`
+    /// when no password hash is configured, distinguishing "not configured"
+    /// from a wrong password (A3a #13).
+    pub async fn verify_password(&self, password: &str) -> Option<bool> {
+        let hash = self.password_hash.as_deref()?;
+        Some(crate::auth::verify_password(hash, password).await)
+    }
+
     fn lock_sessions(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Instant>> {

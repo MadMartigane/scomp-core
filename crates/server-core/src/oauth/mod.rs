@@ -33,6 +33,29 @@ pub struct PendingAuth {
     pub created: Instant,
 }
 
+/// OAuth resource-server binding for the dual Bearer middleware (D18).
+/// `None` when OAuth is disabled: behavior stays byte-identical to today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OAuthAuthInfo {
+    pub(crate) issuer: String,
+    pub(crate) resource: String,
+}
+
+/// The public OAuth surfaces: middleware auth info + the public router to
+/// merge after the auth layer (A3a #9). The single explicit mounting API.
+pub(crate) struct OAuthSurfaces {
+    pub(crate) auth_info: OAuthAuthInfo,
+    pub(crate) public_router: Router,
+}
+
+impl OAuthSurfaces {
+    /// Merges the public OAuth router after the protected router's auth
+    /// layer so the OAuth endpoints stay public (D19).
+    pub(crate) fn mount_public(self, protected: Router) -> Router {
+        protected.merge(self.public_router)
+    }
+}
+
 /// Shared authorization-server state, built once at startup. T5 wires it
 /// into `start_serve`; tests construct it directly.
 #[derive(Clone)]
@@ -42,7 +65,6 @@ pub struct OAuthState {
     pub resource: String,
     pub preregistered_clients: HashMap<String, PreregisteredClient>,
     pub admin: AdminState,
-    pub admin_password_hash: Option<String>,
     pub access_token_ttl_secs: u64,
     pub refresh_token_ttl_secs: u64,
     pub authorization_code_ttl_secs: u64,
@@ -59,7 +81,6 @@ impl OAuthState {
         resource: String,
         config: &OAuthConfig,
         admin: AdminState,
-        admin_password_hash: Option<String>,
     ) -> Self {
         let preregistered_clients = config
             .clients
@@ -72,7 +93,6 @@ impl OAuthState {
             resource,
             preregistered_clients,
             admin,
-            admin_password_hash,
             access_token_ttl_secs: config.access_token_ttl_secs,
             refresh_token_ttl_secs: config.refresh_token_ttl_secs,
             authorization_code_ttl_secs: config.authorization_code_ttl_secs,
@@ -112,14 +132,13 @@ pub(crate) fn test_state_with_password(password: Option<&str>) -> OAuthState {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory().unwrap();
     let hash = password.map(|value| scomp_admin_api::hash_password(value).unwrap());
-    let admin = AdminState::new(store.clone(), hash.clone(), dir.path().to_path_buf()).unwrap();
+    let admin = AdminState::new(store.clone(), hash, dir.path().to_path_buf()).unwrap();
     OAuthState::new(
         store,
         "http://127.0.0.1:8787".to_owned(),
         "http://127.0.0.1:8787/mcp".to_owned(),
         &OAuthConfig::default(),
         admin,
-        hash,
     )
 }
 
@@ -146,7 +165,6 @@ mod tests {
             "https://scomp.baudchon.net/mcp".to_owned(),
             &config,
             admin,
-            None,
         );
         assert!(state.preregistered_clients.contains_key("gemini-web"));
         assert!(!state.preregistered_clients.contains_key("unknown"));

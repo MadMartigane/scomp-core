@@ -51,13 +51,7 @@ pub(crate) async fn require_api_token(
     }
 }
 
-/// OAuth resource-server binding for the dual Bearer middleware (D18).
-/// `None` when OAuth is disabled: behavior stays byte-identical to today.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OAuthAuthInfo {
-    pub issuer: String,
-    pub resource: String,
-}
+pub(crate) use crate::oauth::OAuthAuthInfo;
 
 /// Middleware state for the dual static-Bearer/OAuth token check.
 #[derive(Clone)]
