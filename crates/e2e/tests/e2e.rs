@@ -216,6 +216,20 @@ async fn http_oauth_full_flow() {
                 .build()
                 .unwrap();
 
+            // (a0) real listener: unauthenticated POST /mcp → 401 +
+            // exact resource_metadata header (against the running server).
+            let response = client.post(format!("{issuer}/mcp")).send().await.unwrap();
+            assert_eq!(response.status(), 401);
+            let expected = format!(
+                "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\""
+            );
+            assert_eq!(
+                response.headers()[reqwest::header::WWW_AUTHENTICATE]
+                    .to_str()
+                    .unwrap(),
+                expected
+            );
+
             // (a) discovery documents
             let response = client
                 .get(format!("{issuer}/.well-known/oauth-protected-resource"))

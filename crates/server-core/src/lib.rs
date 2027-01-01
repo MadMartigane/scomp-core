@@ -224,6 +224,19 @@ fn history_router(state: HistoryState, security: HttpSecurity) -> Router {
         ))
 }
 
+/// Protected MCP assembly: history routes behind the dual auth middleware.
+/// Shared by `start_serve` and the history tests (A4a #17).
+fn protected_router(
+    mcp_router: Router,
+    history_state: HistoryState,
+    history_security: HttpSecurity,
+    auth_state: McpAuthState,
+) -> Router {
+    mcp_router
+        .merge(history_router(history_state, history_security))
+        .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth))
+}
+
 fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
     tokio::spawn(async move {
         axum::serve(listener, router)
@@ -346,10 +359,12 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
             .as_ref()
             .map(|surfaces| surfaces.auth_info.clone()),
     };
-    let mcp_router = Router::new()
-        .route_service("/mcp", service)
-        .merge(history_router(history_state, history_security))
-        .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
+    let mcp_router = protected_router(
+        Router::new().route_service("/mcp", service),
+        history_state,
+        history_security,
+        auth_state,
+    );
     let mcp_router = match oauth_parts {
         Some(surfaces) => surfaces.mount_public(mcp_router),
         None => mcp_router,
@@ -1140,6 +1155,104 @@ has_password=true
         )
     }
 
+    fn test_history_app_with_oauth(
+        store: &Store,
+        harness_name: &str,
+        harness: Arc<dyn Harness>,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+        oauth_config: &OAuthConfig,
+    ) -> Router {
+        let dir = tempfile::tempdir().unwrap();
+        let admin_state = AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
+        let parts = oauth_parts(
+            oauth_config,
+            oauth_bind(),
+            store,
+            admin_state,
+            &allowed_hosts,
+            &allowed_origins,
+        )
+        .unwrap();
+        let auth_state = McpAuthState {
+            store: store.clone(),
+            oauth: parts.as_ref().map(|surfaces| surfaces.auth_info.clone()),
+        };
+        let app = protected_router(
+            Router::new(),
+            HistoryState::new(store.clone(), Arc::from(harness_name), harness),
+            HttpSecurity::new(allowed_hosts.clone(), allowed_origins.clone()),
+            auth_state,
+        );
+        match parts {
+            Some(surfaces) => surfaces.mount_public(app),
+            None => app,
+        }
+    }
+
+    #[tokio::test]
+    async fn history_route_accepts_oauth_token() {
+        let store = Store::open_in_memory().unwrap();
+        let harness: Arc<dyn Harness> = Arc::new(StubHarness::with_result(StubLoadResult::Ok(
+            scomp_acp_bridge::LoadedSession {
+                session_id: "sess-1".to_owned(),
+                items: vec![],
+            },
+        )));
+        let app = test_history_app_with_oauth(
+            &store,
+            "fake",
+            harness,
+            vec!["localhost".to_owned()],
+            Vec::new(),
+            &oauth_enabled_config(),
+        );
+        store
+            .conversation_insert("conv-1", "fake", "sess-1")
+            .unwrap();
+        // Static Bearer still accepted on history routes.
+        let (_, static_token) = store.token_create("history-static").unwrap();
+        let response =
+            send_history_get(&app, "conv-1", Some(&format!("Bearer {static_token}"))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_no_store(&response);
+        // OAuth access token bound to the resource is accepted.
+        let pair = store
+            .oauth_token_issue(
+                "client-1",
+                OAUTH_RESOURCE,
+                "mcp",
+                scomp_storage::OAuthTokenTtl {
+                    access_secs: 3600,
+                    refresh_secs: 2_592_000,
+                },
+                now_secs(),
+            )
+            .unwrap();
+        let response = send_history_get(
+            &app,
+            "conv-1",
+            Some(&format!("Bearer {}", pair.access_token)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_no_store(&response);
+        // Missing token → 401 with resource_metadata.
+        let response = send_history_get(&app, "conv-1", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        assert!(header.contains("resource_metadata="));
+        // Garbage token → 401 with error="invalid_token".
+        let response = send_history_get(&app, "conv-1", Some("Bearer garbage")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        assert!(header.contains("error=\"invalid_token\""));
+    }
+
     fn test_history_app_with_security(
         store: &Store,
         harness_name: &str,
@@ -1147,9 +1260,13 @@ has_password=true
         allowed_hosts: Vec<String>,
         allowed_origins: Vec<String>,
     ) -> Router {
-        let state = HistoryState::new(store.clone(), Arc::from(harness_name), harness);
-        history_router(state, HttpSecurity::new(allowed_hosts, allowed_origins)).layer(
-            middleware::from_fn_with_state(store.clone(), mcp::auth::require_api_token),
+        test_history_app_with_oauth(
+            store,
+            harness_name,
+            harness,
+            allowed_hosts,
+            allowed_origins,
+            &OAuthConfig::default(),
         )
     }
 
