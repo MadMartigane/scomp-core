@@ -12,17 +12,19 @@ use crate::Result;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessKind {
     Agy,
+    Omp,
     Vibe,
 }
 
 impl HarnessKind {
     /// Every harness the init menu offers, in display order.
-    pub const ALL: [HarnessKind; 2] = [HarnessKind::Agy, HarnessKind::Vibe];
+    pub const ALL: [HarnessKind; 3] = [HarnessKind::Agy, HarnessKind::Omp, HarnessKind::Vibe];
 
     /// Command looked up on `PATH` (and shown in the menu).
     pub fn command(self) -> &'static str {
         match self {
             HarnessKind::Agy => "agy",
+            HarnessKind::Omp => "omp",
             HarnessKind::Vibe => "vibe-acp",
         }
     }
@@ -32,6 +34,7 @@ impl HarnessKind {
 #[derive(Debug)]
 pub struct Detection {
     pub agy: Option<PathBuf>,
+    pub omp: Option<PathBuf>,
     pub vibe_acp: Option<PathBuf>,
     /// Required tool: [`detect`] fails when `git` is missing.
     pub git: PathBuf,
@@ -44,6 +47,7 @@ impl Detection {
     pub fn harness_path(&self, kind: HarnessKind) -> Option<&PathBuf> {
         match kind {
             HarnessKind::Agy => self.agy.as_ref(),
+            HarnessKind::Omp => self.omp.as_ref(),
             HarnessKind::Vibe => self.vibe_acp.as_ref(),
         }
     }
@@ -120,6 +124,7 @@ pub fn detect() -> Result<Detection> {
     })?;
     Ok(Detection {
         agy: find_on_path("agy"),
+        omp: find_on_path("omp"),
         vibe_acp: find_on_path("vibe-acp"),
         git,
         bun: find_on_path("bun"),
@@ -213,8 +218,9 @@ mod tests {
     #[test]
     fn harness_kind_commands_are_stable() {
         assert_eq!(HarnessKind::Agy.command(), "agy");
+        assert_eq!(HarnessKind::Omp.command(), "omp");
         assert_eq!(HarnessKind::Vibe.command(), "vibe-acp");
-        assert_eq!(HarnessKind::ALL.len(), 2);
+        assert_eq!(HarnessKind::ALL.len(), 3);
     }
 
     #[test]

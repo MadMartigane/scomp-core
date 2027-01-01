@@ -1,19 +1,25 @@
 //! Harness config checkouts and SQLite env seeding for `just init`.
 //!
-//! The database is opened first: [`Store::open`] applies migration 0008, which
-//! seeds the `vibe` harness row (disabled until `just init` replaces the
-//! placeholder `VIBE_HOME`). Then, for every selected, installed harness (D7 —
-//! one code path, parameterized per harness):
+//! The database is opened first: [`Store::open`] applies migrations, including
+//! 0004 (which seeds `agy` and `omp`) and 0008 (which seeds the `vibe` harness
+//! row, disabled until `just init` replaces the placeholder `VIBE_HOME`). Then,
+//! for every selected, installed harness (D7 — one code path, parameterized per
+//! harness):
 //!
 //! 1. the harness config repo is cloned into `<workspace>/harnesses/<name>`;
 //!    an existing git repository is fast-forwarded with `git pull --ff-only`,
 //!    and an existing non-repo directory is warned about and skipped;
-//! 2. for `agy` only, `<workspace>/harnesses/agy-home` is created and the
-//!    repo's `install.sh` is run with a `HOME` override — the script's
-//!    symlink logic stays versioned in the agy-config repo;
-//! 3. the isolation env key (`HOME` for agy, `VIBE_HOME` for vibe) is atomically
-//!    upserted into the harness's SQLite row via [`Store::harness_set_env_key`],
-//!    leaving all unrelated env keys and non-env fields untouched.
+//! 2. when a harness defines an isolated home directory (`agy-home` for `agy`,
+//!    `omp-home` for `omp`), that directory is created under `harnesses/`. If a
+//!    relative `home_symlink` link name is configured (`.omp` for `omp`, with
+//!    target `../<checkout_dir>` derived from the checkout directory), it is
+//!    safely and idempotently linked. If an `install_script` is configured
+//!    (`install.sh` for `agy`), it is run with a `HOME` override so its symlink
+//!    logic stays versioned in the config repo;
+//! 3. the isolation env key (`HOME` for `agy` and `omp`, `VIBE_HOME` for
+//!    `vibe`) is atomically upserted into the harness's SQLite row via
+//!    [`Store::harness_set_env_key`], leaving all unrelated env keys and
+//!    non-env fields untouched.
 //!
 //! No `model` is ever set on any row (D4 — no model/effort forcing).
 
@@ -29,10 +35,14 @@ use crate::{Result, run_checked};
 use super::InitContext;
 use super::checkout::{CheckoutOutcome, ensure_checkout, repo_url_from};
 use super::detect::{Detection, HarnessKind};
+use super::symlink::{SymlinkOutcome, ensure_home_symlink};
 
 /// Default repo URL of the agy config checkout (overridable via
 /// `SCOMP_INIT_AGY_REPO`, P8).
 const AGY_REPO_URL: &str = "git@github.com:MadMartigane/agy-config.git";
+/// Default repo URL of the omp config checkout (overridable via
+/// `SCOMP_INIT_OMP_REPO`, P8).
+const OMP_REPO_URL: &str = "git@github.com:MadMartigane/omp-config.git";
 /// Default repo URL of the vibe config checkout (overridable via
 /// `SCOMP_INIT_VIBE_REPO`, P8).
 const VIBE_REPO_URL: &str = "git@github.com:MadMartigane/vibe-config.git";
@@ -51,17 +61,23 @@ struct HarnessSpec {
     default_repo_url: &'static str,
     /// Checkout directory name under `<workspace>/harnesses/`.
     checkout_dir: &'static str,
-    /// Env key written on the SQLite row (`HOME` for agy, `VIBE_HOME` for vibe).
+    /// Env key written on the SQLite row (`HOME` for agy/omp, `VIBE_HOME` for vibe).
     env_key: &'static str,
     /// Placeholder value that triggers auto-enabling the harness row when
-    /// replaced by `just init` (`VIBE_HOME_PLACEHOLDER` for vibe; `None` for agy).
+    /// replaced by `just init` (`VIBE_HOME_PLACEHOLDER` for vibe; `None` for agy/omp).
     env_placeholder: Option<&'static str>,
     /// Extra home directory under `harnesses/` when the checkout itself is not
-    /// the harness home (`agy-home` for agy). `None` for vibe, whose checkout
-    /// directory *is* `VIBE_HOME`.
+    /// the harness home (`agy-home` for agy, `omp-home` for omp). `None` for
+    /// vibe, whose checkout directory *is* `VIBE_HOME`.
     home_dir: Option<&'static str>,
+    /// Link name of the relative symlink created inside `home_dir`
+    /// (`.omp` for omp; `None` for agy and vibe). The symlink target is
+    /// derived from [`HarnessSpec::checkout_dir`] by
+    /// [`HarnessSpec::home_symlink_target`], so the checkout/home layout
+    /// fact is single-sourced.
+    home_symlink: Option<&'static str>,
     /// Script run inside the checkout with a `HOME` override, when the harness
-    /// needs one (`install.sh` for agy; vibe needs no equivalent step).
+    /// needs one (`install.sh` for agy; omp and vibe need no equivalent step).
     install_script: Option<&'static str>,
 }
 
@@ -77,7 +93,20 @@ impl HarnessSpec {
                 env_key: "HOME",
                 env_placeholder: None,
                 home_dir: Some("agy-home"),
+                home_symlink: None,
                 install_script: Some("install.sh"),
+            },
+            HarnessKind::Omp => HarnessSpec {
+                kind,
+                row: "omp",
+                repo_url_override: "SCOMP_INIT_OMP_REPO",
+                default_repo_url: OMP_REPO_URL,
+                checkout_dir: "omp",
+                env_key: "HOME",
+                env_placeholder: None,
+                home_dir: Some("omp-home"),
+                home_symlink: Some(".omp"),
+                install_script: None,
             },
             HarnessKind::Vibe => HarnessSpec {
                 kind,
@@ -88,6 +117,7 @@ impl HarnessSpec {
                 env_key: "VIBE_HOME",
                 env_placeholder: Some(VIBE_HOME_PLACEHOLDER),
                 home_dir: None,
+                home_symlink: None,
                 install_script: None,
             },
         }
@@ -110,6 +140,16 @@ impl HarnessSpec {
             Some(name) => harnesses_dir.join(name),
             None => harnesses_dir.join(self.checkout_dir),
         }
+    }
+
+    /// Relative target of the home symlink: `../<checkout_dir>` — the
+    /// checkout directory is a sibling of `home_dir` under `harnesses/`.
+    /// Derived from [`HarnessSpec::checkout_dir`] so a checkout rename
+    /// cannot leave a dangling link; `None` when no home symlink is
+    /// configured.
+    fn home_symlink_target(&self) -> Option<String> {
+        self.home_symlink
+            .map(|_| format!("../{}", self.checkout_dir))
     }
 }
 
@@ -189,7 +229,7 @@ enum EnvReport {
 /// One row of the harness summary table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HarnessReport {
-    /// SQLite row name (`agy` / `vibe`).
+    /// SQLite row name (`agy` / `omp` / `vibe`).
     row: String,
     /// Harness command shown in the menu.
     command: String,
@@ -248,9 +288,10 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
 }
 
 /// Set up one selected, installed harness: verify the SQLite row exists,
-/// checkout the config repo, run the agy-only home dir + install script, then
-/// merge the isolation env key into SQLite. Returns the env outcome for the
-/// summary table.
+/// checkout the config repo, prepare the isolated home dir (symlink and/or
+/// install script when configured — a skipped symlink is warned about but
+/// does not skip the env write), then merge the isolation env key into
+/// SQLite. Returns the env outcome for the summary table.
 fn setup_harness<W: Write>(
     writer: &mut W,
     store: &Store,
@@ -268,20 +309,35 @@ fn setup_harness<W: Write>(
             "checkout directory exists but is not a git repository".to_owned(),
         ));
     }
-    // agy-only extra steps: isolated home dir + install script. Vibe's
-    // checkout directory is itself VIBE_HOME, so it has no equivalent step.
-    if let (Some(home_dir), Some(script)) = (spec.home_dir, spec.install_script) {
+    if let Some(home_dir) = spec.home_dir {
         let home = harnesses_dir.join(home_dir);
         fs::create_dir_all(&home)?;
-        match &detection.bash {
-            Some(bash) => run_install_script(writer, bash, checkout, script, &home)?,
-            None => {
+        if let (Some(link_name), Some(target)) = (spec.home_symlink, spec.home_symlink_target()) {
+            // Warn-and-continue: `ensure_home_symlink` already printed the
+            // warning for a skipped link; the isolated HOME stays a valid
+            // isolated home even without the link (the child's ~/.omp
+            // remains inside it), so the env write below still happens
+            // (D2/D11) instead of skipping it.
+            if let SymlinkOutcome::Skipped(reason) =
+                ensure_home_symlink(writer, &home, link_name, &target)?
+            {
                 writeln!(
                     writer,
-                    "xtask: warning: bash not found on PATH; skipping {script}. Run it manually: HOME={} bash {}",
-                    home.display(),
-                    checkout.join(script).display()
+                    "xtask: note: symlink skipped ({reason}); continuing with the env write."
                 )?;
+            }
+        }
+        if let Some(script) = spec.install_script {
+            match &detection.bash {
+                Some(bash) => run_install_script(writer, bash, checkout, script, &home)?,
+                None => {
+                    writeln!(
+                        writer,
+                        "xtask: warning: bash not found on PATH; skipping {script}. Run it manually: HOME={} bash {}",
+                        home.display(),
+                        checkout.join(script).display()
+                    )?;
+                }
             }
         }
     }
@@ -392,6 +448,10 @@ mod tests {
         HarnessSpec::for_kind(HarnessKind::Agy)
     }
 
+    fn omp_spec() -> HarnessSpec {
+        HarnessSpec::for_kind(HarnessKind::Omp)
+    }
+
     fn vibe_spec() -> HarnessSpec {
         HarnessSpec::for_kind(HarnessKind::Vibe)
     }
@@ -406,7 +466,22 @@ mod tests {
         assert_eq!(agy.env_key, "HOME");
         assert_eq!(agy.env_placeholder, None);
         assert_eq!(agy.home_dir, Some("agy-home"));
+        assert_eq!(agy.home_symlink, None);
+        assert_eq!(agy.home_symlink_target(), None);
         assert_eq!(agy.install_script, Some("install.sh"));
+
+        let omp = omp_spec();
+        assert_eq!(omp.kind.command(), "omp");
+        assert_eq!(omp.row, "omp");
+        assert_eq!(omp.repo_url_override, "SCOMP_INIT_OMP_REPO");
+        assert_eq!(omp.default_repo_url, OMP_REPO_URL);
+        assert_eq!(omp.checkout_dir, "omp");
+        assert_eq!(omp.env_key, "HOME");
+        assert_eq!(omp.env_placeholder, None);
+        assert_eq!(omp.home_dir, Some("omp-home"));
+        assert_eq!(omp.home_symlink, Some(".omp"));
+        assert_eq!(omp.home_symlink_target().as_deref(), Some("../omp"));
+        assert_eq!(omp.install_script, None);
 
         let vibe = vibe_spec();
         assert_eq!(vibe.kind.command(), "vibe-acp");
@@ -416,6 +491,8 @@ mod tests {
         assert_eq!(vibe.env_key, "VIBE_HOME");
         assert_eq!(vibe.env_placeholder, Some(VIBE_HOME_PLACEHOLDER));
         assert_eq!(vibe.home_dir, None);
+        assert_eq!(vibe.home_symlink, None);
+        assert_eq!(vibe.home_symlink_target(), None);
         assert_eq!(vibe.install_script, None);
     }
 
@@ -425,6 +502,10 @@ mod tests {
         assert_eq!(
             agy_spec().env_path(harnesses),
             PathBuf::from("/ws/harnesses/agy-home")
+        );
+        assert_eq!(
+            omp_spec().env_path(harnesses),
+            PathBuf::from("/ws/harnesses/omp-home")
         );
         assert_eq!(
             vibe_spec().env_path(harnesses),
@@ -519,6 +600,7 @@ mod tests {
         let checkout = temp.path().join("harnesses").join("vibe");
         let detection = Detection {
             agy: None,
+            omp: None,
             vibe_acp: Some(PathBuf::from("/bin/vibe-acp")),
             git: PathBuf::from("git"),
             bun: None,
@@ -607,6 +689,7 @@ mod tests {
             config_path: temp.path().join("scomp.toml"),
             detection: Detection {
                 agy: Some(PathBuf::from("/bin/agy")),
+                omp: None,
                 vibe_acp: None,
                 git: PathBuf::from("git"),
                 bun: None,
@@ -618,6 +701,7 @@ mod tests {
         run(&mut output, &context)?;
         let printed = String::from_utf8(output)?;
         assert!(printed.contains("harness summary:"), "output: {printed}");
+        assert!(printed.contains("omp"), "output: {printed}");
         assert!(printed.contains("not selected"), "output: {printed}");
         assert!(printed.contains("not found on PATH"), "output: {printed}");
         Ok(())
@@ -673,6 +757,7 @@ mod tests {
         let checkout = harnesses_dir.join("vibe");
         let detection = Detection {
             agy: None,
+            omp: None,
             vibe_acp: Some(PathBuf::from("/bin/vibe-acp")),
             git: PathBuf::from("git"),
             bun: None,
@@ -733,6 +818,7 @@ mod tests {
         fs::create_dir_all(&checkout)?;
         let detection = Detection {
             agy: None,
+            omp: None,
             vibe_acp: Some(PathBuf::from("/bin/vibe-acp")),
             git: PathBuf::from("git"),
             bun: None,
@@ -783,6 +869,7 @@ mod tests {
         fs::set_permissions(&ok_bash, fs::Permissions::from_mode(0o755))?;
         let detection = Detection {
             agy: Some(PathBuf::from("/bin/agy")),
+            omp: None,
             vibe_acp: None,
             git: PathBuf::from("git"),
             bun: None,
@@ -836,6 +923,7 @@ mod tests {
         let checkout = harnesses_dir.join("agy");
         let detection = Detection {
             agy: Some(PathBuf::from("/bin/agy")),
+            omp: None,
             vibe_acp: None,
             git: PathBuf::from("git"),
             bun: None,
@@ -858,6 +946,231 @@ mod tests {
             printed.contains("bash not found on PATH; skipping install.sh"),
             "output: {printed}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn write_env_omp_preserves_unrelated_keys_and_enabled_state() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let seeded = store.harness_get("omp")?.ok_or("omp row must be seeded")?;
+        assert!(seeded.enabled);
+        let mut input = record_to_input(&seeded);
+        input.env = BTreeMap::from([("CUSTOM_KEY".to_owned(), "keep-me".to_owned())]);
+        store.harness_update("omp", &input)?;
+
+        write_env(&store, &omp_spec(), "/abs/ws/harnesses/omp-home")?;
+
+        let updated = store.harness_get("omp")?.ok_or("omp row must exist")?;
+        assert!(updated.enabled, "enabled remains true");
+        assert_eq!(
+            updated.env,
+            BTreeMap::from([
+                ("CUSTOM_KEY".to_owned(), "keep-me".to_owned()),
+                ("HOME".to_owned(), "/abs/ws/harnesses/omp-home".to_owned()),
+            ])
+        );
+
+        // Manually disable omp; a subsequent re-run must not re-enable it.
+        let mut disabled_input = record_to_input(&updated);
+        disabled_input.enabled = false;
+        store.harness_update("omp", &disabled_input)?;
+        write_env(&store, &omp_spec(), "/abs/ws/harnesses/omp-home-2")?;
+        let after = store.harness_get("omp")?.ok_or("omp row must exist")?;
+        assert!(!after.enabled, "manual disable preserved on re-run");
+        assert_eq!(
+            after.env.get("HOME").map(String::as_str),
+            Some("/abs/ws/harnesses/omp-home-2")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_harness_omp_clones_links_sets_home_and_pulls() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = super::super::checkout::tests::init_bare_repo_with_commit(temp.path(), "omp");
+        let repo_url = bare.to_str().ok_or("non-utf8 repo url")?;
+        let store = Store::open_in_memory()?;
+        let harnesses_dir = temp.path().join("harnesses");
+        let spec = omp_spec();
+        let checkout = harnesses_dir.join(spec.checkout_dir);
+        let omp_home = spec.env_path(&harnesses_dir);
+        let detection = Detection {
+            agy: None,
+            omp: Some(PathBuf::from("/bin/omp")),
+            vibe_acp: None,
+            git: PathBuf::from("git"),
+            bun: None,
+            bash: None,
+        };
+
+        let mut output = Vec::new();
+        let report = setup_harness(
+            &mut output,
+            &store,
+            &spec,
+            &detection,
+            &harnesses_dir,
+            &checkout,
+            repo_url,
+        )?;
+        assert_eq!(
+            report,
+            EnvReport::Written {
+                key: "HOME".to_owned(),
+                value: omp_home.to_str().ok_or("non-utf8 omp_home")?.to_owned(),
+            }
+        );
+        assert!(checkout.join("README.md").is_file());
+        assert_eq!(
+            fs::read_link(omp_home.join(".omp"))?,
+            PathBuf::from("../omp")
+        );
+        assert!(omp_home.join(".omp").join("README.md").is_file());
+        let omp = store.harness_get("omp")?.ok_or("omp row must exist")?;
+        assert!(omp.enabled);
+        assert_eq!(omp.env.get("HOME").map(String::as_str), omp_home.to_str());
+
+        // Second run pulls cleanly and keeps the symlink intact.
+        let mut output2 = Vec::new();
+        let report2 = setup_harness(
+            &mut output2,
+            &store,
+            &spec,
+            &detection,
+            &harnesses_dir,
+            &checkout,
+            repo_url,
+        )?;
+        assert!(matches!(report2, EnvReport::Written { .. }));
+        assert_eq!(
+            fs::read_link(omp_home.join(".omp"))?,
+            PathBuf::from("../omp")
+        );
+        let printed2 = String::from_utf8(output2)?;
+        assert!(
+            printed2.contains("git pull --ff-only"),
+            "output: {printed2}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_harness_omp_skips_non_repo_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        let harnesses_dir = temp.path().join("harnesses");
+        let checkout = harnesses_dir.join("omp");
+        fs::create_dir_all(&checkout)?;
+        let detection = Detection {
+            agy: None,
+            omp: Some(PathBuf::from("/bin/omp")),
+            vibe_acp: None,
+            git: PathBuf::from("git"),
+            bun: None,
+            bash: None,
+        };
+
+        let mut output = Vec::new();
+        let report = setup_harness(
+            &mut output,
+            &store,
+            &omp_spec(),
+            &detection,
+            &harnesses_dir,
+            &checkout,
+            "https://example.invalid/repo.git",
+        )?;
+        assert!(matches!(report, EnvReport::Skipped(_)));
+        let omp = store.harness_get("omp")?.ok_or("omp row must exist")?;
+        assert!(omp.enabled);
+        assert!(omp.env.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_harness_omp_writes_env_when_symlink_is_skipped() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare =
+            super::super::checkout::tests::init_bare_repo_with_commit(temp.path(), "omp-realdir");
+        let repo_url = bare.to_str().ok_or("non-utf8 repo url")?;
+        let store = Store::open_in_memory()?;
+        let harnesses_dir = temp.path().join("harnesses");
+        let checkout = harnesses_dir.join("omp");
+        let omp_home = harnesses_dir.join("omp-home");
+        let real_dot_omp = omp_home.join(".omp");
+        fs::create_dir_all(&real_dot_omp)?;
+        let sentinel = real_dot_omp.join("keep.txt");
+        fs::write(&sentinel, "user data")?;
+        let detection = Detection {
+            agy: None,
+            omp: Some(PathBuf::from("/bin/omp")),
+            vibe_acp: None,
+            git: PathBuf::from("git"),
+            bun: None,
+            bash: None,
+        };
+
+        let mut output = Vec::new();
+        let report = setup_harness(
+            &mut output,
+            &store,
+            &omp_spec(),
+            &detection,
+            &harnesses_dir,
+            &checkout,
+            repo_url,
+        )?;
+        // Warn-and-continue: the symlink is skipped (the real directory is
+        // left untouched) but the isolated HOME is still written (D2/D11).
+        assert_eq!(
+            report,
+            EnvReport::Written {
+                key: "HOME".to_owned(),
+                value: omp_home.to_str().ok_or("non-utf8 omp_home")?.to_owned(),
+            }
+        );
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("not a symlink"), "output: {printed}");
+        assert_eq!(fs::read_to_string(&sentinel)?, "user data");
+        let omp = store.harness_get("omp")?.ok_or("omp row must exist")?;
+        assert!(omp.enabled, "enabled flag is not flipped");
+        assert_eq!(
+            omp.env.get("HOME").map(String::as_str),
+            omp_home.to_str(),
+            "HOME is written even when the symlink is skipped"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_harness_omp_fails_before_checkout_when_row_missing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open_in_memory()?;
+        store.harness_delete("omp")?;
+        let checkout = temp.path().join("harnesses").join("omp");
+        let detection = Detection {
+            agy: None,
+            omp: Some(PathBuf::from("/bin/omp")),
+            vibe_acp: None,
+            git: PathBuf::from("git"),
+            bun: None,
+            bash: None,
+        };
+        let mut output = Vec::new();
+        let err = setup_harness(
+            &mut output,
+            &store,
+            &omp_spec(),
+            &detection,
+            &temp.path().join("harnesses"),
+            &checkout,
+            "ext::should-never-run",
+        )
+        .expect_err("missing row must fail before checkout");
+        assert!(err.to_string().contains("not found"), "error: {err}");
+        assert!(!checkout.exists(), "checkout must not be created");
         Ok(())
     }
 }

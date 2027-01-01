@@ -1009,6 +1009,59 @@ async fn enabling_harness_rejects_placeholder_and_relative_vibe_home()
 }
 
 #[tokio::test]
+async fn omp_harness_stays_valid_without_and_with_home_env()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    let initial = call(&app, "GET", "/api/router/harnesses/omp", cookie, None).await?;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(initial.body["enabled"], true);
+    assert_eq!(initial.body["command"], "omp");
+    assert_eq!(initial.body["args"], json!(["acp"]));
+    assert_eq!(initial.body["env"], json!({}));
+
+    let without_home = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/omp",
+        cookie,
+        Some(full_harness_put("omp", true, json!({}))),
+    )
+    .await?;
+    assert_eq!(without_home.status, StatusCode::OK);
+
+    let with_home = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/omp",
+        cookie,
+        Some(full_harness_put(
+            "omp",
+            true,
+            json!({ "HOME": "/opt/scomp-core/workspace/harnesses/omp-home" }),
+        )),
+    )
+    .await?;
+    assert_eq!(with_home.status, StatusCode::OK);
+    assert_eq!(with_home.body["env"], json!({ "HOME": { "set": true } }));
+
+    let enabled = call(
+        &app,
+        "POST",
+        "/api/router/harnesses/omp/enable",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.body["enabled"], true);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn router_config_and_rules_validation_and_referential_protection()
 -> Result<(), Box<dyn std::error::Error>> {
     let app = app(&Store::open_in_memory()?)?;
