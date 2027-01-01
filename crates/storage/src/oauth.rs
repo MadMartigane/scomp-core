@@ -470,6 +470,8 @@ impl Store {
     /// Rotates a refresh token in a single transaction:
     /// - unknown, non-refresh, expired or client-mismatched token → `Ok(None)`
     ///   (invalid grant) with no mutation;
+    /// - resource-mismatched token → `Err(StoreError::InvalidTarget)` with no
+    ///   mutation or family revocation;
     /// - already revoked token → the whole `family_id` is revoked (reuse
     ///   detection) and `Ok(None)` is returned;
     /// - otherwise the old refresh row is revoked and a new access + refresh
@@ -479,6 +481,7 @@ impl Store {
         &self,
         refresh_hash: &str,
         expected_client_id: &str,
+        expected_resource: &str,
         now: i64,
         ttl: OAuthTokenTtl,
     ) -> Result<Option<OAuthTokenPair>, StoreError> {
@@ -506,6 +509,11 @@ impl Store {
             };
             if client_id != expected_client_id {
                 return Ok(None);
+            }
+            if resource != expected_resource {
+                return Err(StoreError::InvalidTarget(
+                    "refresh token resource does not match current configuration".to_owned(),
+                ));
             }
             if expires_at <= now {
                 return Ok(None);
@@ -738,19 +746,31 @@ mod tests {
         // Unknown hashes and access-token hashes cannot be rotated.
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret("unknown"), "client-1", NOW, TTL)?
+                .oauth_refresh_token_rotate(
+                    &hash_secret("unknown"),
+                    "client-1",
+                    RESOURCE,
+                    NOW,
+                    TTL
+                )?
                 .is_none()
         );
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret(&pair.access_token), "client-1", NOW, TTL)?
+                .oauth_refresh_token_rotate(
+                    &hash_secret(&pair.access_token),
+                    "client-1",
+                    RESOURCE,
+                    NOW,
+                    TTL
+                )?
                 .is_none()
         );
 
         // Rotation revokes the old refresh token and issues a new pair in the
         // same family, atomically.
         let rotated = store
-            .oauth_refresh_token_rotate(&old_refresh_hash, "client-1", NOW + 10, TTL)?
+            .oauth_refresh_token_rotate(&old_refresh_hash, "client-1", RESOURCE, NOW + 10, TTL)?
             .ok_or("expected rotated token pair")?;
         assert_eq!(rotated.family_id, pair.family_id);
         assert_eq!(rotated.client_id, "client-1");
@@ -776,7 +796,7 @@ mod tests {
         // new refresh token is rejected as well.
         assert!(
             store
-                .oauth_refresh_token_rotate(&old_refresh_hash, "client-1", NOW + 20, TTL)?
+                .oauth_refresh_token_rotate(&old_refresh_hash, "client-1", RESOURCE, NOW + 20, TTL)?
                 .is_none()
         );
         assert!(
@@ -784,6 +804,7 @@ mod tests {
                 .oauth_refresh_token_rotate(
                     &hash_secret(&rotated.refresh_token),
                     "client-1",
+                    RESOURCE,
                     NOW + 20,
                     TTL
                 )?
@@ -794,6 +815,50 @@ mod tests {
                 .oauth_access_token_verify(&hash_secret(&rotated.access_token), RESOURCE, NOW + 20)?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_rotation_resource_mismatch_is_atomic() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
+        let refresh_hash = hash_secret(&pair.refresh_token);
+        let other_resource = "https://other.example/mcp";
+
+        let result = store.oauth_refresh_token_rotate(
+            &refresh_hash,
+            "client-1",
+            other_resource,
+            NOW + 10,
+            TTL,
+        );
+        assert!(matches!(result, Err(StoreError::InvalidTarget(_))));
+
+        store.with_conn(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM oauth_tokens", [], |row| row.get(0))?;
+            assert_eq!(count, 2, "no pair inserted");
+            let revoked: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM oauth_tokens WHERE revoked_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(revoked, 0, "family was not revoked");
+            let (family_id, resource): (String, String) = conn.query_row(
+                "SELECT family_id, resource FROM oauth_tokens WHERE token_hash = ?1",
+                params![&refresh_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(family_id, pair.family_id);
+            assert_eq!(resource, RESOURCE);
+            Ok(())
+        })?;
+
+        // The original token remains usable when the current resource matches.
+        let rotated = store
+            .oauth_refresh_token_rotate(&refresh_hash, "client-1", RESOURCE, NOW + 10, TTL)?
+            .ok_or("expected rotated pair")?;
+        assert_eq!(rotated.resource, RESOURCE);
         Ok(())
     }
 
@@ -815,6 +880,7 @@ mod tests {
                 .oauth_refresh_token_rotate(
                     &hash_secret(&pair.refresh_token),
                     "client-1",
+                    RESOURCE,
                     NOW + 60,
                     OAuthTokenTtl {
                         access_secs: 3600,
@@ -1007,7 +1073,7 @@ mod tests {
         // Wrong expected client is rejected without any mutation.
         assert!(
             store
-                .oauth_refresh_token_rotate(&refresh_hash, "other-client", NOW, TTL)?
+                .oauth_refresh_token_rotate(&refresh_hash, "other-client", RESOURCE, NOW, TTL)?
                 .is_none()
         );
         store.with_conn(|conn| {
@@ -1018,7 +1084,7 @@ mod tests {
         })?;
         // The old refresh token remains usable with the correct client.
         let rotated = store
-            .oauth_refresh_token_rotate(&refresh_hash, "client-1", NOW + 10, TTL)?
+            .oauth_refresh_token_rotate(&refresh_hash, "client-1", RESOURCE, NOW + 10, TTL)?
             .ok_or("expected rotated pair")?;
         assert_eq!(rotated.family_id, pair.family_id);
         Ok(())

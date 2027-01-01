@@ -91,6 +91,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("invalid target: {0}")]
+    InvalidTarget(String),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("forbidden: {0}")]

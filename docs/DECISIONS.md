@@ -358,6 +358,15 @@ decision with Context / Decision / Consequences lines, in English.
   is optional at the token endpoint too, defaulting to the configured
   resource, with provided values required to equal it (shared
   `OAuthState::resolve_resource`).
+- **Amendment (refresh rotation resource binding)**: during refresh rotation,
+  the current resolved resource is compared with the original family resource
+  inside the same SQLite Immediate transaction and before any mutation. A
+  mismatch is rejected with HTTP 400 `error="invalid_target"` (RFC 8707
+  sections 2 and 2.2); no new pair is emitted and no rotation, mutation, or
+  revocation occurs — a new authorization is required under the current
+  configuration. Same-resource rotation remains functional, explicit
+  invalid/mismatched resource behavior is preserved, and the audience is
+  never silently rebound.
 - **Consequences**: consistent RFC 9207 error responses; MCP clients that
   omit `resource` now receive tokens bound to the configured resource.
 

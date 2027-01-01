@@ -209,6 +209,10 @@ issuer = "https://scomp.baudchon.net"
 - **Issuer**: `oauth.issuer` must be the public HTTPS URL (TLS terminated at
   nginx). On a loopback dev bind the issuer is derived automatically; a
   non-loopback bind without an explicit issuer is a startup error.
+- **Resource changes**: changing `oauth.resource` makes existing token
+  families non-refreshable under the new configuration and requires a new
+  authorization; refresh is rejected without mutation (HTTP 400
+  `error="invalid_target"`).
 - **Redirect URIs**: matching is exact. The RFC 8252 loopback port wildcard
   is deferred. The Gemini redirect URI is reported unofficially as
   `https://oauth-redirect.googleusercontent.com/r/...`; prefer dynamic client

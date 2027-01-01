@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use scomp_storage::{OAuthTokenPair, OAuthTokenTtl, hash_secret};
+use scomp_storage::{OAuthTokenPair, OAuthTokenTtl, StoreError, hash_secret};
 
 use super::{OAuthState, util::parse_form};
 
@@ -88,22 +88,26 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
             else {
                 return error(StatusCode::BAD_REQUEST, "invalid_request");
             };
-            // The optional resource indicator is validated against the
-            // configured default; rotation preserves the resource bound at
-            // issuance (A2a #6).
-            if state.resolve_resource(get("resource").as_deref()).is_none() {
+            // Resolve the optional indicator against current configuration;
+            // storage compares it with the family resource before mutation.
+            let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
                 return error(StatusCode::BAD_REQUEST, "invalid_target");
-            }
-            // Rotation with client binding inside the transaction before
-            // mutation; reuse detection unchanged.
+            };
+            // Rotation checks client and resource inside the transaction
+            // before mutation; reuse detection is unchanged for a match.
             match state.store.oauth_refresh_token_rotate(
                 &hash_secret(&refresh_token),
                 &client_id,
+                &resource,
                 now,
                 token_ttl(&state),
             ) {
                 Ok(Some(pair)) => pair_response(&pair, &state),
-                _ => error(StatusCode::BAD_REQUEST, "invalid_grant"),
+                Ok(None) => error(StatusCode::BAD_REQUEST, "invalid_grant"),
+                Err(StoreError::InvalidTarget(_)) => {
+                    error(StatusCode::BAD_REQUEST, "invalid_target")
+                }
+                Err(_) => error(StatusCode::BAD_REQUEST, "invalid_grant"),
             }
         }
         _ => error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
@@ -271,6 +275,26 @@ mod tests {
         let (status, body) = post_token(state, &refresh_body(&old_refresh)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_grant");
+    }
+
+    #[tokio::test]
+    async fn refresh_without_resource_rejects_changed_configuration() {
+        let mut state = test_state();
+        let old_refresh = exchange(&state).await;
+        state.resource = "http://other.test/mcp".to_owned();
+        let body =
+            format!("grant_type=refresh_token&client_id=client-1&refresh_token={old_refresh}");
+        let (status, body_json) = post_token(state.clone(), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json["error"], "invalid_target");
+
+        // The failed attempt did not rotate the family; restoring the resource
+        // allows the same refresh token to rotate successfully.
+        state.resource = RESOURCE.to_owned();
+        let (status, body) = post_token(state, &refresh_body(&old_refresh)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["access_token"].is_string());
+        assert!(body["refresh_token"].is_string());
     }
 
     #[tokio::test]
