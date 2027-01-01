@@ -148,6 +148,15 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | `http.allowed_origins`        | `[]`                                 | `SCOMP_HTTP_ALLOWED_ORIGINS` (comma-separated) |
 | `admin.bind`                  | `"127.0.0.1:8788"`                   | `SCOMP_ADMIN_BIND`            |
 | `admin.password_hash`         | absent (login disabled)              | `SCOMP_ADMIN_PASSWORD_HASH`   |
+| `oauth.enabled`               | `false`                              | `SCOMP_OAUTH_ENABLED`         |
+| `oauth.issuer`                | unset (derived from `http.bind`)     | `SCOMP_OAUTH_ISSUER`          |
+| `oauth.resource`              | unset (defaults to `"<issuer>/mcp"`) | `SCOMP_OAUTH_RESOURCE`        |
+| `oauth.access_token_ttl_secs` | `3600` (60-86400)                    |                               |
+| `oauth.refresh_token_ttl_secs`| `2592000` (3600-31536000)            |                               |
+| `oauth.authorization_code_ttl_secs` | `600` (60-3600)                 |                               |
+| `oauth.clients`               | `[]`                                 |                               |
+
+`[oauth]` enables the OAuth 2.1 authorization server (section above): `issuer` is the public base URL (absolute `https`, or `http` for loopback hosts only) — when `enabled` is set without an issuer it is derived at startup from a loopback `http.bind` address, and a non-loopback bind requires an explicit issuer; `resource` is the RFC 8707 audience, the `*_ttl_secs` keys bound token/code lifetimes, and `[[oauth.clients]]` preregisters clients (`client_id`, `name`, `redirect_uris`). The complete commented example is in `scomp.example.toml` and `deploy/scomp.toml.example`.
 
 Hot runtime configuration (task types, ACP harnesses, default harness, router policy, and routing rules) is stored in SQLite and managed via the Admin UI — including the **Task Types** panel, where task types can be created, edited, enabled, disabled, or deleted without rebuild or restart.
 

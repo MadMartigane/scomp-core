@@ -79,12 +79,18 @@ impl AdminState {
         session_id(headers).is_some_and(|id| sessions.contains_key(id))
     }
 
-    /// Verifies a password against the configured admin hash. Returns `None`
-    /// when no password hash is configured, distinguishing "not configured"
-    /// from a wrong password (A3a #13).
-    pub async fn verify_password(&self, password: &str) -> Option<bool> {
-        let hash = self.password_hash.as_deref()?;
-        Some(crate::auth::verify_password(hash, password).await)
+    /// Verifies a password against the configured admin hash. Returns `Ok(None)`
+    /// when no password hash is configured, `Ok(Some(false))` for invalid
+    /// credentials or a malformed hash, and `Err` for a verification task
+    /// infrastructure failure (A3a #13, finding E).
+    pub async fn verify_password(
+        &self,
+        password: &str,
+    ) -> Result<Option<bool>, tokio::task::JoinError> {
+        let Some(hash) = self.password_hash.as_deref() else {
+            return Ok(None);
+        };
+        crate::auth::verify_password(hash, password).await.map(Some)
     }
 
     fn lock_sessions(
@@ -98,9 +104,10 @@ impl AdminState {
 
 /// Verifies `password` against an Argon2 PHC `hash` on a blocking thread.
 ///
-/// Returns `false` when the hash is malformed or the password does not match; a
-/// failed verification task is logged and also yields `false`.
-pub async fn verify_password(hash: &str, password: &str) -> bool {
+/// Returns `Ok(false)` when the hash is malformed or the password does not
+/// match. A verification task infrastructure failure is returned as `Err` so
+/// callers can distinguish it from an authentication failure (finding E).
+pub async fn verify_password(hash: &str, password: &str) -> Result<bool, tokio::task::JoinError> {
     let hash = hash.to_owned();
     let password = password.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -113,10 +120,6 @@ pub async fn verify_password(hash: &str, password: &str) -> bool {
             .unwrap_or(false)
     })
     .await
-    .unwrap_or_else(|error| {
-        tracing::error!(%error, "password verification task failed");
-        false
-    })
 }
 
 pub(crate) async fn login(
@@ -129,7 +132,13 @@ pub(crate) async fn login(
             "admin password not configured",
         )
     })?;
-    if !verify_password(&hash, &body.password).await {
+    let verified = verify_password(&hash, &body.password)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "password verification task failed");
+            ApiError::internal("internal error")
+        })?;
+    if !verified {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid password"));
     }
     let session_id = state.create_session().map_err(|error| {
@@ -187,11 +196,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_password_accepts_correct_and_rejects_wrong_password() {
+    async fn verify_password_accepts_correct_password() {
         let hash = crate::hash_password("correct horse").unwrap();
-        assert!(verify_password(&hash, "correct horse").await);
-        assert!(!verify_password(&hash, "wrong password").await);
-        assert!(!verify_password("not-a-phc-string", "correct horse").await);
+        assert!(verify_password(&hash, "correct horse").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn verify_password_rejects_credential_mismatch() {
+        let hash = crate::hash_password("correct horse").unwrap();
+        assert!(!verify_password(&hash, "wrong password").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn verify_password_malformed_hash_is_auth_failure() {
+        assert!(
+            !verify_password("not-a-phc-string", "correct horse")
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

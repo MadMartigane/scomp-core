@@ -206,19 +206,23 @@ async fn authorize_login(State(state): State<OAuthState>, body: Bytes) -> Respon
     let password = params.get("password").cloned().unwrap_or_default();
 
     match state.admin.verify_password(&password).await {
-        None => {
+        Ok(None) => {
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 login_form(&return_to, Some("sign-in is not configured")),
             );
         }
-        Some(false) => {
+        Ok(Some(false)) => {
             return html_response(
                 StatusCode::UNAUTHORIZED,
                 login_form(&return_to, Some("invalid password")),
             );
         }
-        Some(true) => {}
+        Ok(Some(true)) => {}
+        Err(error) => {
+            tracing::error!(%error, "password verification task failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
     }
     let session_id = match state.admin.create_session() {
         Ok(id) => id,
