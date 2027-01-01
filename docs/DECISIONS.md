@@ -251,11 +251,14 @@ decision with Context / Decision / Consequences lines, in English.
   turn-completion writes, so SQLite reads in the poll path would contend.
 - **Decision**: `GET /api/runtime/status` is wait-free and O(1) by
   construction: one `Arc<str>` clone (harness name), one synchronous
-  `Harness::status()` (atomic loads only), and one `AtomicU64::load` of an
+  `Harness::status()` (atomic loads plus, when the live-connection mutex is
+  free, a non-blocking probe of that connection so an agent process that
+  exited while idle is not reported as spawned; the atomic mirror answers
+  when the mutex is busy), and one `AtomicU64::load` of an
   active-task counter handle exposed by `TaskRegistry::active_count_handle()`
   and injected into `AdminState` via `with_active_task_counter`
   (server-core to admin-api). The poll handler performs no Store access,
-  no mutex, and no await on shared state. Configured (non-instantiated)
+  no blocking lock, and no await on shared state. Configured (non-instantiated)
   harness rows are pushed once through the existing
   `load_harnesses`/`sync_harnesses` funnel on mount and explicit admin CRUD
   as one shared owned row model: a single config GET, no second Runtime

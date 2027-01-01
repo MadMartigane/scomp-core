@@ -550,6 +550,21 @@ impl AcpHarness {
         let _ = live.task.await;
     }
 
+    /// Live-connection state for [`Harness::status`]. Probes the `live` mutex
+    /// without ever waiting, so a connection that terminated while the harness
+    /// was idle (a crashed or exited agent process) is not reported as spawned
+    /// until the next request recycles it. When the mutex is busy — a spawn, a
+    /// session bookkeeping call, or a recycle is in progress — the wait-free
+    /// `spawned` mirror is returned instead.
+    fn live_connection_present(&self) -> bool {
+        match self.live.try_lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .is_some_and(|live| live.connection.termination().is_none()),
+            Err(_) => self.spawned.load(Ordering::Relaxed),
+        }
+    }
+
     async fn shutdown_inner(&self) {
         let mut guard = self.live.lock().await;
         let taken = guard.take();
@@ -595,7 +610,7 @@ impl Harness for AcpHarness {
 
     fn status(&self) -> HarnessStatus {
         HarnessStatus {
-            spawned: self.spawned.load(Ordering::Relaxed),
+            spawned: self.live_connection_present(),
             active_turns: self.active_turns.load(Ordering::Relaxed),
         }
     }

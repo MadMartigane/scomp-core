@@ -38,9 +38,9 @@ const INACTIVE_LABEL: &str = "inactive (not instantiated)";
 const ENABLED_LABEL: &str = "enabled";
 const DISABLED_LABEL: &str = "disabled";
 
-/// Panel-local handles for the Runtime Status section.
+/// Panel-local DOM handles for the Runtime Status section.
 #[derive(Clone)]
-pub(crate) struct RuntimeStatusView {
+struct PanelHandles {
     name_cell: Element,
     runtime_cell: Element,
     state_cell: Element,
@@ -51,8 +51,54 @@ pub(crate) struct RuntimeStatusView {
     configured_rows: Rc<RefCell<Vec<(String, Element)>>>,
     /// Section-local polite status banner for background poll/reload errors.
     status_banner: Element,
-    interval_handle: Rc<Cell<Option<i32>>>,
     in_flight: Rc<Cell<bool>>,
+}
+
+/// The single 6 s polling interval owned by one dashboard mount: its browser
+/// handle plus the closure registered on it. The closure holds this state
+/// strongly, so the interval stays alive for exactly as long as it is ticking;
+/// stopping it breaks that reference and releases the closure instead of
+/// forgetting it.
+#[derive(Default)]
+struct PollInterval {
+    handle: Cell<Option<i32>>,
+    closure: RefCell<Option<Closure<dyn FnMut()>>>,
+}
+
+impl Drop for PollInterval {
+    fn drop(&mut self) {
+        self.clear_timer();
+    }
+}
+
+impl PollInterval {
+    /// Stops the timer, if still registered.
+    fn clear_timer(&self) {
+        if let Some(handle) = self.handle.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_interval_with_handle(handle);
+        }
+    }
+
+    /// Stops the timer and releases the registered closure, breaking the interval's
+    /// self-reference. The drop is deferred to a later microtask because this runs
+    /// inside the closure's own tick, where freeing the running `FnMut` environment
+    /// would be unsound.
+    fn stop(&self) {
+        self.clear_timer();
+        if let Some(closure) = self.closure.borrow_mut().take() {
+            spawn_local(async move { drop(closure) });
+        }
+    }
+}
+
+/// Mounted Runtime Status section handed to the dashboard: the tracked panel
+/// handles plus the interval state that owns the polling closure.
+#[derive(Clone)]
+pub(crate) struct RuntimeStatusView {
+    handles: PanelHandles,
+    interval: Rc<PollInterval>,
 }
 
 /// Parsed snapshot of `GET /api/runtime/status`.
@@ -134,27 +180,20 @@ impl RuntimeStatusView {
     /// ticks), clones them into an owned Vec BEFORE `spawn_local`, and reloads the
     /// configured table from that owned snapshot.
     pub(crate) fn reload_callback(&self) -> HarnessesChangedFn {
-        let view = self.clone();
+        let handles = self.handles.clone();
         Rc::new(move |rows: &[ConfiguredHarnessRow]| {
             // Own the rows before spawning so the async block holds no borrow
             // across an await.
             let owned_rows: Vec<ConfiguredHarnessRow> = rows.to_vec();
-            let view = view.clone();
+            let handles = handles.clone();
             spawn_local(async move {
-                reload_configured(&view, owned_rows).await;
+                reload_configured(&handles, owned_rows).await;
             });
         })
     }
+}
 
-    /// Clears the polling interval, if still registered.
-    fn clear_interval(&self) {
-        if let Some(handle) = self.interval_handle.take()
-            && let Some(window) = web_sys::window()
-        {
-            window.clear_interval_with_handle(handle);
-        }
-    }
-
+impl PanelHandles {
     /// Whether every tracked cell is still attached to the document. Logout tears
     /// the dashboard DOM down, which disconnects the cells.
     fn tracked_connected(&self) -> bool {
@@ -167,32 +206,33 @@ impl RuntimeStatusView {
     }
 }
 
-/// One poll tick: clears the interval when the dashboard was torn down or on
+/// One poll tick: stops the interval when the dashboard was torn down or on
 /// 401, skips while a fetch is in flight, and otherwise refreshes the existing
 /// text nodes in place. Background failures write only the section-local polite
 /// banner — never the global `report`/`clear_error` user-action messages.
-fn poll_tick(view: &RuntimeStatusView) {
-    if !view.tracked_connected() {
-        view.clear_interval();
+fn poll_tick(handles: &PanelHandles, interval: &Rc<PollInterval>) {
+    if !handles.tracked_connected() {
+        interval.stop();
         return;
     }
-    if view.in_flight.get() {
+    if handles.in_flight.get() {
         return;
     }
-    view.in_flight.set(true);
-    let view = view.clone();
+    handles.in_flight.set(true);
+    let handles = handles.clone();
+    let interval = Rc::clone(interval);
     spawn_local(async move {
         match fetch_status_snapshot().await {
             // 401: `call` already rendered the login view; stop polling silently.
-            Ok(None) => view.clear_interval(),
-            Err(error) => set_status(&view.status_banner, &error_message(&error)),
+            Ok(None) => interval.stop(),
+            Err(error) => set_status(&handles.status_banner, &error_message(&error)),
             Ok(Some(snapshot)) => {
-                apply_status(&view, &snapshot);
+                apply_status(&handles, &snapshot);
                 // Successful recovery clears only the section-local banner.
-                clear_status(&view.status_banner);
+                clear_status(&handles.status_banner);
             }
         }
-        view.in_flight.set(false);
+        handles.in_flight.set(false);
     });
 }
 
@@ -201,21 +241,28 @@ fn poll_tick(view: &RuntimeStatusView) {
 /// `configured_runtime_label` (the matching row gets the live `runtime_label`,
 /// all others `INACTIVE_LABEL`). No element creation, no table rebuild, no new
 /// listeners.
-fn apply_status(view: &RuntimeStatusView, snapshot: &RuntimeStatusSnapshot) {
+fn apply_status(handles: &PanelHandles, snapshot: &RuntimeStatusSnapshot) {
     let active_turns = snapshot.active_turns.to_string();
     let active_tasks = snapshot.active_tasks.to_string();
-    view.name_cell
+    handles
+        .name_cell
         .set_text_content(Some(&snapshot.harness_name));
-    view.runtime_cell
+    handles
+        .runtime_cell
         .set_text_content(Some(runtime_label(snapshot.spawned, snapshot.active_turns)));
-    view.state_cell
+    handles
+        .state_cell
         .set_text_content(Some(state_label(snapshot.spawned, snapshot.active_turns)));
-    view.active_turns_cell.set_text_content(Some(&active_turns));
-    view.active_tasks_cell.set_text_content(Some(&active_tasks));
+    handles
+        .active_turns_cell
+        .set_text_content(Some(&active_turns));
+    handles
+        .active_tasks_cell
+        .set_text_content(Some(&active_tasks));
     // Relabel EVERY tracked configured row from the canonical helper: the active
     // harness keeps its live label, all others get `INACTIVE_LABEL`. This also
     // prevents stale live labels if the active name ever changes without a rebuild.
-    for (name, cell) in view.configured_rows.borrow().iter() {
+    for (name, cell) in handles.configured_rows.borrow().iter() {
         cell.set_text_content(Some(configured_runtime_label(name, Some(snapshot))));
     }
 }
@@ -232,34 +279,39 @@ async fn fetch_status_snapshot() -> Result<Option<RuntimeStatusSnapshot>, JsValu
 }
 
 /// Rebuilds ONLY the configured table rows from the owned rows pushed through the
-/// harnesses sync funnel plus a fresh `GET /api/runtime/status` snapshot for the
-/// live label. Failures write the section-local polite banner; a fully successful
-/// reload clears it after applying its updates. No global `report`/`clear_error`.
-async fn reload_configured(view: &RuntimeStatusView, owned_rows: Vec<ConfiguredHarnessRow>) {
+/// harnesses sync funnel plus a fresh `GET /api/runtime/status` snapshot. The same
+/// snapshot is applied to the active block first, so mount and post-CRUD reloads
+/// leave the whole section consistent instead of waiting for the next poll tick.
+/// Failures write the section-local polite banner; a fully successful reload
+/// clears it after applying its updates. No global `report`/`clear_error`.
+async fn reload_configured(handles: &PanelHandles, owned_rows: Vec<ConfiguredHarnessRow>) {
     let snapshot = match fetch_status_snapshot().await {
         Ok(Some(snapshot)) => Some(snapshot),
         // 401: `call` already rendered the login view; stop silently.
         Ok(None) => return,
         Err(error) => {
-            set_status(&view.status_banner, &error_message(&error));
+            set_status(&handles.status_banner, &error_message(&error));
             None // status unavailable: every configured row is labeled inactive
         }
     };
-    if let Err(error) = rebuild_configured_table(view, &owned_rows, snapshot.as_ref()) {
-        set_status(&view.status_banner, &error_message(&error));
+    if let Some(snapshot) = snapshot.as_ref() {
+        apply_status(handles, snapshot);
+    }
+    if let Err(error) = rebuild_configured_table(handles, &owned_rows, snapshot.as_ref()) {
+        set_status(&handles.status_banner, &error_message(&error));
         return;
     }
     // A fully successful reload (fresh snapshot + rebuilt rows) clears only the
     // section-local banner; a degraded reload keeps its error visible.
     if snapshot.is_some() {
-        clear_status(&view.status_banner);
+        clear_status(&handles.status_banner);
     }
 }
 
 /// Rebuilds ONLY the configured table rows (plain text cells, no listeners) and
 /// repopulates `configured_rows` with each row's Runtime cell.
 fn rebuild_configured_table(
-    view: &RuntimeStatusView,
+    handles: &PanelHandles,
     rows: &[ConfiguredHarnessRow],
     snapshot: Option<&RuntimeStatusSnapshot>,
 ) -> Result<(), JsValue> {
@@ -279,15 +331,15 @@ fn rebuild_configured_table(
             muted: !row.enabled,
         });
     }
-    fill_table(&view.configured_table, &CONFIGURED_HEADERS, &table_rows)?;
-    *view.configured_rows.borrow_mut() = configured_rows;
+    fill_table(&handles.configured_table, &CONFIGURED_HEADERS, &table_rows)?;
+    *handles.configured_rows.borrow_mut() = configured_rows;
     Ok(())
 }
 
 /// Mounts the "Runtime Status" section onto `parent`: a fixed active block plus
 /// the configured-harnesses table (initially in the empty state) plus ONE
 /// section-local status banner, and registers exactly ONE 6 s polling interval
-/// with ONE forgotten closure.
+/// whose closure is owned — not forgotten — by the returned view.
 pub(crate) fn mount(parent: &Element) -> Result<RuntimeStatusView, JsValue> {
     let panel = section(parent, "Runtime Status")?;
 
@@ -308,16 +360,18 @@ pub(crate) fn mount(parent: &Element) -> Result<RuntimeStatusView, JsValue> {
     let configured_table = element_with_class("div", "table-wrap", None)?;
 
     let view = RuntimeStatusView {
-        name_cell: name_cell.clone(),
-        runtime_cell: runtime_cell.clone(),
-        state_cell: state_cell.clone(),
-        active_turns_cell: active_turns_cell.clone(),
-        active_tasks_cell: active_tasks_cell.clone(),
-        configured_table: configured_table.clone(),
-        configured_rows: Rc::new(RefCell::new(Vec::new())),
-        status_banner: status_banner.clone(),
-        interval_handle: Rc::new(Cell::new(None)),
-        in_flight: Rc::new(Cell::new(false)),
+        handles: PanelHandles {
+            name_cell: name_cell.clone(),
+            runtime_cell: runtime_cell.clone(),
+            state_cell: state_cell.clone(),
+            active_turns_cell: active_turns_cell.clone(),
+            active_tasks_cell: active_tasks_cell.clone(),
+            configured_table: configured_table.clone(),
+            configured_rows: Rc::new(RefCell::new(Vec::new())),
+            status_banner: status_banner.clone(),
+            in_flight: Rc::new(Cell::new(false)),
+        },
+        interval: Rc::new(PollInterval::default()),
     };
 
     // Active block: five fixed rows (Name / Runtime / State / Active turns /
@@ -343,16 +397,19 @@ pub(crate) fn mount(parent: &Element) -> Result<RuntimeStatusView, JsValue> {
     fill_table(&configured_table, &CONFIGURED_HEADERS, &[])?;
     append(&panel, &configured_table)?;
 
-    // Exactly one interval with one forgotten closure for this dashboard mount.
+    // Exactly one interval with one owned closure for this dashboard mount: the
+    // closure holds the interval state so polling outlives the returned view, and
+    // `PollInterval::stop` releases it instead of leaking it.
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window available"))?;
-    let tick_view = view.clone();
-    let closure = Closure::<dyn FnMut()>::new(move || poll_tick(&tick_view));
+    let tick_handles = view.handles.clone();
+    let tick_interval = Rc::clone(&view.interval);
+    let closure = Closure::<dyn FnMut()>::new(move || poll_tick(&tick_handles, &tick_interval));
     let handle = window.set_interval_with_callback_and_timeout_and_arguments_0(
         closure.as_ref().unchecked_ref(),
         POLL_INTERVAL_MS,
     )?;
-    closure.forget();
-    view.interval_handle.set(Some(handle));
+    view.interval.handle.set(Some(handle));
+    *view.interval.closure.borrow_mut() = Some(closure);
 
     Ok(view)
 }
