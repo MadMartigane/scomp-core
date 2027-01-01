@@ -28,7 +28,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use config::{Config, ConfigError};
+use config::{Config, ConfigError, OAuthConfig};
 use http_security::{HttpSecurity, validate_host_and_origin};
 use mcp::assistant::AssistantServer;
 use mcp::auth::{McpAuthState, OAuthAuthInfo, require_mcp_auth};
@@ -250,6 +250,60 @@ fn url_origin_and_host(url: &str) -> (String, String) {
     (format!("{scheme}://{authority}"), host.to_owned())
 }
 
+/// D17 issuer/resource resolution plus OAuth router assembly, shared by
+/// `start_serve` and the integration tests so both exercise the same
+/// wiring. Returns the middleware auth info and the public OAuth router
+/// (with its own Host/Origin security layer), or `None` when disabled.
+fn oauth_parts(
+    oauth_config: &OAuthConfig,
+    bound_addr: SocketAddr,
+    store: &Store,
+    admin_state: AdminState,
+    admin_password_hash: Option<String>,
+    allowed_hosts: &[String],
+    allowed_origins: &[String],
+) -> Result<Option<(OAuthAuthInfo, Router)>, ConfigError> {
+    if !oauth_config.enabled {
+        return Ok(None);
+    }
+    let bind_loopback = match bound_addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback(),
+    };
+    let issuer = match &oauth_config.issuer {
+        Some(issuer) => issuer.clone(),
+        None if bind_loopback => format!("http://{bound_addr}"),
+        None => {
+            return Err(ConfigError::Invalid {
+                name: "oauth.issuer".to_owned(),
+                message: "oauth.issuer is required when oauth.enabled = true and http.bind is not a loopback address".to_owned(),
+            });
+        }
+    };
+    let resource = oauth_config
+        .resource
+        .clone()
+        .unwrap_or_else(|| format!("{issuer}/mcp"));
+    let state = oauth::OAuthState::new(
+        store.clone(),
+        issuer.clone(),
+        resource.clone(),
+        oauth_config,
+        admin_state,
+        admin_password_hash,
+    );
+    let (issuer_origin, issuer_host) = url_origin_and_host(&issuer);
+    let mut hosts = allowed_hosts.to_vec();
+    hosts.push(issuer_host);
+    let mut origins = allowed_origins.to_vec();
+    origins.push(issuer_origin);
+    let router = oauth::router(state).layer(middleware::from_fn_with_state(
+        HttpSecurity::new(hosts, origins),
+        validate_host_and_origin,
+    ));
+    Ok(Some((OAuthAuthInfo { issuer, resource }, router)))
+}
+
 /// Starts the Streamable HTTP MCP endpoint and the admin server.
 pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let core = setup(&config).await?;
@@ -279,34 +333,6 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let mcp_listener = TcpListener::bind(http.bind).await?;
     let mcp_addr = mcp_listener.local_addr()?;
 
-    // D17: issuer resolution after binding the MCP listener. An explicit
-    // `oauth.issuer` wins; otherwise a loopback bind derives
-    // `http://<bound addr>`; a non-loopback bind without an issuer is a
-    // startup error.
-    let bind_loopback = match mcp_addr.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_loopback(),
-        std::net::IpAddr::V6(ip) => ip.is_loopback(),
-    };
-    let oauth_target = if oauth_config.enabled {
-        let issuer = match &oauth_config.issuer {
-            Some(issuer) => issuer.clone(),
-            None if bind_loopback => format!("http://{mcp_addr}"),
-            None => {
-                return Err(RunError::Config(ConfigError::Invalid {
-                    name: "oauth.issuer".to_owned(),
-                    message: "oauth.issuer is required when oauth.enabled = true and http.bind is not a loopback address".to_owned(),
-                }));
-            }
-        };
-        let resource = oauth_config
-            .resource
-            .clone()
-            .unwrap_or_else(|| format!("{issuer}/mcp"));
-        Some((issuer, resource))
-    } else {
-        None
-    };
-
     // One shared AdminState: cloned into the admin router and the OAuth
     // state, so both surfaces share the same session map (Arc<Mutex>).
     let admin_state = AdminState::new(
@@ -318,40 +344,27 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     .with_active_task_counter(core.task_registry.active_count_handle());
     let admin_router = scomp_admin_api::router(admin_state.clone());
 
-    let auth_state = McpAuthState {
-        store: mcp_store,
-        oauth: oauth_target.as_ref().map(|(issuer, resource)| OAuthAuthInfo {
-            issuer: issuer.clone(),
-            resource: resource.clone(),
-        }),
-    };
+    // D17 issuer resolution + OAuth router assembly (shared with tests).
+    let oauth_parts = oauth_parts(
+        &oauth_config,
+        mcp_addr,
+        &core.store,
+        admin_state,
+        admin.password_hash.clone(),
+        &allowed_hosts,
+        &allowed_origins,
+    )?;
     // The auth layer applies only to the routes added before it; the OAuth
     // router is merged afterwards so its endpoints stay public (D19).
+    let auth_state = McpAuthState {
+        store: mcp_store,
+        oauth: oauth_parts.as_ref().map(|(info, _)| info.clone()),
+    };
     let mut mcp_router = Router::new()
         .route_service("/mcp", service)
         .merge(history_router(history_state, history_security))
         .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
-
-    if let Some((issuer, resource)) = oauth_target {
-        let oauth_state = oauth::OAuthState::new(
-            core.store.clone(),
-            issuer.clone(),
-            resource,
-            &oauth_config,
-            admin_state,
-            admin.password_hash.clone(),
-        );
-        // Same-issuer browser form posts must pass Host/Origin validation
-        // while foreign Host/Origin values are rejected (403).
-        let (issuer_origin, issuer_host) = url_origin_and_host(&issuer);
-        let mut hosts = allowed_hosts.clone();
-        hosts.push(issuer_host);
-        let mut origins = allowed_origins.clone();
-        origins.push(issuer_origin);
-        let oauth_router = oauth::router(oauth_state).layer(middleware::from_fn_with_state(
-            HttpSecurity::new(hosts, origins),
-            validate_host_and_origin,
-        ));
+    if let Some((_, oauth_router)) = oauth_parts {
         mcp_router = mcp_router.merge(oauth_router);
     }
     let admin_listener = TcpListener::bind(admin.bind).await?;
@@ -1427,5 +1440,293 @@ has_password=true
                 serde_json::json!({ "error": expected_message })
             );
         }
+    }
+
+    const OAUTH_ISSUER: &str = "http://127.0.0.1:8787";
+    const OAUTH_RESOURCE: &str = "http://127.0.0.1:8787/mcp";
+
+    fn oauth_enabled_config() -> OAuthConfig {
+        OAuthConfig {
+            enabled: true,
+            issuer: Some(OAUTH_ISSUER.to_owned()),
+            ..OAuthConfig::default()
+        }
+    }
+
+    fn oauth_bind() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 8787))
+    }
+
+    /// Builds the app through the same `oauth_parts` assembly `start_serve`
+    /// uses (D17 included), with a stub `/mcp` route behind the real auth
+    /// middleware.
+    fn test_mcp_app(store: &Store, oauth_config: &OAuthConfig) -> Router {
+        let dir = tempfile::tempdir().unwrap();
+        let admin_state =
+            AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
+        let parts = oauth_parts(
+            oauth_config,
+            oauth_bind(),
+            store,
+            admin_state,
+            None,
+            &["localhost".to_owned()],
+            &[],
+        )
+        .unwrap();
+        let auth_state = McpAuthState {
+            store: store.clone(),
+            oauth: parts.as_ref().map(|(info, _)| info.clone()),
+        };
+        let mut app = Router::new()
+            .route("/mcp", axum::routing::post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
+        if let Some((_, oauth_router)) = parts {
+            app = app.merge(oauth_router);
+        }
+        app
+    }
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn request(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        app.clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn oauth_enabled_mcp_401_carries_resource_metadata() {
+        let store = Store::open_in_memory().unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        let response = request(&app, "POST", "/mcp", &[("host", "localhost")], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            header,
+            "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\""
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_enabled_accepts_static_and_oauth_tokens() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, static_token) = store.token_create("static").unwrap();
+        let pair = store
+            .oauth_token_issue(
+                "client-1",
+                OAUTH_RESOURCE,
+                "mcp",
+                scomp_storage::OAuthTokenTtl {
+                    access_secs: 3600,
+                    refresh_secs: 2_592_000,
+                },
+                now_secs(),
+            )
+            .unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        let auth = format!("Bearer {static_token}");
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost"), ("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let auth = format!("Bearer {}", pair.access_token);
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost"), ("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn oauth_enabled_rejects_wrong_resource_and_garbage_tokens() {
+        let store = Store::open_in_memory().unwrap();
+        let pair = store
+            .oauth_token_issue(
+                "client-1",
+                "http://other.test/mcp",
+                "mcp",
+                scomp_storage::OAuthTokenTtl {
+                    access_secs: 3600,
+                    refresh_secs: 2_592_000,
+                },
+                now_secs(),
+            )
+            .unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        for token in [pair.access_token, "garbage".to_owned()] {
+            let auth = format!("Bearer {token}");
+            let response = request(
+                &app,
+                "POST",
+                "/mcp",
+                &[("host", "localhost"), ("authorization", &auth)],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap();
+            assert!(header.contains("error=\"invalid_token\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_endpoints_are_public_without_bearer() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .oauth_client_insert(&scomp_storage::OAuthClientInput {
+                client_id: "client-1".to_owned(),
+                name: "Test client".to_owned(),
+                redirect_uris: vec!["https://a.test/cb".to_owned()],
+                token_endpoint_auth_method: "none".to_owned(),
+            })
+            .unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        for uri in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+        ] {
+            let response = request(&app, "GET", uri, &[("host", "localhost")], Body::empty()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+        let response = request(
+            &app,
+            "POST",
+            "/oauth/register",
+            &[("host", "localhost"), ("content-type", "application/json")],
+            Body::from(r#"{"client_name":"t","redirect_uris":["https://a.test/cb"]}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = request(
+            &app,
+            "GET",
+            "/oauth/authorize?response_type=code&client_id=client-1&redirect_uri=https%3A%2F%2Fa.test%2Fcb&code_challenge=abc&code_challenge_method=S256",
+            &[("host", "localhost")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = request(&app, "POST", "/oauth/token", &[("host", "localhost")], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn oauth_security_rejects_foreign_host_and_origin() {
+        let store = Store::open_in_memory().unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        let response = request(
+            &app,
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            &[("host", "evil.test")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = request(
+            &app,
+            "POST",
+            "/oauth/register",
+            &[
+                ("host", "localhost"),
+                ("content-type", "application/json"),
+                ("origin", "http://evil.test"),
+            ],
+            Body::from(r#"{"client_name":"t","redirect_uris":["https://a.test/cb"]}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // Same-issuer Origin passes the augmented allowlist.
+        let response = request(
+            &app,
+            "POST",
+            "/oauth/register",
+            &[
+                ("host", "localhost"),
+                ("content-type", "application/json"),
+                ("origin", OAUTH_ISSUER),
+            ],
+            Body::from(r#"{"client_name":"t","redirect_uris":["https://a.test/cb"]}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn oauth_disabled_mode_is_legacy() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, static_token) = store.token_create("static").unwrap();
+        let app = test_mcp_app(&store, &OAuthConfig::default());
+        let response = request(&app, "POST", "/mcp", &[("host", "localhost")], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[axum::http::header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap(),
+            "Bearer"
+        );
+        let auth = format!("Bearer {static_token}");
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost"), ("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // OAuth routes are not merged while disabled: the request falls
+        // through to the router fallback, which the auth layer (pre-existing
+        // behavior, unchanged) answers with the legacy bare `Bearer` 401.
+        let response = request(
+            &app,
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            &[("host", "localhost")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[axum::http::header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap(),
+            "Bearer"
+        );
     }
 }
