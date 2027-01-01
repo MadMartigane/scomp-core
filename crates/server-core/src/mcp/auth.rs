@@ -144,6 +144,7 @@ pub(crate) async fn require_internal_token(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::issue_oauth_pair;
     use crate::util::{constant_time_eq, now_secs};
     use axum::Router;
     use axum::body::Body;
@@ -310,16 +311,7 @@ mod tests {
     async fn require_mcp_auth_enabled_accepts_oauth_and_static_tokens() -> TestResult {
         let store = Store::open_in_memory()?;
         let (_, plaintext) = store.token_create("static-token")?;
-        let pair = store.oauth_token_issue(
-            "client-1",
-            "http://127.0.0.1:8787/mcp",
-            "mcp",
-            scomp_storage::OAuthTokenTtl {
-                access_secs: 3600,
-                refresh_secs: 2_592_000,
-            },
-            now_secs(),
-        )?;
+        let pair = issue_oauth_pair(&store, "http://127.0.0.1:8787/mcp", now_secs());
         let app = Router::new()
             .route("/", get(|| async { StatusCode::OK }))
             .layer(from_fn_with_state(
@@ -375,16 +367,7 @@ mod tests {
     #[tokio::test]
     async fn require_mcp_auth_enabled_rejects_wrong_resource_token() -> TestResult {
         let store = Store::open_in_memory()?;
-        let pair = store.oauth_token_issue(
-            "client-1",
-            "http://other.test/mcp",
-            "mcp",
-            scomp_storage::OAuthTokenTtl {
-                access_secs: 3600,
-                refresh_secs: 2_592_000,
-            },
-            now_secs(),
-        )?;
+        let pair = issue_oauth_pair(&store, "http://other.test/mcp", now_secs());
         let app = Router::new()
             .route("/", get(|| async { StatusCode::OK }))
             .layer(from_fn_with_state(

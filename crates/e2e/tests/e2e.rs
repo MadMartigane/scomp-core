@@ -232,6 +232,24 @@ async fn http_oauth_full_flow() {
             expected
         );
 
+        // (a0) real listener: invalid Bearer token → 401 + exact error header.
+        let response = client
+            .post(format!("{issuer}/mcp"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let expected = format!(
+            "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\" error=\"invalid_token\""
+        );
+        assert_eq!(
+            response.headers()[reqwest::header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap(),
+            expected
+        );
+
         // (a) discovery documents
         let response = client
             .get(format!("{issuer}/.well-known/oauth-protected-resource"))

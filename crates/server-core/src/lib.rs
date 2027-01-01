@@ -5,6 +5,8 @@ pub mod config;
 mod http_security;
 mod mcp;
 pub mod oauth;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod util;
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -242,6 +244,19 @@ fn protect_and_mount(protected: Router, auth_state: McpAuthState, public_router:
     }
 }
 
+/// Maps OAuth surfaces to the shared MCP auth state and public router.
+fn mcp_auth_parts(store: Store, surfaces: Option<oauth::OAuthSurfaces>) -> (McpAuthState, Router) {
+    let public_router = surfaces
+        .as_ref()
+        .map(|surfaces| surfaces.public_router.clone())
+        .unwrap_or_default();
+    let auth_state = McpAuthState {
+        store,
+        oauth: surfaces.as_ref().map(|surfaces| surfaces.auth_info.clone()),
+    };
+    (auth_state, public_router)
+}
+
 /// Protected MCP assembly: history routes behind the dual auth middleware.
 /// Shared by `start_serve` and the history tests (A4a #17).
 fn protected_router(
@@ -374,16 +389,7 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     )?;
     // Route-scoped auth protects only the MCP/history routes; public OAuth
     // surfaces are merged unconditionally (an empty router when disabled).
-    let public_router = oauth_parts
-        .as_ref()
-        .map(|surfaces| surfaces.public_router.clone())
-        .unwrap_or_default();
-    let auth_state = McpAuthState {
-        store: mcp_store,
-        oauth: oauth_parts
-            .as_ref()
-            .map(|surfaces| surfaces.auth_info.clone()),
-    };
+    let (auth_state, public_router) = mcp_auth_parts(mcp_store, oauth_parts);
     let mcp_router = protected_router(
         Router::new().route_service("/mcp", service),
         history_state,
@@ -715,6 +721,7 @@ pub fn main_entry() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::issue_oauth_pair;
     use crate::util::now_secs;
     use axum::http::StatusCode;
     use axum::http::header::CACHE_CONTROL;
@@ -1196,14 +1203,7 @@ has_password=true
             &allowed_origins,
         )
         .unwrap();
-        let public_router = parts
-            .as_ref()
-            .map(|surfaces| surfaces.public_router.clone())
-            .unwrap_or_default();
-        let auth_state = McpAuthState {
-            store: store.clone(),
-            oauth: parts.as_ref().map(|surfaces| surfaces.auth_info.clone()),
-        };
+        let (auth_state, public_router) = mcp_auth_parts(store.clone(), parts);
         protected_router(
             Router::new(),
             HistoryState::new(store.clone(), Arc::from(harness_name), harness),
@@ -1255,14 +1255,20 @@ has_password=true
         let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
             .to_str()
             .unwrap();
-        assert!(header.contains("resource_metadata="));
+        assert_eq!(
+            header,
+            "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\""
+        );
         // Garbage token → 401 with error="invalid_token".
         let response = send_history_get(&app, "conv-1", Some("Bearer garbage")).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
             .to_str()
             .unwrap();
-        assert!(header.contains("error=\"invalid_token\""));
+        assert_eq!(
+            header,
+            "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\" error=\"invalid_token\""
+        );
     }
 
     fn test_history_app_with_security(
@@ -1574,25 +1580,6 @@ has_password=true
         SocketAddr::from(([127, 0, 0, 1], 8787))
     }
 
-    fn issue_oauth_pair(
-        store: &Store,
-        resource: &str,
-        issued_at: i64,
-    ) -> scomp_storage::OAuthTokenPair {
-        store
-            .oauth_token_issue(
-                "client-1",
-                resource,
-                "mcp",
-                scomp_storage::OAuthTokenTtl {
-                    access_secs: 3600,
-                    refresh_secs: 2_592_000,
-                },
-                issued_at,
-            )
-            .unwrap()
-    }
-
     /// Builds the app through the same `oauth_parts` assembly `start_serve`
     /// uses (D17 included), with a stub `/mcp` route behind the real auth
     /// middleware.
@@ -1608,14 +1595,7 @@ has_password=true
             &[],
         )
         .unwrap();
-        let public_router = parts
-            .as_ref()
-            .map(|surfaces| surfaces.public_router.clone())
-            .unwrap_or_default();
-        let auth_state = McpAuthState {
-            store: store.clone(),
-            oauth: parts.as_ref().map(|surfaces| surfaces.auth_info.clone()),
-        };
+        let (auth_state, public_router) = mcp_auth_parts(store.clone(), parts);
         protect_and_mount(
             Router::new().route("/mcp", axum::routing::post(|| async { StatusCode::OK })),
             auth_state,
