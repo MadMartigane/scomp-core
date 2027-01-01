@@ -9,6 +9,8 @@ mod routes;
 mod runtime_status_routes;
 mod task_types_routes;
 
+pub use auth::{SESSION_TTL, session_cookie_header};
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -24,7 +26,7 @@ pub use scomp_acp_bridge::{
     DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
 };
 
-/// Errors raised while preparing the admin state or password.
+/// Errors raised while preparing the admin state, password or session cookies.
 #[derive(Debug, thiserror::Error)]
 pub enum AdminError {
     #[error("password hashing failed: {0}")]
@@ -33,6 +35,10 @@ pub enum AdminError {
     InvalidHash(String),
     #[error("invalid assistant workdir: {0}")]
     InvalidWorkdir(String),
+    #[error("session id generation failed: {0}")]
+    SessionId(String),
+    #[error("invalid session cookie: {0}")]
+    InvalidCookie(String),
 }
 
 /// Shared state of the admin API; cheap to clone.

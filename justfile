@@ -137,3 +137,8 @@ verify-mcp *ARGS: ensure-dev-bins
 # Run a single async task (kind="ask") via the MCP Client Simulator CLI
 mcp-ask *ARGS: ensure-dev-bins
     cargo run --locked -p scomp-mcp-workbench -- ask {{ARGS}}
+
+# Check OAuth discovery documents on a running server (MCP listener)
+oauth-discovery BASE="http://127.0.0.1:8787":
+    curl -fsS "{{BASE}}/.well-known/oauth-protected-resource"
+    curl -fsS "{{BASE}}/.well-known/oauth-authorization-server"

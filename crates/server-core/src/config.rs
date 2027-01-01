@@ -1,5 +1,6 @@
 //! Configuration: `scomp.toml` overridden by `SCOMP_*` environment variables.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,12 @@ const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 500;
 const DEFAULT_HTTP_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 const DEFAULT_ADMIN_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788);
 const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+const DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECS: u64 = 3600;
+const DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECS: u64 = 2_592_000;
+const DEFAULT_OAUTH_AUTHORIZATION_CODE_TTL_SECS: u64 = 600;
 const EXAMPLE_CONFIG: &str = include_str!("../../../scomp.example.toml");
+#[cfg(test)]
+const DEPLOY_EXAMPLE_CONFIG: &str = include_str!("../../../deploy/scomp.toml.example");
 
 /// Resolved cold-bootstrap server configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +33,7 @@ pub struct Config {
     pub tasks: TasksConfig,
     pub http: HttpConfig,
     pub admin: AdminConfig,
+    pub oauth: OAuthConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +60,40 @@ pub struct HttpConfig {
 pub struct AdminConfig {
     pub bind: SocketAddr,
     pub password_hash: Option<String>,
+}
+
+/// Native OAuth 2.1 authorization server settings (opt-in, D13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthConfig {
+    pub enabled: bool,
+    pub issuer: Option<String>,
+    pub resource: Option<String>,
+    pub access_token_ttl_secs: u64,
+    pub refresh_token_ttl_secs: u64,
+    pub authorization_code_ttl_secs: u64,
+    pub clients: Vec<PreregisteredClient>,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: None,
+            resource: None,
+            access_token_ttl_secs: DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECS,
+            refresh_token_ttl_secs: DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECS,
+            authorization_code_ttl_secs: DEFAULT_OAUTH_AUTHORIZATION_CODE_TTL_SECS,
+            clients: Vec::new(),
+        }
+    }
+}
+
+/// A preregistered OAuth client from a `[[oauth.clients]]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreregisteredClient {
+    pub client_id: String,
+    pub name: String,
+    pub redirect_uris: Vec<String>,
 }
 
 /// Snapshot of values used when initializing or updating a config file.
@@ -106,6 +147,8 @@ struct RawConfig {
     http: RawHttp,
     #[serde(default)]
     admin: RawAdmin,
+    #[serde(default)]
+    oauth: RawOAuth,
 }
 
 #[derive(Deserialize, Default)]
@@ -136,6 +179,27 @@ struct RawHttp {
 struct RawAdmin {
     bind: Option<SocketAddr>,
     password_hash: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawOAuth {
+    enabled: Option<bool>,
+    issuer: Option<String>,
+    resource: Option<String>,
+    access_token_ttl_secs: Option<u64>,
+    refresh_token_ttl_secs: Option<u64>,
+    authorization_code_ttl_secs: Option<u64>,
+    #[serde(default)]
+    clients: Vec<RawPreregisteredClient>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPreregisteredClient {
+    client_id: String,
+    name: String,
+    redirect_uris: Vec<String>,
 }
 
 type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -198,6 +262,119 @@ fn split_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Loopback check shared by URL hosts and bind addresses: 127.0.0.0/8 and ::1.
+pub(crate) fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback(),
+        IpAddr::V6(ip) => ip.is_loopback(),
+    }
+}
+
+/// Loopback host check for URL validation: `localhost`, 127.0.0.0/8 and ::1.
+fn host_is_loopback(host: &str) -> bool {
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(ip_is_loopback)
+}
+
+/// Role of an OAuth URL for role-specific validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthUrlKind {
+    Issuer,
+    Resource,
+    RedirectUri,
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Splits an absolute URL into `(scheme, authority, host)`. Rejects ASCII
+/// control/whitespace chars, backslashes, `@` userinfo, malformed IPv6
+/// literals, trailing junk after `]`, and invalid ports.
+fn split_absolute_url(value: &str) -> Option<(&str, &str, &str)> {
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return None;
+    }
+    let (scheme, rest) = value.split_once("://")?;
+    if scheme.is_empty() {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (addr, after) = bracketed.split_once(']')?;
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if !valid_port(port) {
+                return None;
+            }
+        }
+        addr
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || !valid_port(port) {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, host))
+}
+
+/// Splits an absolute HTTP(S) URL into its origin (`scheme://authority`)
+/// and host. Returns `None` for missing or malformed authority/host.
+pub(crate) fn url_origin_and_host(value: &str) -> Option<(String, String)> {
+    let (scheme, authority, host) = split_absolute_url(value)?;
+    Some((format!("{scheme}://{authority}"), host.to_owned()))
+}
+
+/// Validates an OAuth URL (issuer, resource, or redirect URI): an absolute URL
+/// with scheme `https`, or `http` restricted to loopback hosts, enforcing
+/// role-specific fragment/query/trailing-slash constraints.
+pub(crate) fn validate_oauth_url(
+    value: &str,
+    name: &str,
+    kind: OAuthUrlKind,
+) -> Result<(), ConfigError> {
+    let Some((scheme, _authority, host)) = split_absolute_url(value) else {
+        return Err(invalid(name, "must be an absolute URL"));
+    };
+    if value.contains('#') {
+        return Err(invalid(name, "must not contain a fragment"));
+    }
+    if kind == OAuthUrlKind::Issuer {
+        if value.contains('?') {
+            return Err(invalid(name, "must not contain a query string"));
+        }
+        if value.ends_with('/') {
+            return Err(invalid(name, "must not have a trailing slash"));
+        }
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        if host_is_loopback(host) {
+            return Ok(());
+        }
+        return Err(invalid(name, "http is only allowed for loopback hosts"));
+    }
+    Err(invalid(name, "scheme must be https or http"))
 }
 
 fn parse_raw(
@@ -291,6 +468,113 @@ fn parse_raw(
             .filter(|hash| !hash.is_empty()),
     };
 
+    let oauth_enabled = parse_env(env, "SCOMP_OAUTH_ENABLED")?
+        .or(raw.oauth.enabled)
+        .unwrap_or(false);
+    let oauth_issuer = env("SCOMP_OAUTH_ISSUER")
+        .or(raw.oauth.issuer)
+        .filter(|issuer| !issuer.is_empty());
+    let oauth_resource = env("SCOMP_OAUTH_RESOURCE")
+        .or(raw.oauth.resource)
+        .filter(|resource| !resource.is_empty());
+    if let Some(issuer) = &oauth_issuer {
+        validate_oauth_url(issuer, "oauth.issuer", OAuthUrlKind::Issuer)?;
+    }
+    if let Some(resource) = &oauth_resource {
+        validate_oauth_url(resource, "oauth.resource", OAuthUrlKind::Resource)?;
+    }
+    let access_token_ttl_secs = raw
+        .oauth
+        .access_token_ttl_secs
+        .unwrap_or(DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECS);
+    if access_token_ttl_secs < 60 {
+        return Err(invalid(
+            "oauth.access_token_ttl_secs",
+            "must be at least 60",
+        ));
+    }
+    if access_token_ttl_secs > 86_400 {
+        return Err(invalid(
+            "oauth.access_token_ttl_secs",
+            "must be at most 86400",
+        ));
+    }
+    let refresh_token_ttl_secs = raw
+        .oauth
+        .refresh_token_ttl_secs
+        .unwrap_or(DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECS);
+    if refresh_token_ttl_secs < 3_600 {
+        return Err(invalid(
+            "oauth.refresh_token_ttl_secs",
+            "must be at least 3600",
+        ));
+    }
+    if refresh_token_ttl_secs > 31_536_000 {
+        return Err(invalid(
+            "oauth.refresh_token_ttl_secs",
+            "must be at most 31536000",
+        ));
+    }
+    let authorization_code_ttl_secs = raw
+        .oauth
+        .authorization_code_ttl_secs
+        .unwrap_or(DEFAULT_OAUTH_AUTHORIZATION_CODE_TTL_SECS);
+    if authorization_code_ttl_secs < 60 {
+        return Err(invalid(
+            "oauth.authorization_code_ttl_secs",
+            "must be at least 60",
+        ));
+    }
+    if authorization_code_ttl_secs > 3_600 {
+        return Err(invalid(
+            "oauth.authorization_code_ttl_secs",
+            "must be at most 3600",
+        ));
+    }
+    let mut clients = Vec::with_capacity(raw.oauth.clients.len());
+    let mut seen_client_ids = HashSet::new();
+    for client in raw.oauth.clients {
+        if client.client_id.is_empty() {
+            return Err(invalid("oauth.clients.client_id", "must not be empty"));
+        }
+        if !seen_client_ids.insert(client.client_id.clone()) {
+            return Err(invalid(
+                "oauth.clients.client_id",
+                format!("duplicate client_id {:?}", client.client_id),
+            ));
+        }
+        if client.redirect_uris.is_empty() {
+            return Err(invalid("oauth.clients.redirect_uris", "must not be empty"));
+        }
+        for uri in &client.redirect_uris {
+            validate_oauth_url(
+                uri,
+                "oauth.clients.redirect_uris",
+                OAuthUrlKind::RedirectUri,
+            )?;
+        }
+        clients.push(PreregisteredClient {
+            client_id: client.client_id,
+            name: client.name,
+            redirect_uris: client.redirect_uris,
+        });
+    }
+    if oauth_enabled && oauth_issuer.is_none() && !ip_is_loopback(http.bind.ip()) {
+        return Err(invalid(
+            "oauth.issuer",
+            "required when oauth.enabled = true and http.bind is not a loopback address",
+        ));
+    }
+    let oauth = OAuthConfig {
+        enabled: oauth_enabled,
+        issuer: oauth_issuer,
+        resource: oauth_resource,
+        access_token_ttl_secs,
+        refresh_token_ttl_secs,
+        authorization_code_ttl_secs,
+        clients,
+    };
+
     Ok(Config {
         database,
         assistant: AssistantConfig {
@@ -301,6 +585,7 @@ fn parse_raw(
         tasks,
         http,
         admin,
+        oauth,
     })
 }
 
@@ -567,6 +852,12 @@ mod tests {
         );
         assert_eq!(config.tasks.retention_margin_secs, 300);
         assert_eq!(config.tasks.poll_interval_ms, 500);
+        assert!(!config.oauth.enabled);
+        assert_eq!(config.oauth.access_token_ttl_secs, 3600);
+
+        let deploy = parse_with(DEPLOY_EXAMPLE_CONFIG, &no_env)?;
+        assert!(!deploy.oauth.enabled);
+        assert_eq!(deploy.oauth.refresh_token_ttl_secs, 2_592_000);
         Ok(())
     }
 
@@ -780,5 +1071,328 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
         let summary = summarize_text(true, text, Path::new(BASE))?;
         assert_eq!(summary.database, "dir\nscomp.db");
         Ok(())
+    }
+
+    #[test]
+    fn oauth_defaults_when_section_absent() -> TestResult {
+        let config = parse_with("", &no_env)?;
+        assert!(!config.oauth.enabled);
+        assert_eq!(config.oauth.issuer, None);
+        assert_eq!(config.oauth.resource, None);
+        assert_eq!(config.oauth.access_token_ttl_secs, 3600);
+        assert_eq!(config.oauth.refresh_token_ttl_secs, 2_592_000);
+        assert_eq!(config.oauth.authorization_code_ttl_secs, 600);
+        assert!(config.oauth.clients.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_unknown_key_is_rejected() {
+        assert!(matches!(
+            parse_with("[oauth]\nbogus = 1\n", &no_env),
+            Err(ConfigError::Toml(_))
+        ));
+        assert!(matches!(
+            parse_with(
+                "[[oauth.clients]]\nclient_id = \"a\"\nname = \"a\"\nredirect_uris = [\"https://a.test/cb\"]\nbogus = 1\n",
+                &no_env,
+            ),
+            Err(ConfigError::Toml(_))
+        ));
+    }
+
+    #[test]
+    fn oauth_issuer_validation() -> TestResult {
+        let config = parse_with(
+            "[oauth]\nissuer = \"https://scomp.baudchon.net\"\n",
+            &no_env,
+        )?;
+        assert_eq!(
+            config.oauth.issuer.as_deref(),
+            Some("https://scomp.baudchon.net")
+        );
+
+        for issuer in [
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+        ] {
+            let config = parse_with(&format!("[oauth]\nissuer = \"{issuer}\"\n"), &no_env)?;
+            assert_eq!(config.oauth.issuer.as_deref(), Some(issuer));
+        }
+
+        for issuer in [
+            "http://example.com",
+            "ftp://example.com",
+            "scomp.baudchon.net",
+            "https://",
+        ] {
+            let result = parse_with(&format!("[oauth]\nissuer = \"{issuer}\"\n"), &no_env);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.issuer"),
+                "issuer {issuer} must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_enabled_without_issuer_requires_loopback_bind() -> TestResult {
+        let config = parse_with("[oauth]\nenabled = true\n", &no_env)?;
+        assert!(config.oauth.enabled);
+        assert_eq!(config.oauth.issuer, None);
+
+        let result = parse_with(
+            "[oauth]\nenabled = true\n[http]\nbind = \"0.0.0.0:8787\"\n",
+            &no_env,
+        );
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.issuer"
+        ));
+
+        let config = parse_with(
+            "[oauth]\nenabled = true\nissuer = \"https://scomp.baudchon.net\"\n[http]\nbind = \"0.0.0.0:8787\"\n",
+            &no_env,
+        )?;
+        assert!(config.oauth.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_ttl_bounds_enforced() -> TestResult {
+        for (key, value, expected) in [
+            ("access_token_ttl_secs", "30", "oauth.access_token_ttl_secs"),
+            (
+                "access_token_ttl_secs",
+                "90000",
+                "oauth.access_token_ttl_secs",
+            ),
+            (
+                "authorization_code_ttl_secs",
+                "30",
+                "oauth.authorization_code_ttl_secs",
+            ),
+            (
+                "authorization_code_ttl_secs",
+                "7200",
+                "oauth.authorization_code_ttl_secs",
+            ),
+            (
+                "refresh_token_ttl_secs",
+                "100",
+                "oauth.refresh_token_ttl_secs",
+            ),
+            (
+                "refresh_token_ttl_secs",
+                "40000000",
+                "oauth.refresh_token_ttl_secs",
+            ),
+        ] {
+            let result = parse_with(&format!("[oauth]\n{key} = {value}\n"), &no_env);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { name: ref n, .. }) if n == expected),
+                "{key} = {value} must be rejected"
+            );
+        }
+
+        let config = parse_with(
+            "[oauth]\naccess_token_ttl_secs = 60\nauthorization_code_ttl_secs = 3600\nrefresh_token_ttl_secs = 3600\n",
+            &no_env,
+        )?;
+        assert_eq!(config.oauth.access_token_ttl_secs, 60);
+        assert_eq!(config.oauth.authorization_code_ttl_secs, 3600);
+        assert_eq!(config.oauth.refresh_token_ttl_secs, 3600);
+
+        let config = parse_with(
+            "[oauth]\naccess_token_ttl_secs = 86400\nauthorization_code_ttl_secs = 60\nrefresh_token_ttl_secs = 31536000\n",
+            &no_env,
+        )?;
+        assert_eq!(config.oauth.access_token_ttl_secs, 86400);
+        assert_eq!(config.oauth.authorization_code_ttl_secs, 60);
+        assert_eq!(config.oauth.refresh_token_ttl_secs, 31_536_000);
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_preregistered_clients() -> TestResult {
+        let config = parse_with(
+            "[[oauth.clients]]\nclient_id = \"gemini-web\"\nname = \"Gemini web\"\nredirect_uris = [\"https://oauth-redirect.googleusercontent.com/r/abc\"]\n[[oauth.clients]]\nclient_id = \"gemini-cli\"\nname = \"Gemini CLI\"\nredirect_uris = [\"http://127.0.0.1:1234/callback\", \"https://cli.example.com/cb\"]\n",
+            &no_env,
+        )?;
+        assert_eq!(config.oauth.clients.len(), 2);
+        assert_eq!(config.oauth.clients[0].client_id, "gemini-web");
+        assert_eq!(config.oauth.clients[0].name, "Gemini web");
+        assert_eq!(
+            config.oauth.clients[0].redirect_uris,
+            ["https://oauth-redirect.googleusercontent.com/r/abc"]
+        );
+        assert_eq!(config.oauth.clients[1].client_id, "gemini-cli");
+        assert_eq!(config.oauth.clients[1].redirect_uris.len(), 2);
+
+        let duplicate = parse_with(
+            "[[oauth.clients]]\nclient_id = \"a\"\nname = \"a\"\nredirect_uris = [\"https://a.test/cb\"]\n[[oauth.clients]]\nclient_id = \"a\"\nname = \"b\"\nredirect_uris = [\"https://b.test/cb\"]\n",
+            &no_env,
+        );
+        assert!(matches!(
+            duplicate,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.clients.client_id"
+        ));
+
+        let empty_id = parse_with(
+            "[[oauth.clients]]\nclient_id = \"\"\nname = \"a\"\nredirect_uris = [\"https://a.test/cb\"]\n",
+            &no_env,
+        );
+        assert!(matches!(
+            empty_id,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.clients.client_id"
+        ));
+
+        let empty_uris = parse_with(
+            "[[oauth.clients]]\nclient_id = \"a\"\nname = \"a\"\nredirect_uris = []\n",
+            &no_env,
+        );
+        assert!(matches!(
+            empty_uris,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.clients.redirect_uris"
+        ));
+
+        for uri in ["ftp://a.test/cb", "http://a.test/cb"] {
+            let result = parse_with(
+                &format!(
+                    "[[oauth.clients]]\nclient_id = \"a\"\nname = \"a\"\nredirect_uris = [\"{uri}\"]\n"
+                ),
+                &no_env,
+            );
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.clients.redirect_uris"),
+                "redirect URI {uri} must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_env_overrides() -> TestResult {
+        let env = |name: &str| match name {
+            "SCOMP_OAUTH_ENABLED" => Some("true".to_owned()),
+            "SCOMP_OAUTH_ISSUER" => Some("https://env.example.com".to_owned()),
+            "SCOMP_OAUTH_RESOURCE" => Some("https://env.example.com/mcp".to_owned()),
+            _ => None,
+        };
+        let config = parse_with(
+            "[oauth]\nenabled = false\nissuer = \"https://file.example.com\"\n",
+            &env,
+        )?;
+        assert!(config.oauth.enabled);
+        assert_eq!(
+            config.oauth.issuer.as_deref(),
+            Some("https://env.example.com")
+        );
+        assert_eq!(
+            config.oauth.resource.as_deref(),
+            Some("https://env.example.com/mcp")
+        );
+
+        let env = |name: &str| match name {
+            "SCOMP_OAUTH_ENABLED" => Some("yes".to_owned()),
+            _ => None,
+        };
+        let result = parse_with("", &env);
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "SCOMP_OAUTH_ENABLED"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_resource_validation() -> TestResult {
+        for resource in ["mcp", "http://example.com/mcp", "ftp://example.com"] {
+            let result = parse_with(&format!("[oauth]\nresource = \"{resource}\"\n"), &no_env);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.resource"),
+                "resource {resource} must be rejected"
+            );
+        }
+        for resource in [
+            "https://scomp.baudchon.net/mcp",
+            "http://127.0.0.1:8787/mcp",
+        ] {
+            let config = parse_with(&format!("[oauth]\nresource = \"{resource}\"\n"), &no_env)?;
+            assert_eq!(config.oauth.resource.as_deref(), Some(resource));
+        }
+        let config = parse_with("", &no_env)?;
+        assert_eq!(config.oauth.resource, None);
+        Ok(())
+    }
+
+    #[test]
+    fn url_origin_and_host_parses_and_rejects() {
+        assert_eq!(
+            url_origin_and_host("https://scomp.baudchon.net"),
+            Some((
+                "https://scomp.baudchon.net".to_owned(),
+                "scomp.baudchon.net".to_owned()
+            ))
+        );
+        assert_eq!(
+            url_origin_and_host("http://127.0.0.1:8787/mcp"),
+            Some(("http://127.0.0.1:8787".to_owned(), "127.0.0.1".to_owned()))
+        );
+        assert_eq!(
+            url_origin_and_host("http://[::1]:8787"),
+            Some(("http://[::1]:8787".to_owned(), "::1".to_owned()))
+        );
+        assert_eq!(url_origin_and_host("not-a-url"), None);
+        assert_eq!(url_origin_and_host("https://"), None);
+        assert_eq!(url_origin_and_host("http://evil.com\\@127.0.0.1/"), None);
+        assert_eq!(url_origin_and_host("http://user:pass@127.0.0.1/"), None);
+        assert_eq!(url_origin_and_host("http://127.0.0.1:99999/"), None);
+        assert_eq!(url_origin_and_host("http://127.0.0.1:0/"), None);
+        assert_eq!(url_origin_and_host("http://[::1]junk/"), None);
+        assert_eq!(url_origin_and_host("http://[not-ipv6]:8787/"), None);
+        assert_eq!(url_origin_and_host("http://127.0.0.1\n/"), None);
+    }
+
+    #[test]
+    fn validate_oauth_url_enforces_role_rules() {
+        assert!(
+            validate_oauth_url("https://scomp.example", "issuer", OAuthUrlKind::Issuer).is_ok()
+        );
+        assert!(
+            validate_oauth_url("https://scomp.example/", "issuer", OAuthUrlKind::Issuer).is_err()
+        );
+        assert!(
+            validate_oauth_url("https://scomp.example?a=1", "issuer", OAuthUrlKind::Issuer)
+                .is_err()
+        );
+        assert!(
+            validate_oauth_url("https://scomp.example#f", "issuer", OAuthUrlKind::Issuer).is_err()
+        );
+        assert!(
+            validate_oauth_url(
+                "https://scomp.example/mcp#f",
+                "resource",
+                OAuthUrlKind::Resource
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oauth_url(
+                "https://client.example/cb?next=1",
+                "redirect_uri",
+                OAuthUrlKind::RedirectUri
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_oauth_url(
+                "https://client.example/cb#f",
+                "redirect_uri",
+                OAuthUrlKind::RedirectUri
+            )
+            .is_err()
+        );
     }
 }

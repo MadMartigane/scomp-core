@@ -270,3 +270,163 @@ decision with Context / Decision / Consequences lines, in English.
   turn and never touches SQLite; the endpoint carries no env values,
   command args, or `HarnessError` details by construction; all dependent
   admin views share one config snapshot.
+
+## D13: Embedded OAuth 2.1 AS+RS in server-core (opt-in)
+
+- **Context**: Gemini web/mobile require standard OAuth on the MCP endpoint;
+  an external IdP would add infrastructure and a third party to the trust
+  model of a single-operator, single-binary deployment.
+- **Decision**: the authorization server and resource server behavior live in
+  `crates/server-core` and are opt-in via `[oauth] enabled` (default `false`
+  → zero behavior change).
+- **Consequences**: no new infrastructure; static Bearer tokens keep working.
+
+## D14: Opaque hashed tokens with RFC 8707 binding and rotation families
+
+- **Context**: JWT/JWKS would add crypto dependencies; RFC 8707 audience
+  binding does not mandate JWTs.
+- **Decision**: opaque tokens, SHA-256-hashed at rest; the AS records the
+  `resource` at issuance and the RS re-checks it per request; refresh tokens
+  rotate in families with reuse detection (replay revokes the family).
+- **Consequences**: no new crypto dependency; rotation is one SQLite
+  transaction.
+
+## D15: Resource-owner auth via shared admin session + login form + consent
+
+- **Context**: the admin session cookie is `SameSite=Strict`, so it is not
+  sent on the initial cross-site redirect from gemini.google.com.
+- **Decision**: `/oauth/authorize` shares the admin session map and serves its
+  own same-host HTML login form when no live session exists, then an explicit
+  consent screen.
+- **Consequences**: the operator enters the admin password once per browser
+  session on first authorize.
+
+## D16: DCR + preregistered clients; public clients only; PKCE S256 mandatory
+
+- **Context**: Google docs state Gemini web accepts both DCR and manual
+  preregistration; CLI/Antigravity prefer DCR.
+- **Decision**: `POST /oauth/register` (RFC 7591, SQLite-persisted) plus
+  `[[oauth.clients]]` config entries; public clients only
+  (`token_endpoint_auth_method = "none"`); PKCE S256 mandatory, `plain`
+  refused.
+- **Consequences**: no client secret handling; exact redirect-URI matching.
+
+## D17: Issuer resolution and resource default
+
+- **Context**: the issuer must be known before the router is assembled, but
+  the bind address is only known after binding.
+- **Decision**: explicit `oauth.issuer` wins; otherwise, when enabled and the
+  bound address is loopback, derive `http://<bound addr>`; enabled +
+  non-loopback + no issuer is a startup error. `oauth.resource` defaults to
+  `<issuer>/mcp`.
+- **Consequences**: dev works with zero config; prod requires an explicit
+  HTTPS issuer.
+
+## D18: Conditional 401 shape
+
+- **Context**: RFC 9728 §5.1 requires `resource_metadata` on 401 when OAuth
+  is in use, while existing clients/tests assert the bare header.
+- **Decision**: OAuth enabled → `WWW-Authenticate: Bearer
+  resource_metadata="<issuer>/.well-known/oauth-protected-resource"` (plus
+  `error="invalid_token"` when a token was presented but rejected); disabled
+  → legacy bare `Bearer`, byte-identical.
+- **Consequences**: all pre-existing header assertions stay green.
+
+## D19: OAuth endpoints on the MCP listener + dependency policy
+
+- **Context**: the OAuth endpoints must be public while `/mcp` stays
+  protected, on the same listener behind nginx.
+- **Decision**: protected MCP/history routes receive explicit route-scoped
+  auth with `route_layer`; OAuth routes are then merged UNCONDITIONALLY with
+  their own Host/Origin security augmented with the issuer host/origin (an
+  empty router when OAuth is disabled). The disabled branch deliberately
+  retains the legacy `.layer()` so unknown-route fallback keeps its
+  byte-identical bare `Bearer` 401. nginx gains `/.well-known/` and `/oauth/`
+  location blocks. Dependencies are edges only to already-locked crates
+  (`base64`, `sha2`, `form_urlencoded`).
+- **Consequences**: no new `[[package]]` entries in Cargo.lock; discovery and
+  DCR are reachable without a Bearer token.
+
+## D20: OAuth contract amendments (resource optional at token endpoint; iss on deny)
+
+- **Context**: Review findings #1/#2 (lot A1): the deny authorization response
+  lacked `iss` although the AS metadata advertises
+  `authorization_response_iss_parameter_supported = true` (RFC 9207), and
+  `resource` was required at the token endpoint but optional at authorize.
+- **Decision**: amends D14/D15 — `iss` (and `state`) are appended on BOTH
+  approve and deny authorization responses via one shared helper; `resource`
+  is optional at the token endpoint too, defaulting to the configured
+  resource, with provided values required to equal it (shared
+  `OAuthState::resolve_resource`).
+- **Amendment (refresh rotation resource binding)**: during refresh rotation,
+  the current resolved resource is compared with the original family resource
+  inside the same SQLite Immediate transaction and before any mutation. A
+  mismatch is rejected with HTTP 400 `error="invalid_target"` (RFC 8707
+  sections 2 and 2.2); no new pair is emitted and no rotation, mutation, or
+  revocation occurs — a new authorization is required under the current
+  configuration. Same-resource rotation remains functional, explicit
+  invalid/mismatched resource behavior is preserved, and the audience is
+  never silently rebound.
+- **Consequences**: consistent RFC 9207 error responses; MCP clients that
+  omit `resource` now receive tokens bound to the configured resource.
+
+## D21: Atomic code exchange and rotation client binding (A2a #5/#6)
+
+- **Context**: Review findings #5/#6 (lot A2a): the code grant checked the
+  binding and PKCE after consuming the code, so a mismatch burned the code;
+  the refresh rotation checked the client after the transaction.
+- **Decision**: `Store::oauth_code_exchange` runs binding + PKCE checks
+  inside one Immediate SQLite transaction before consume + pair insert (a
+  mismatch leaves the code usable; replay remains single-use), and
+  `oauth_refresh_token_rotate` takes the expected `client_id`, checked
+  inside the transaction before any mutation (a mismatch leaves the family
+  untouched; matching-client reuse detection still revokes the family).
+- **Consequences**: mismatches no longer destroy codes or sessions; external
+  OAuth behavior is unchanged for well-formed requests.
+
+## D22: Consent screen shows exact transaction-bound client and redirect URI (A2b #3)
+
+- **Context**: Review finding #3 (lot A2b): the consent screen omitted the
+  redirect_uri, and DCR accepts arbitrary HTTPS redirect hosts and free
+  client names.
+- **Decision**: the consent screen displays the escaped client name and the
+  exact redirect_uri bound into the pending transaction before Approve/Deny;
+  approve/deny always use the transaction-bound client_id/redirect_uri and
+  never form-supplied values. No restrictive DCR allowlist is introduced by
+  default: the verdict permits the display alternative and a restrictive
+  default could break native Gemini DCR.
+- **Consequences**: the operator sees exactly what they are approving; the
+  residual open-DCR trust assumption (a DCR client still cannot obtain
+  tokens without operator consent) is accepted explicitly.
+
+## D23: Same-transaction purge on issuance, exchange and rotation (A4b #14)
+
+- **Context**: Review finding #14 (lot A4b): `oauth_purge_expired` had no
+  production caller although its documentation claimed issuance callers, and
+  manual purging was not atomic with token issuance.
+- **Decision**: a shared private `purge_expired_tx` helper runs the two
+  DELETE statements (consumed/expired `oauth_codes`; `oauth_tokens` with
+  `expires_at <= now`) inside the SAME Immediate transaction as token
+  issuance, code exchange and refresh rotation via `insert_token_pair_tx`;
+  public `oauth_purge_expired` uses the same helper in its own transaction.
+  Unexpired revoked tokens (`revoked_at IS NOT NULL AND expires_at > now`)
+  remain for refresh reuse detection, while naturally expired unrevoked
+  tokens are cleaned up to bound table growth. Errors propagate and roll
+  back all work, preserving A2a atomicity.
+- **Consequences**: purge and issuance/rotation commit or roll back together;
+  consumed/expired codes and expired tokens are removed without deleting live
+  rows or unexpired revoked rows.
+
+## D24: Storage owns the canonical PKCE implementation (RE2 N1)
+
+- **Context**: RFC 7636 verifier syntax, S256 challenge generation and PKCE
+  verification were duplicated in storage and server-core. The canonical
+  owner must be storage, and storage must never depend on server-core.
+- **Decision**: storage publicly owns and re-exports `valid_code_verifier`,
+  `s256_challenge` and `verify_pkce_s256`, including constant-time comparison.
+  The unused `server-core::oauth::pkce` shim is removed so callers depend on
+  `scomp_storage` directly (with no reversed argument order). There is no
+  dependency reversal; A2a transaction behavior and plain-method refusal are
+  unchanged, and server-core's direct `base64`/`sha2` edges are removed.
+- **Consequences**: one canonical RFC 7636 implementation serves the workspace
+  with zero duplicate shims or extra dependencies.
