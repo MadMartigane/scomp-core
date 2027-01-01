@@ -1567,6 +1567,26 @@ has_password=true
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+
+        // The OAuth access token is also accepted on history routes.
+        let harness: Arc<dyn Harness> = Arc::new(StubHarness(StubLoadResult::ReplayTooLarge));
+        let history_app = history_router(
+            HistoryState::new(store.clone(), Arc::from("fake"), harness),
+            HttpSecurity::new(vec!["localhost".to_owned()], Vec::new()),
+        )
+        .layer(middleware::from_fn_with_state(
+            McpAuthState {
+                store: store.clone(),
+                oauth: Some(OAuthAuthInfo {
+                    issuer: OAUTH_ISSUER.to_owned(),
+                    resource: OAUTH_RESOURCE.to_owned(),
+                }),
+            },
+            require_mcp_auth,
+        ));
+        let auth = format!("Bearer {}", pair.access_token);
+        let response = send_history_get(&history_app, "conv-1", Some(&auth)).await;
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1728,5 +1748,63 @@ has_password=true
                 .unwrap(),
             "Bearer"
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_enabled_rejects_expired_token() {
+        let store = Store::open_in_memory().unwrap();
+        // Issued in the past with a 1 h TTL: already expired at verify time.
+        let pair = store
+            .oauth_token_issue(
+                "client-1",
+                OAUTH_RESOURCE,
+                "mcp",
+                scomp_storage::OAuthTokenTtl {
+                    access_secs: 3600,
+                    refresh_secs: 2_592_000,
+                },
+                now_secs() - 7200,
+            )
+            .unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        let auth = format!("Bearer {}", pair.access_token);
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost"), ("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn oauth_enabled_rejects_revoked_token() {
+        let store = Store::open_in_memory().unwrap();
+        let pair = store
+            .oauth_token_issue(
+                "client-1",
+                OAUTH_RESOURCE,
+                "mcp",
+                scomp_storage::OAuthTokenTtl {
+                    access_secs: 3600,
+                    refresh_secs: 2_592_000,
+                },
+                now_secs(),
+            )
+            .unwrap();
+        store.oauth_family_revoke(&pair.family_id).unwrap();
+        let app = test_mcp_app(&store, &oauth_enabled_config());
+        let auth = format!("Bearer {}", pair.access_token);
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost"), ("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }
