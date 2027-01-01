@@ -37,3 +37,24 @@ bind = "127.0.0.1:8788"
 # retention_margin_secs = 300
 # Suggested polling interval in milliseconds returned by task_create.
 # poll_interval_ms = 500
+
+# [oauth]
+# Native OAuth 2.1 authorization server for Gemini web/mobile clients
+# (opt-in: disabled by default; static Bearer API tokens keep working
+# unchanged while disabled).
+# enabled = false
+# Public issuer URL: https, or http for loopback hosts only. When enabled
+# without an issuer, the issuer is derived from the loopback http.bind
+# address at startup; a non-loopback bind requires an explicit issuer.
+# issuer = "http://127.0.0.1:8787"
+# RFC 8707 resource indicator (defaults to "<issuer>/mcp").
+# resource = "http://127.0.0.1:8787/mcp"
+# Token and authorization-code lifetimes in seconds.
+# access_token_ttl_secs = 3600
+# refresh_token_ttl_secs = 2592000
+# authorization_code_ttl_secs = 600
+# Preregistered clients (the alternative to dynamic client registration).
+# [[oauth.clients]]
+# client_id = "gemini-web"
+# name = "Gemini web"
+# redirect_uris = ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example"]

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -25,8 +25,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::{
-    BoxFuture, Harness, HarnessError, LoadedSession, MessageRole, PermissionDefault, Progress,
-    ReplayedItem, Turn, TurnOutcome,
+    BoxFuture, Harness, HarnessError, HarnessStatus, LoadedSession, MessageRole, PermissionDefault,
+    Progress, ReplayedItem, Turn, TurnOutcome,
 };
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,6 +122,12 @@ pub struct AcpHarness {
     live: AsyncMutex<Option<Live>>,
     next_generation: AtomicU64,
     session_locks: Mutex<HashMap<SessionId, Weak<AsyncMutex<()>>>>,
+    /// Mirror of `live.is_some()`, stored with the live mutex guard at every
+    /// mutation site so [`Harness::status`] never has to lock.
+    spawned: AtomicBool,
+    /// In-flight `ask_inner`/`load_session_inner` count, kept exact by
+    /// [`ActiveTurnGuard`].
+    active_turns: AtomicU64,
 }
 
 impl AcpHarness {
@@ -134,6 +140,8 @@ impl AcpHarness {
             live: AsyncMutex::new(None),
             next_generation: AtomicU64::new(1),
             session_locks: Mutex::new(HashMap::new()),
+            spawned: AtomicBool::new(false),
+            active_turns: AtomicU64::new(0),
         }
     }
 
@@ -254,7 +262,13 @@ impl AcpHarness {
             if let Some(dead) = guard.take() {
                 dead.task.abort();
             }
-            *guard = Some(self.start().await?);
+            self.spawned.store(false, Ordering::Relaxed);
+            let started = self.start().await;
+            // Mirror `spawned` from the guard on every exit path: on success
+            // the assignment below makes `guard` `Some`, on failure it stays
+            // `None` (including the `?` early return below).
+            self.spawned.store(started.is_ok(), Ordering::Relaxed);
+            *guard = Some(started?);
         }
         let live = guard
             .as_ref()
@@ -377,6 +391,7 @@ impl AcpHarness {
         turn: Turn,
         progress: UnboundedSender<Progress>,
     ) -> Result<TurnOutcome, HarnessError> {
+        let _active_turn_guard = ActiveTurnGuard::new(&self.active_turns);
         let requested = turn.session_id.map(SessionId::new);
         let _operation_guard = match requested.as_ref() {
             Some(session_id) => Some(
@@ -441,6 +456,7 @@ impl AcpHarness {
     }
 
     async fn load_session_inner(&self, session_id: String) -> Result<LoadedSession, HarnessError> {
+        let _active_turn_guard = ActiveTurnGuard::new(&self.active_turns);
         let sid = SessionId::new(session_id);
         let _operation_guard = self
             .operation_lock(&sid)?
@@ -528,13 +544,36 @@ impl AcpHarness {
         let Some(live) = guard.take() else {
             return;
         };
+        // The connection is gone; mirror `spawned` from the now-empty guard.
+        self.spawned.store(guard.is_some(), Ordering::Relaxed);
         drop(guard);
         live.task.abort();
         let _ = live.task.await;
     }
 
+    /// Live-connection state for [`Harness::status`]. Probes the `live` mutex
+    /// without ever waiting, so a connection that terminated while the harness
+    /// was idle (a crashed or exited agent process) is not reported as spawned
+    /// until the next request recycles it. When the mutex is busy — a spawn, a
+    /// session bookkeeping call, or a recycle is in progress — the wait-free
+    /// `spawned` mirror is returned instead.
+    fn live_connection_present(&self) -> bool {
+        match self.live.try_lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .is_some_and(|live| live.connection.termination().is_none()),
+            Err(_) => self.spawned.load(Ordering::Relaxed),
+        }
+    }
+
     async fn shutdown_inner(&self) {
-        let Some(live) = self.live.lock().await.take() else {
+        let mut guard = self.live.lock().await;
+        let taken = guard.take();
+        // After `take` the guard is empty on every path, so this mirrors
+        // `live.is_some()` exactly, including the early return below.
+        self.spawned.store(guard.is_some(), Ordering::Relaxed);
+        drop(guard);
+        let Some(live) = taken else {
             return;
         };
         let _ = live.stop.send(());
@@ -568,6 +607,34 @@ impl Harness for AcpHarness {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown_inner())
+    }
+
+    fn status(&self) -> HarnessStatus {
+        HarnessStatus {
+            spawned: self.live_connection_present(),
+            active_turns: self.active_turns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// RAII guard keeping [`AcpHarness::active_turns`] exact: the counter is
+/// incremented on creation and decremented exactly once on drop, so every
+/// exit path of a turn — success, error, timeout, cancellation, or task
+/// abort — decrements it.
+struct ActiveTurnGuard<'a> {
+    active_turns: &'a AtomicU64,
+}
+
+impl ActiveTurnGuard<'_> {
+    fn new(active_turns: &AtomicU64) -> ActiveTurnGuard<'_> {
+        active_turns.fetch_add(1, Ordering::Relaxed);
+        ActiveTurnGuard { active_turns }
+    }
+}
+
+impl Drop for ActiveTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.active_turns.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1204,5 +1271,121 @@ mod tests {
             replay_sink.take(),
             Err(HarnessError::ReplayTooLarge)
         ));
+    }
+
+    fn status_test_config(command: &str) -> AcpHarnessConfig {
+        AcpHarnessConfig {
+            command: command.to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            workdir: std::env::temp_dir(),
+            turn_timeout: Duration::from_secs(5),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        }
+    }
+
+    #[test]
+    fn fresh_harness_reports_not_spawned_and_no_active_turns() {
+        let harness = AcpHarness::new(status_test_config("/nonexistent/scomp-harness"));
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_ask_with_unspawnable_command_keeps_status_not_spawned() {
+        let harness = AcpHarness::new(status_test_config("/nonexistent/scomp-harness"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            harness.ask(
+                Turn {
+                    session_id: None,
+                    question: "hello".to_owned(),
+                },
+                tx,
+            ),
+        )
+        .await
+        .expect("ask with an unspawnable command should fail fast");
+        assert!(
+            matches!(result, Err(HarnessError::Spawn { .. })),
+            "expected HarnessError::Spawn, got {result:?}"
+        );
+        // The RAII guard decremented the counter on the error path and the
+        // failed start left the harness unspawned.
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn live_connection_present_falls_back_to_spawned_while_locked() {
+        let harness = AcpHarness::new(status_test_config("/nonexistent/scomp-harness"));
+        let _guard = harness.live.lock().await;
+
+        harness.spawned.store(false, Ordering::Relaxed);
+        assert!(!harness.live_connection_present());
+
+        harness.spawned.store(true, Ordering::Relaxed);
+        assert!(harness.live_connection_present());
+    }
+
+    #[tokio::test]
+    async fn live_connection_present_is_false_after_connection_termination() {
+        let harness = AcpHarness::new(status_test_config("/bin/true"));
+        let agent = AcpAgent::new(AcpAgentConfig::new("/bin/true"));
+        let (conn_tx, conn_rx) = oneshot::channel();
+        let (stop, stop_rx) = oneshot::channel();
+
+        let task = tokio::spawn(Client.v1().connect_with(
+            agent,
+            async move |connection: ConnectionTo<Agent>| {
+                let _ = conn_tx.send(connection.clone());
+                let res = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await;
+                res?;
+                let _ = stop_rx.await;
+                Ok(())
+            },
+        ));
+        let conn = tokio::time::timeout(Duration::from_secs(5), conn_rx)
+            .await
+            .expect("connect_with should yield a connection")
+            .expect("connection channel closed");
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while conn.termination().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            conn.termination().is_some(),
+            "connection must report termination after process exit"
+        );
+
+        *harness.live.lock().await = Some(Live {
+            generation: 1,
+            connection: conn,
+            capabilities: AgentCapabilities::default(),
+            sessions: HashSet::new(),
+            stop,
+            task,
+        });
+        harness.spawned.store(true, Ordering::Relaxed);
+        assert!(!harness.live_connection_present());
     }
 }

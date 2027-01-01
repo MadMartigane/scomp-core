@@ -6,10 +6,14 @@ mod auth;
 pub mod history;
 mod router_routes;
 mod routes;
+mod runtime_status_routes;
 mod task_types_routes;
+
+pub use auth::{SESSION_TTL, session_cookie_header};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,7 +26,7 @@ pub use scomp_acp_bridge::{
     DEFAULT_HARNESS_WORKDIR, SUPPORTED_HARNESS_COMMANDS, WorkdirError, resolve_jailed_workdir,
 };
 
-/// Errors raised while preparing the admin state or password.
+/// Errors raised while preparing the admin state, password or session cookies.
 #[derive(Debug, thiserror::Error)]
 pub enum AdminError {
     #[error("password hashing failed: {0}")]
@@ -31,6 +35,10 @@ pub enum AdminError {
     InvalidHash(String),
     #[error("invalid assistant workdir: {0}")]
     InvalidWorkdir(String),
+    #[error("session id generation failed: {0}")]
+    SessionId(String),
+    #[error("invalid session cookie: {0}")]
+    InvalidCookie(String),
 }
 
 /// Shared state of the admin API; cheap to clone.
@@ -41,6 +49,7 @@ pub struct AdminState {
     sessions: Arc<Mutex<HashMap<String, Instant>>>,
     base_workdir: Arc<PathBuf>,
     harness: Option<(Arc<str>, Arc<dyn scomp_acp_bridge::Harness>)>,
+    active_task_counter: Option<Arc<AtomicU64>>,
 }
 
 impl AdminState {
@@ -68,6 +77,7 @@ impl AdminState {
             sessions: Arc::default(),
             base_workdir: Arc::new(canonical_workdir),
             harness: None,
+            active_task_counter: None,
         })
     }
 
@@ -79,6 +89,14 @@ impl AdminState {
         harness: Arc<dyn scomp_acp_bridge::Harness>,
     ) -> Self {
         self.harness = Some((harness_name, harness));
+        self
+    }
+
+    /// Attaches the active-task counter handle so the runtime status endpoint
+    /// can report in-flight tasks without touching the task registry.
+    #[must_use]
+    pub fn with_active_task_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.active_task_counter = Some(counter);
         self
     }
 }

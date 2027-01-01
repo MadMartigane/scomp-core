@@ -149,6 +149,28 @@ bind = "127.0.0.1:0"
         Self { dir }
     }
 
+    /// TestEnv with OAuth enabled (`[oauth] enabled = true`, issuer left
+    /// unset so D17 derives it from the bound loopback address).
+    fn with_oauth(
+        turn_timeout_secs: u64,
+        permission_default: &str,
+        fake_args: &[&str],
+        admin_password_hash: Option<&str>,
+    ) -> Self {
+        let env = Self::with_options(
+            turn_timeout_secs,
+            permission_default,
+            fake_args,
+            &[],
+            admin_password_hash,
+        );
+        let path = env.dir.path().join("scomp.toml");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n[oauth]\nenabled = true\n");
+        std::fs::write(path, text).unwrap();
+        env
+    }
+
     fn config_path(&self) -> PathBuf {
         self.dir.path().join("scomp.toml")
     }
@@ -170,6 +192,265 @@ async fn http_client(running: &Running, secret: &str) -> Client {
             .auth_header(secret),
     );
     ().serve(transport).await.unwrap()
+}
+
+#[tokio::test]
+async fn http_oauth_full_flow() {
+    let flow = async {
+        let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
+        assert!(hash_out.status.success());
+        let password_hash = String::from_utf8(hash_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let env = TestEnv::with_oauth(60, "reject", &[], Some(&password_hash));
+        let running = start_serve(env.config()).await.unwrap();
+        // D17: issuer derived from the bound loopback address.
+        let issuer = format!("http://{}", running.mcp_addr);
+        let verifier = scomp_storage::random_hex(32).unwrap();
+        let challenge = scomp_storage::s256_challenge(&verifier);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // (a0) real listener: unauthenticated POST /mcp → 401 +
+        // exact resource_metadata header (against the running server).
+        let response = client.post(format!("{issuer}/mcp")).send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        let expected =
+            format!("Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\"");
+        assert_eq!(
+            response.headers()[reqwest::header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap(),
+            expected
+        );
+
+        // (a0) real listener: invalid Bearer token → 401 + exact error header.
+        let response = client
+            .post(format!("{issuer}/mcp"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let expected = format!(
+            "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\", error=\"invalid_token\""
+        );
+        assert_eq!(
+            response.headers()[reqwest::header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap(),
+            expected
+        );
+
+        // (a) discovery documents
+        let response = client
+            .get(format!("{issuer}/.well-known/oauth-protected-resource"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["resource"], format!("{issuer}/mcp"));
+        assert_eq!(body["authorization_servers"][0], issuer);
+
+        let response = client
+            .get(format!("{issuer}/.well-known/oauth-authorization-server"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["issuer"], issuer);
+
+        // (b) dynamic client registration
+        let response = client
+            .post(format!("{issuer}/oauth/register"))
+            .json(&serde_json::json!({
+                "client_name": "test",
+                "redirect_uris": ["http://127.0.0.1:9/callback"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        let body: serde_json::Value = response.json().await.unwrap();
+        let client_id = body["client_id"].as_str().unwrap().to_owned();
+
+        // (c) authorize without a session → 200 login form
+        let resource = format!("{issuer}/mcp")
+            .replace(':', "%3A")
+            .replace('/', "%2F");
+        let query = format!(
+            "response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state=xyz&resource={resource}"
+        );
+        let response = client
+            .get(format!("{issuer}/oauth/authorize?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        assert!(body.contains("/oauth/authorize/login"));
+
+        // (d) admin login → 303 + scomp_admin cookie
+        let return_to = query
+            .replace('%', "%25")
+            .replace('&', "%26")
+            .replace('=', "%3D");
+        let response = client
+            .post(format!("{issuer}/oauth/authorize/login"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(format!("return_to={return_to}&password=admin-pass"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 303);
+        let cookie = response.headers()[reqwest::header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(cookie.starts_with("scomp_admin="));
+
+        // (e) authorize with the session cookie → consent form + txn id
+        let response = client
+            .get(format!("{issuer}/oauth/authorize?{query}"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        let txn_id = body
+            .split("name=\"txn_id\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // (f) approve → 302 with code, state and iss
+        let response = client
+            .post(format!("{issuer}/oauth/authorize/decision"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::COOKIE, &cookie)
+            .body(format!("txn_id={txn_id}&decision=approve"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        let location = response.headers()[reqwest::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(location.contains("code="));
+        assert!(location.contains("state=xyz"));
+        assert!(location.contains("iss="));
+        let code = location
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // (g) PKCE S256 code exchange → token pair
+        let exchange_body = format!(
+            "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&code_verifier={verifier}&resource={resource}"
+        );
+        let response = client
+            .post(format!("{issuer}/oauth/token"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(exchange_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["token_type"], "Bearer");
+        let access_token = body["access_token"].as_str().unwrap().to_owned();
+        let refresh_token = body["refresh_token"].as_str().unwrap().to_owned();
+
+        // (h) the access token is accepted by the real MCP endpoint
+        let mcp = http_client(&running, &access_token).await;
+        let tools = mcp.list_tools(None).await.unwrap();
+        assert!(!tools.tools.is_empty());
+
+        // (i) refresh rotation + replay rejections
+        let refresh_body = format!(
+            "grant_type=refresh_token&client_id={client_id}&refresh_token={refresh_token}&resource={resource}"
+        );
+        let response = client
+            .post(format!("{issuer}/oauth/token"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(refresh_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let rotated: serde_json::Value = response.json().await.unwrap();
+        let rotated_access = rotated["access_token"].as_str().unwrap().to_owned();
+        let rotated_refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+        assert_ne!(rotated_access, access_token);
+        assert_ne!(rotated_refresh, refresh_token);
+
+        let response = client
+            .post(format!("{issuer}/oauth/token"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(refresh_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let replay_err: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(replay_err["error"], "invalid_grant");
+
+        // Reuse detection revoked the entire token family, including the rotated access token.
+        let revoked_mcp = client
+            .post(format!("{issuer}/mcp"))
+            .bearer_auth(&rotated_access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_mcp.status(), 401);
+
+        let response = client
+            .post(format!("{issuer}/oauth/token"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(exchange_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let code_replay_err: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(code_replay_err["error"], "invalid_grant");
+    };
+    within(flow).await;
 }
 
 fn task_create_params(
@@ -1698,6 +1979,119 @@ async fn acp_load_timeout_resets_connection_without_cancelling() {
         assert_eq!(loaded.session_id, "other");
         assert!(loaded.items.is_empty());
         harness.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_harness_exposes_wait_free_runtime_status() {
+    use std::sync::Arc;
+
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessStatus, PermissionDefault, Turn,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let harness = Arc::new(AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_timeout: Duration::from_secs(30),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        }));
+
+        // Before any turn the harness is not spawned and has no active turns.
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0
+            }
+        );
+
+        // A normal turn spawns the harness and leaves no active turn behind.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = harness
+            .ask(
+                Turn {
+                    session_id: None,
+                    question: "hello".to_owned(),
+                },
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.answer, "echo: hello");
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: true,
+                active_turns: 0
+            }
+        );
+
+        // The "sleep" prompt parks in the fake agent until cancelled; while
+        // that turn is in flight the status reports exactly one active turn.
+        let sleep_harness = Arc::clone(&harness);
+        let sleep_task = tokio::spawn(async move {
+            sleep_harness
+                .ask(
+                    Turn {
+                        session_id: None,
+                        question: "sleep".to_owned(),
+                    },
+                    tx,
+                )
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = harness.status();
+            if status.active_turns == 1 {
+                assert!(status.spawned, "sleep turn must run spawned");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for active_turns == 1, last status: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Aborting the in-flight turn drops it: the active turn count returns
+        // to 0 while the harness stays spawned.
+        sleep_task.abort();
+        let _ = sleep_task.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = harness.status();
+            if status.active_turns == 0 {
+                assert!(
+                    status.spawned,
+                    "aborting a turn must not unspawn the harness"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for active_turns == 0 after abort, last status: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Shutdown unspawns the harness.
+        harness.shutdown().await;
+        assert_eq!(
+            harness.status(),
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0
+            }
+        );
     })
     .await;
 }

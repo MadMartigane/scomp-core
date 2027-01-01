@@ -189,3 +189,61 @@ sqlite3 /opt/scomp-core/data/scomp.db ".backup '/tmp/scomp-backup.db'"
 - **`assistant.permission_default = "reject"`**: Deny harness `session/request_permission` requests by default. Change to `"allow"` only with full awareness of the harness permissions you grant.
 - **`scomp_admin` cookie**: `crates/admin-api/src/auth.rs` sets `HttpOnly; SameSite=Strict; Path=/` without the `Secure` attribute because the Admin server also serves loopback HTTP directly. In production, Certbot enforces HTTPS redirects so credentials are not sent over plaintext HTTP; nginx terminates TLS and proxies over `127.0.0.1`.
 - **Graceful shutdown (`KillSignal=SIGINT`)**: `scomp-core` listens for `tokio::signal::ctrl_c()` (`SIGINT`) rather than `SIGTERM`. `deploy/scomp-core.service` sets `KillSignal=SIGINT` and `TimeoutStopSec=15` so restarts shut down cleanly and flush SQLite WAL state.
+
+## Production OAuth setup
+
+Scomp Core embeds an OAuth 2.1 authorization server on the MCP listener
+(`127.0.0.1:8787`) for Gemini web/mobile clients. Enable it in
+`/opt/scomp-core/scomp.toml`:
+
+```toml
+[oauth]
+enabled = true
+issuer = "https://scomp.baudchon.net"
+```
+
+- **nginx**: `deploy/scomp.baudchon.net.conf` proxies `/.well-known/` and
+  `/oauth/` to `http://127.0.0.1:8787` with standard forwarding headers,
+  default proxy buffering, and short `30s` read/send timeouts (no SSE
+  `Upgrade`/`Connection` headers). After changing the nginx template, reload
+  nginx and re-run certbot as usual (the existing TLS docs apply unchanged).
+- **Issuer**: `oauth.issuer` must be the public HTTPS URL (TLS terminated at
+  nginx). On a loopback dev bind the issuer is derived automatically; a
+  non-loopback bind without an explicit issuer is a startup error.
+- **Resource changes**: changing `oauth.resource` makes existing token
+  families non-refreshable under the new configuration and requires a new
+  authorization; refresh is rejected without mutation (HTTP 400
+  `error="invalid_target"`). Because the rejection performs no mutation,
+  restoring the previous `oauth.resource` value makes the existing refresh
+  tokens usable again; a new authorization is needed only while the
+  mismatched configuration persists.
+- **Redirect URIs**: matching is exact. The RFC 8252 loopback port wildcard
+  is deferred. The Gemini redirect URI is reported unofficially as
+  `https://oauth-redirect.googleusercontent.com/r/...`; prefer dynamic client
+  registration (`POST /oauth/register`) so the client registers its own
+  redirect URIs, or preregister Google's exact URI via `[[oauth.clients]]`.
+  The consent screen shows the escaped client name and the exact bound
+  redirect URI before Approve/Deny; DCR remains open by default for Gemini
+  compatibility, and arbitrary DCR clients still cannot obtain tokens
+  without operator consent.
+- **Discovery checks** (on the host, or from any client):
+  `just oauth-discovery https://scomp.baudchon.net`, or without `just`:
+  `curl -fsS https://scomp.baudchon.net/.well-known/oauth-protected-resource`
+  and `curl -fsS https://scomp.baudchon.net/.well-known/oauth-authorization-server`.
+  Also verify `curl -i -X POST https://scomp.baudchon.net/mcp` returns 401
+  with `WWW-Authenticate: Bearer resource_metadata="https://scomp.baudchon.net/.well-known/oauth-protected-resource"`.
+- **Security notes**: the `scomp_admin` session cookie is `HttpOnly;
+  SameSite=Strict; Path=/` (see the Security notes above). Because of
+  `SameSite=Strict`, the cookie is NOT sent on the initial cross-site
+  redirect from gemini.google.com — the authorize endpoint serves its own
+  same-host login form instead. Dynamic client registration is open; this is
+  acceptable under the single-operator trust model (a DCR client still cannot
+  obtain tokens without the operator's consent).
+- **Manual interop test (honest status)**: real Gemini web/mobile
+  interoperability is NOT validated from the development environment. To test
+  manually: deploy behind public HTTPS with a trusted certificate (certbot,
+  per the TLS docs above), set `oauth.issuer` to the public URL, then in the
+  Gemini WEB app (personal Google account, History enabled): Settings →
+  Connected Apps → Custom apps → add `https://<host>/mcp`, complete the OAuth
+  consent in a browser (admin password + Approve), and call tools via `@`.
+  A browser is required for the OAuth redirect.

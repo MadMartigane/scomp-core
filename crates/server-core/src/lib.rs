@@ -4,6 +4,10 @@
 pub mod config;
 mod http_security;
 mod mcp;
+pub mod oauth;
+#[cfg(test)]
+pub(crate) mod test_support;
+pub(crate) mod util;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -27,10 +31,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use config::{Config, ConfigError};
+use config::{Config, ConfigError, OAuthConfig};
 use http_security::{HttpSecurity, validate_host_and_origin};
 use mcp::assistant::AssistantServer;
-use mcp::auth::require_api_token;
+use mcp::auth::{McpAuthState, require_mcp_auth};
 use mcp::memory::{self, InternalMcp};
 use mcp::tasks::TaskRegistry;
 
@@ -222,20 +226,124 @@ fn history_router(state: HistoryState, security: HttpSecurity) -> Router {
         ))
 }
 
+/// Applies authentication only to the protected routes, then mounts the
+/// public OAuth surfaces unconditionally. When OAuth is disabled, merge the
+/// empty public router first and retain the legacy `.layer()` afterward so
+/// the router fallback keeps its byte-identical bare `Bearer` 401 behavior.
+fn protect_and_mount(protected: Router, auth_state: McpAuthState, public_router: Router) -> Router {
+    let oauth_enabled = auth_state.oauth.is_some();
+    if oauth_enabled {
+        protected
+            .route_layer(middleware::from_fn_with_state(auth_state, require_mcp_auth))
+            .merge(public_router)
+    } else {
+        protected
+            .merge(public_router)
+            .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth))
+    }
+}
+
+/// Maps OAuth surfaces to the shared MCP auth state and public router.
+fn mcp_auth_parts(store: Store, surfaces: Option<oauth::OAuthSurfaces>) -> (McpAuthState, Router) {
+    let (oauth, public_router) = match surfaces {
+        Some(s) => (Some(s.auth_info), s.public_router),
+        None => (None, Router::new()),
+    };
+    (McpAuthState { store, oauth }, public_router)
+}
+
+/// Protected MCP assembly: history routes behind the dual auth middleware.
+/// Shared by `start_serve` and the history tests.
+fn protected_router(
+    mcp_router: Router,
+    history_state: HistoryState,
+    history_security: HttpSecurity,
+    auth_state: McpAuthState,
+    public_router: Router,
+) -> Router {
+    protect_and_mount(
+        mcp_router.merge(history_router(history_state, history_security)),
+        auth_state,
+        public_router,
+    )
+}
+
 fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
     tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(cancel.cancelled_owned())
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(cancel.cancelled_owned())
+        .await
     })
+}
+
+/// D17 issuer/resource resolution plus OAuth router assembly, shared by
+/// `start_serve` and the integration tests so both exercise the same
+/// wiring. Returns the middleware auth info and the public OAuth router
+/// (with its own Host/Origin security layer), or `None` when disabled.
+fn oauth_parts(
+    oauth_config: &OAuthConfig,
+    bound_addr: SocketAddr,
+    store: &Store,
+    admin_state: AdminState,
+    allowed_hosts: &[String],
+    allowed_origins: &[String],
+) -> Result<Option<oauth::OAuthSurfaces>, ConfigError> {
+    if !oauth_config.enabled {
+        return Ok(None);
+    }
+    let bind_loopback = config::ip_is_loopback(bound_addr.ip());
+    let issuer = match &oauth_config.issuer {
+        Some(issuer) => issuer.clone(),
+        None if bind_loopback => format!("http://{bound_addr}"),
+        None => {
+            return Err(ConfigError::Invalid {
+                name: "oauth.issuer".to_owned(),
+                message: "oauth.issuer is required when oauth.enabled = true and http.bind is not a loopback address".to_owned(),
+            });
+        }
+    };
+    let resource = oauth_config
+        .resource
+        .clone()
+        .unwrap_or_else(|| format!("{issuer}/mcp"));
+    let state = oauth::OAuthState::new(
+        store.clone(),
+        issuer.clone(),
+        resource.clone(),
+        oauth_config,
+        admin_state,
+    );
+    let Some((issuer_origin, issuer_authority)) = config::url_origin_and_host(&issuer) else {
+        return Err(ConfigError::Invalid {
+            name: "oauth.issuer".to_owned(),
+            message: "oauth.issuer must be an absolute URL with a valid authority".to_owned(),
+        });
+    };
+    let mut hosts = allowed_hosts.to_vec();
+    hosts.push(issuer_authority);
+    let mut origins = allowed_origins.to_vec();
+    origins.push(issuer_origin);
+    let router = oauth::router(state).layer(middleware::from_fn_with_state(
+        HttpSecurity::new(hosts, origins),
+        validate_host_and_origin,
+    ));
+    Ok(Some(oauth::OAuthSurfaces {
+        auth_info: oauth::OAuthAuthInfo { issuer, resource },
+        public_router: router,
+    }))
 }
 
 /// Starts the Streamable HTTP MCP endpoint and the admin server.
 pub async fn start_serve(config: Config) -> Result<Running, RunError> {
     let core = setup(&config).await?;
     let Config { http, admin, .. } = config;
-    let history_security =
-        HttpSecurity::new(http.allowed_hosts.clone(), http.allowed_origins.clone());
+    let oauth_config = config.oauth;
+    let allowed_hosts = http.allowed_hosts.clone();
+    let allowed_origins = http.allowed_origins.clone();
+    let history_security = HttpSecurity::new(allowed_hosts.clone(), allowed_origins.clone());
 
     let server = core.server;
     let service = StreamableHttpService::new(
@@ -243,8 +351,8 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
-            .with_allowed_hosts(http.allowed_hosts)
-            .with_allowed_origins(http.allowed_origins)
+            .with_allowed_hosts(allowed_hosts.clone())
+            .with_allowed_origins(allowed_origins.clone())
             .enforce_origin_validation()
             .with_cancellation_token(core.cancel.child_token()),
     );
@@ -254,16 +362,38 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         Arc::clone(&core.harness_name),
         Arc::clone(&core.harness),
     );
-    let mcp_router = Router::new()
-        .route_service("/mcp", service)
-        .merge(history_router(history_state, history_security))
-        .layer(middleware::from_fn_with_state(mcp_store, require_api_token));
     let mcp_listener = TcpListener::bind(http.bind).await?;
     let mcp_addr = mcp_listener.local_addr()?;
 
-    let admin_router = scomp_admin_api::router(
-        AdminState::new(core.store, admin.password_hash, core.base_workdir)?
-            .with_harness(core.harness_name, Arc::clone(&core.harness)),
+    // One shared AdminState: cloned into the admin router and the OAuth
+    // state, so both surfaces share the same session map (Arc<Mutex>).
+    let admin_state = AdminState::new(
+        core.store.clone(),
+        admin.password_hash.clone(),
+        core.base_workdir,
+    )?
+    .with_harness(core.harness_name, Arc::clone(&core.harness))
+    .with_active_task_counter(core.task_registry.active_count_handle());
+    let admin_router = scomp_admin_api::router(admin_state.clone());
+
+    // D17 issuer resolution + OAuth router assembly (shared with tests).
+    let oauth_parts = oauth_parts(
+        &oauth_config,
+        mcp_addr,
+        &core.store,
+        admin_state,
+        &allowed_hosts,
+        &allowed_origins,
+    )?;
+    // Route-scoped auth protects only the MCP/history routes; public OAuth
+    // surfaces are merged unconditionally (an empty router when disabled).
+    let (auth_state, public_router) = mcp_auth_parts(mcp_store, oauth_parts);
+    let mcp_router = protected_router(
+        Router::new().route_service("/mcp", service),
+        history_state,
+        history_security,
+        auth_state,
+        public_router,
     );
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
@@ -588,11 +718,15 @@ pub fn main_entry() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[path = "oauth_wiring.rs"]
+    mod oauth_wiring;
     use super::*;
+    use crate::test_support::issue_oauth_pair;
+    use crate::util::now_secs;
     use axum::http::StatusCode;
     use axum::http::header::CACHE_CONTROL;
     use axum::response::Response;
-    use scomp_acp_bridge::{HarnessError, ReplayedItem};
+    use scomp_acp_bridge::{HarnessError, HarnessStatus, ReplayedItem};
 
     fn parse(args: &[&str]) -> Option<Invocation> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -914,6 +1048,7 @@ has_password=true
                 retention_margin_secs: 300,
                 poll_interval_ms: 500,
             },
+            oauth: config::OAuthConfig::default(),
         }
     }
 
@@ -1030,6 +1165,13 @@ has_password=true
         fn shutdown(&self) -> scomp_acp_bridge::BoxFuture<'_, ()> {
             Box::pin(async {})
         }
+
+        fn status(&self) -> HarnessStatus {
+            HarnessStatus {
+                spawned: false,
+                active_turns: 0,
+            }
+        }
     }
 
     fn test_history_app(store: &Store, harness_name: &str, harness: Arc<dyn Harness>) -> Router {
@@ -1042,6 +1184,35 @@ has_password=true
         )
     }
 
+    fn test_history_app_with_oauth(
+        store: &Store,
+        harness_name: &str,
+        harness: Arc<dyn Harness>,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+        oauth_config: &OAuthConfig,
+    ) -> Router {
+        let dir = tempfile::tempdir().unwrap();
+        let admin_state = AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
+        let parts = oauth_parts(
+            oauth_config,
+            oauth_bind(),
+            store,
+            admin_state,
+            &allowed_hosts,
+            &allowed_origins,
+        )
+        .unwrap();
+        let (auth_state, public_router) = mcp_auth_parts(store.clone(), parts);
+        protected_router(
+            Router::new(),
+            HistoryState::new(store.clone(), Arc::from(harness_name), harness),
+            HttpSecurity::new(allowed_hosts.clone(), allowed_origins.clone()),
+            auth_state,
+            public_router,
+        )
+    }
+
     fn test_history_app_with_security(
         store: &Store,
         harness_name: &str,
@@ -1049,9 +1220,13 @@ has_password=true
         allowed_hosts: Vec<String>,
         allowed_origins: Vec<String>,
     ) -> Router {
-        let state = HistoryState::new(store.clone(), Arc::from(harness_name), harness);
-        history_router(state, HttpSecurity::new(allowed_hosts, allowed_origins)).layer(
-            middleware::from_fn_with_state(store.clone(), require_api_token),
+        test_history_app_with_oauth(
+            store,
+            harness_name,
+            harness,
+            allowed_hosts,
+            allowed_origins,
+            &OAuthConfig::default(),
         )
     }
 
@@ -1330,5 +1505,64 @@ has_password=true
                 serde_json::json!({ "error": expected_message })
             );
         }
+    }
+
+    const OAUTH_ISSUER: &str = "http://127.0.0.1:8787";
+    const OAUTH_RESOURCE: &str = "http://127.0.0.1:8787/mcp";
+
+    fn oauth_enabled_config() -> OAuthConfig {
+        OAuthConfig {
+            enabled: true,
+            issuer: Some(OAUTH_ISSUER.to_owned()),
+            ..OAuthConfig::default()
+        }
+    }
+
+    fn oauth_bind() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 8787))
+    }
+
+    /// Builds the app through the same `oauth_parts` assembly `start_serve`
+    /// uses (D17 included), with a stub `/mcp` route behind the real auth
+    /// middleware.
+    fn test_mcp_app(store: &Store, oauth_config: &OAuthConfig) -> Router {
+        let dir = tempfile::tempdir().unwrap();
+        let admin_state = AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
+        let parts = oauth_parts(
+            oauth_config,
+            oauth_bind(),
+            store,
+            admin_state,
+            &["localhost".to_owned()],
+            &[],
+        )
+        .unwrap();
+        let (auth_state, public_router) = mcp_auth_parts(store.clone(), parts);
+        protect_and_mount(
+            Router::new().route("/mcp", axum::routing::post(|| async { StatusCode::OK })),
+            auth_state,
+            public_router,
+        )
+    }
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn request(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        app.clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
     }
 }

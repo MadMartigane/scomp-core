@@ -20,6 +20,7 @@ scomp-acp-bridge = { workspace = true }
 scomp-admin-api = { workspace = true }
 rmcp = { workspace = true, features = ["macros", "server", "transport-io", "transport-streamable-http-server"] }
 axum = { workspace = true }
+form_urlencoded = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "io-std", "io-util", "sync", "time"] }
 tokio-util = { workspace = true }
 serde = { workspace = true }

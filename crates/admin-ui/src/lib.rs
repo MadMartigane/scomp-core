@@ -10,6 +10,7 @@ use web_sys::{Document, Element, Event, Request, RequestInit, Response};
 mod forms;
 mod parsers;
 mod router;
+mod runtime_status;
 mod task_types;
 
 const STATUS_NO_CONTENT: u16 = 204;
@@ -80,11 +81,17 @@ pub fn start() -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Human-readable text of a `JsValue` error, shared by `report` and the
+/// section-local Runtime Status banner (which must not use global `report`).
+pub(crate) fn error_message(error: &JsValue) -> String {
+    error
+        .as_string()
+        .unwrap_or_else(|| format!("unexpected error: {error:?}"))
+}
+
 pub(crate) fn report(result: Result<(), JsValue>) {
     let Err(error) = result else { return };
-    let message = error
-        .as_string()
-        .unwrap_or_else(|| format!("unexpected error: {error:?}"));
+    let message = error_message(&error);
     web_sys::console::error_1(&JsValue::from_str(&message));
     let shown = document()
         .ok()
@@ -480,9 +487,10 @@ fn render_dashboard() -> Result<(), JsValue> {
     let main = element_with_class("main", "dashboard-main", None)?;
     append(&main, &error_paragraph()?)?;
 
+    let runtime_view = runtime_status::mount(&main)?;
     let tokens = tokens_section(&main)?;
     spawn_load_tokens(&tokens);
-    router::mount_router_sections(&main)?;
+    router::mount_router_sections(&main, runtime_view.reload_callback())?;
     task_types::mount(&main)?;
     let memory = list_section(&main, "Memory")?;
     spawn_load_list(

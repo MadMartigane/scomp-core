@@ -18,6 +18,8 @@ scomp-core = { path = "crates/server-core" }
 agent-client-protocol = "5.8.0"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23.1"
+form_urlencoded = "1.2.3"
 getrandom = "0.4.4"
 js-sys = "0.3.107"
 reqwest = { version = "0.13.5", default-features = false }

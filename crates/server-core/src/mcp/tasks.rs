@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -144,6 +145,21 @@ impl TaskEntry {
         self.expires_at = Some(now.checked_add(capped_ttl).unwrap_or(now));
         true
     }
+
+    fn transition_terminal_counted(
+        &mut self,
+        active: &AtomicU64,
+        status: TaskStatus,
+        message: &str,
+        now: Instant,
+    ) -> bool {
+        if self.transition_terminal(status, message, now) {
+            active.fetch_sub(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +173,7 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct TaskRegistry {
     inner: Arc<Mutex<Inner>>,
+    active: Arc<AtomicU64>,
     default_ttl: Duration,
     poll_interval_ms: u64,
     shutdown_timeout: Duration,
@@ -170,11 +187,13 @@ pub(crate) struct TaskRegistry {
 pub(crate) struct TaskHandle {
     task_id: String,
     inner: Arc<Mutex<Inner>>,
+    active: Arc<AtomicU64>,
 }
 
 struct HandleGuard {
     task_id: String,
     inner: Arc<Mutex<Inner>>,
+    active: Arc<AtomicU64>,
 }
 
 impl Drop for HandleGuard {
@@ -183,7 +202,7 @@ impl Drop for HandleGuard {
         let mut inner = lock_inner(&self.inner);
         inner.handles.remove(&self.task_id);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Failed, "failed", now)
+            && entry.transition_terminal_counted(&self.active, TaskStatus::Failed, "failed", now)
         {
             entry.error = Some("task terminated unexpectedly".to_owned());
         }
@@ -300,7 +319,12 @@ impl TaskHandle {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Completed, "completed", now)
+            && entry.transition_terminal_counted(
+                &self.active,
+                TaskStatus::Completed,
+                "completed",
+                now,
+            )
         {
             entry.conversation_id = Some(conversation_id);
             entry.answer = Some(answer);
@@ -314,7 +338,7 @@ impl TaskHandle {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Failed, "failed", now)
+            && entry.transition_terminal_counted(&self.active, TaskStatus::Failed, "failed", now)
         {
             entry.error = Some(error);
         }
@@ -325,7 +349,12 @@ impl TaskHandle {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id) {
-            entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now);
+            entry.transition_terminal_counted(
+                &self.active,
+                TaskStatus::Cancelled,
+                "cancelled",
+                now,
+            );
         }
     }
 }
@@ -336,6 +365,7 @@ impl TaskRegistry {
     pub(crate) fn new(effective_turn_timeout_secs: u64, tasks_config: &TasksConfig) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
+            active: Arc::new(AtomicU64::new(0)),
             default_ttl: Duration::from_secs(
                 effective_turn_timeout_secs.saturating_add(tasks_config.retention_margin_secs),
             )
@@ -346,6 +376,14 @@ impl TaskRegistry {
             max_retained_terminal_tasks: DEFAULT_MAX_RETAINED_TERMINAL_TASKS,
             max_list_tasks: DEFAULT_MAX_LIST_TASKS,
         }
+    }
+
+    /// Returns a shared handle to the exact count of `Working` (active) tasks.
+    ///
+    /// The counter is incremented when `spawn` inserts a `Working` entry and decremented
+    /// exactly once when that entry transitions to a terminal status.
+    pub(crate) fn active_count_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.active)
     }
 
     /// Resolves the terminal retention TTL for a task type override or the registry default.
@@ -382,10 +420,12 @@ impl TaskRegistry {
         let handle = TaskHandle {
             task_id: task_id.clone(),
             inner: Arc::clone(&self.inner),
+            active: Arc::clone(&self.active),
         };
         let guard = HandleGuard {
             task_id: task_id.clone(),
             inner: Arc::clone(&self.inner),
+            active: Arc::clone(&self.active),
         };
         let task_cancel = cancel.clone();
 
@@ -393,12 +433,12 @@ impl TaskRegistry {
             let mut inner = lock_inner(&self.inner);
             prune_expired(&mut inner, Instant::now());
             evict_excess_terminal(&mut inner, self.max_retained_terminal_tasks);
-            let active = inner
+            let active_count = inner
                 .tasks
                 .values()
                 .filter(|entry| !entry.status.is_terminal())
                 .count();
-            if active >= self.max_active_tasks {
+            if active_count >= self.max_active_tasks {
                 return Err(format!(
                     "maximum active tasks limit reached ({})",
                     self.max_active_tasks
@@ -424,6 +464,7 @@ impl TaskRegistry {
                     cancel,
                 },
             );
+            self.active.fetch_add(1, Ordering::Relaxed);
             let spawned = tokio::spawn(async move {
                 let _guard = guard;
                 tokio::select! {
@@ -472,7 +513,12 @@ impl TaskRegistry {
             let result = if entry.status.is_terminal() {
                 (None, entry.status)
             } else {
-                entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now);
+                entry.transition_terminal_counted(
+                    &self.active,
+                    TaskStatus::Cancelled,
+                    "cancelled",
+                    now,
+                );
                 (Some(entry.cancel.clone()), TaskStatus::Cancelled)
             };
             evict_excess_terminal(&mut inner, self.max_retained_terminal_tasks);
@@ -507,7 +553,12 @@ impl TaskRegistry {
                 .tasks
                 .values_mut()
                 .filter_map(|entry| {
-                    if entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now) {
+                    if entry.transition_terminal_counted(
+                        &self.active,
+                        TaskStatus::Cancelled,
+                        "cancelled",
+                        now,
+                    ) {
                         Some(entry.cancel.clone())
                     } else {
                         None
@@ -883,6 +934,171 @@ mod tests {
         assert!(registry.get(&a.task_id).is_err());
 
         registry.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn active_counter_starts_at_zero() {
+        let registry = test_registry(60);
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        let handle = registry.active_count_handle();
+        assert!(Arc::ptr_eq(&handle, &registry.active));
+        assert_eq!(handle.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn active_counter_reads_one_while_parked_and_zero_after_complete() -> Result<(), String> {
+        let registry = test_registry(60);
+        let started = Arc::new(Notify::new());
+        let started_wait = Arc::clone(&started);
+        let release = Arc::new(Notify::new());
+        let release_wait = Arc::clone(&release);
+
+        let created = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            move |handle| async move {
+                started.notify_one();
+                release_wait.notified().await;
+                assert!(handle.complete("conv-1".to_owned(), "answer-1".to_owned()));
+                // Post-terminal calls are no-ops and must not touch the counter.
+                handle.fail("late".to_owned());
+                handle.mark_cancelled();
+            },
+        )?;
+        started_wait.notified().await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 1);
+
+        release.notify_one();
+        registry.wait_for_task(&created.task_id).await;
+        // `complete` decremented 1 -> 0 exactly once; the post-terminal calls above and
+        // the `HandleGuard` drop must not decrement again (a second decrement would
+        // wrap the `u64` counter to `u64::MAX`).
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            registry.cancel(&created.task_id)?.status,
+            TaskStatus::Completed
+        );
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_counter_returns_to_zero_after_fail() -> Result<(), String> {
+        let registry = test_registry(60);
+        let started = Arc::new(Notify::new());
+        let started_wait = Arc::clone(&started);
+        let release = Arc::new(Notify::new());
+        let release_wait = Arc::clone(&release);
+
+        let created = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            move |handle| async move {
+                started.notify_one();
+                release_wait.notified().await;
+                handle.fail("boom".to_owned());
+            },
+        )?;
+        started_wait.notified().await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 1);
+
+        release.notify_one();
+        registry.wait_for_task(&created.task_id).await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.get(&created.task_id)?.status, TaskStatus::Failed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_counter_counts_parked_tasks_and_zeroes_after_cancel() -> Result<(), String> {
+        let registry = test_registry(60);
+        let started_a = Arc::new(Notify::new());
+        let started_a_wait = Arc::clone(&started_a);
+        let started_b = Arc::new(Notify::new());
+        let started_b_wait = Arc::clone(&started_b);
+
+        let a = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            move |_handle| async move {
+                started_a.notify_one();
+                std::future::pending::<()>().await;
+            },
+        )?;
+        let b = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            move |_handle| async move {
+                started_b.notify_one();
+                std::future::pending::<()>().await;
+            },
+        )?;
+        started_a_wait.notified().await;
+        started_b_wait.notified().await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 2);
+
+        assert_eq!(registry.cancel(&a.task_id)?.status, TaskStatus::Cancelled);
+        assert_eq!(registry.active.load(Ordering::Relaxed), 1);
+        assert_eq!(registry.cancel(&b.task_id)?.status, TaskStatus::Cancelled);
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+
+        registry.wait_for_task(&a.task_id).await;
+        registry.wait_for_task(&b.task_id).await;
+        // The in-task cancellation path and the `HandleGuard` drops must not decrement
+        // again: the counter stays exactly 0.
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_counter_returns_to_zero_after_shutdown() -> Result<(), String> {
+        let registry = test_registry(60);
+        let started = Arc::new(Notify::new());
+        let started_wait = Arc::clone(&started);
+
+        let created = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            move |_handle| async move {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            },
+        )?;
+        started_wait.notified().await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 1);
+
+        registry.shutdown().await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            registry.get(&created.task_id)?.status,
+            TaskStatus::Cancelled
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_counter_returns_to_zero_after_runner_abort() -> Result<(), String> {
+        let registry = test_registry(60);
+        let created = registry.spawn(
+            "ask".to_owned(),
+            None,
+            Duration::from_secs(60),
+            |_handle| async move {
+                // Return without any terminal transition: the `HandleGuard` drop path
+                // marks the task `Failed` and must decrement the counter exactly once.
+            },
+        )?;
+        registry.wait_for_task(&created.task_id).await;
+        assert_eq!(registry.active.load(Ordering::Relaxed), 0);
+        let snap = registry.get(&created.task_id)?;
+        assert_eq!(snap.status, TaskStatus::Failed);
+        assert_eq!(snap.error.as_deref(), Some("task terminated unexpectedly"));
         Ok(())
     }
 }

@@ -19,7 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `workspace/` layout: tracked seed content (`AGENTS.md`, `.agents/`) plus the
   runtime directories `projects/`, `harnesses/`, `memory/` created by
   `just init`, with documented directory roles in `workspace/AGENTS.md`.
-- `docs/DECISIONS.md`: architectural decisions record (D1-D12, P1-P8).
+- `docs/DECISIONS.md`: architectural decisions record (D1-D19, P1-P9).
+- Read-only runtime status: new `GET /api/runtime/status` admin endpoint
+  (wait-free, O(1) snapshot of the active harness and the active-task
+  counter) and a dedicated admin UI "Runtime Status" section refreshed by
+  6 s in-place polling, with active harness/runtime counters and
+  config-only labels for non-instantiated harnesses.
+- OAuth 2.1 authorization server + resource server support on the MCP
+  endpoint for Gemini web/mobile clients: RFC 9728/8414 discovery,
+  RFC 7591 dynamic client registration, PKCE S256 only, refresh token
+  rotation with reuse detection, RFC 8707 resource indicators and RFC 9207
+  issuer identification, the `[oauth]` configuration section, and the
+  `just oauth-discovery` recipe.
 
 ### Changed
 

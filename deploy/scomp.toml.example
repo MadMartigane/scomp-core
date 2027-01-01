@@ -30,3 +30,23 @@ allowed_origins = []
 bind = "127.0.0.1:8788"
 # Paste the output of: /opt/scomp-core/scomp-core hash-password
 # password_hash = ""
+
+# [oauth]
+# Native OAuth 2.1 authorization server for Gemini web/mobile clients
+# (RFC 9728/8414 discovery, PKCE S256, RFC 8707 resource indicators).
+# Opt-in and disabled by default; static Bearer API tokens are unchanged.
+# enabled = false
+# Public HTTPS issuer URL. Required when enabled = true and http.bind is
+# not a loopback address (production: the public HTTPS URL).
+# issuer = "https://scomp.baudchon.net"
+# RFC 8707 resource indicator (defaults to "<issuer>/mcp").
+# resource = "https://scomp.baudchon.net/mcp"
+# Token and authorization-code lifetimes in seconds.
+# access_token_ttl_secs = 3600
+# refresh_token_ttl_secs = 2592000
+# authorization_code_ttl_secs = 600
+# Preregistered clients (the alternative to dynamic client registration).
+# [[oauth.clients]]
+# client_id = "gemini-web"
+# name = "Gemini web"
+# redirect_uris = ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example"]
