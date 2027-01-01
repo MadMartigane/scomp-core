@@ -2,13 +2,13 @@
 //! Public clients only (`token_endpoint_auth_method = "none"`), PKCE-bound.
 
 use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
-use axum::Router;
+use scomp_storage::{OAuthClientInput, random_hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use scomp_storage::{OAuthClientInput, random_hex};
 
 use super::OAuthState;
 
@@ -154,9 +154,7 @@ mod tests {
         for uri in ["ftp://a.test/cb", "http://a.test/cb"] {
             let (status, body) = post_register(
                 test_state(),
-                &format!(
-                    r#"{{"client_name":"a","redirect_uris":["{uri}"]}}"#
-                ),
+                &format!(r#"{{"client_name":"a","redirect_uris":["{uri}"]}}"#),
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -166,11 +164,8 @@ mod tests {
 
     #[tokio::test]
     async fn dcr_rejects_empty_redirect_uris() {
-        let (status, body) = post_register(
-            test_state(),
-            r#"{"client_name":"a","redirect_uris":[]}"#,
-        )
-        .await;
+        let (status, body) =
+            post_register(test_state(), r#"{"client_name":"a","redirect_uris":[]}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_redirect_uri");
     }

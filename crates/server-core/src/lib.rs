@@ -1462,8 +1462,7 @@ has_password=true
     /// middleware.
     fn test_mcp_app(store: &Store, oauth_config: &OAuthConfig) -> Router {
         let dir = tempfile::tempdir().unwrap();
-        let admin_state =
-            AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
+        let admin_state = AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
         let parts = oauth_parts(
             oauth_config,
             oauth_bind(),
@@ -1519,7 +1518,14 @@ has_password=true
     async fn oauth_enabled_mcp_401_carries_resource_metadata() {
         let store = Store::open_in_memory().unwrap();
         let app = test_mcp_app(&store, &oauth_enabled_config());
-        let response = request(&app, "POST", "/mcp", &[("host", "localhost")], Body::empty()).await;
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost")],
+            Body::empty(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let header = response.headers()[axum::http::header::WWW_AUTHENTICATE]
             .to_str()
@@ -1661,7 +1667,14 @@ has_password=true
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let response = request(&app, "POST", "/oauth/token", &[("host", "localhost")], Body::empty()).await;
+        let response = request(
+            &app,
+            "POST",
+            "/oauth/token",
+            &[("host", "localhost")],
+            Body::empty(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -1712,7 +1725,14 @@ has_password=true
         let store = Store::open_in_memory().unwrap();
         let (_, static_token) = store.token_create("static").unwrap();
         let app = test_mcp_app(&store, &OAuthConfig::default());
-        let response = request(&app, "POST", "/mcp", &[("host", "localhost")], Body::empty()).await;
+        let response = request(
+            &app,
+            "POST",
+            "/mcp",
+            &[("host", "localhost")],
+            Body::empty(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             response.headers()[axum::http::header::WWW_AUTHENTICATE]

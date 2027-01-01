@@ -194,9 +194,9 @@ async fn http_client(running: &Running, secret: &str) -> Client {
     ().serve(transport).await.unwrap()
 }
 
-    #[tokio::test]
-    async fn http_oauth_full_flow() {
-        within(async {
+#[tokio::test]
+async fn http_oauth_full_flow() {
+    within(async {
             let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
             assert!(hash_out.status.success());
             let password_hash = String::from_utf8(hash_out.stdout).unwrap().trim().to_owned();
@@ -384,7 +384,7 @@ async fn http_client(running: &Running, secret: &str) -> Client {
             assert_eq!(response.status(), 400);
         })
         .await;
-    }
+}
 
 fn task_create_params(
     kind: &str,

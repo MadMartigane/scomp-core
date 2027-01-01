@@ -119,10 +119,11 @@ pub(crate) async fn require_mcp_auth(
         }
     }
     if let Some(oauth) = &state.oauth {
-        match state
-            .store
-            .oauth_access_token_verify(&hash_secret(token), &oauth.resource, now_secs())
-        {
+        match state.store.oauth_access_token_verify(
+            &hash_secret(token),
+            &oauth.resource,
+            now_secs(),
+        ) {
             Ok(Some(_)) => return next.run(request).await,
             Ok(None) => {}
             Err(error) => {
@@ -304,7 +305,10 @@ mod tests {
             ));
 
         // No token and wrong token: legacy bare `Bearer`, exactly as today.
-        assert_eq!(www_authenticate(&app, None).await?, Some("Bearer".to_owned()));
+        assert_eq!(
+            www_authenticate(&app, None).await?,
+            Some("Bearer".to_owned())
+        );
         assert_eq!(
             www_authenticate(&app, Some("Bearer wrong")).await?,
             Some("Bearer".to_owned())
@@ -412,11 +416,7 @@ mod tests {
                 require_mcp_auth,
             ));
         // Token bound to a different resource is refused with the D18 header.
-        let header = www_authenticate(
-            &app,
-            Some(&format!("Bearer {}", pair.access_token)),
-        )
-        .await?;
+        let header = www_authenticate(&app, Some(&format!("Bearer {}", pair.access_token))).await?;
         assert!(header.is_some_and(|value| value.contains("error=\"invalid_token\"")));
         Ok(())
     }

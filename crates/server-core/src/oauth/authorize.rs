@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
 use scomp_admin_api::{session_cookie_header, verify_password};
 use scomp_storage::{OAuthCodeInput, random_hex};
 
@@ -67,11 +67,7 @@ fn html_response(status: StatusCode, body: String) -> Response {
     (status, Html(body)).into_response()
 }
 
-fn redirect_response(
-    status: StatusCode,
-    location: &str,
-    cookie: Option<HeaderValue>,
-) -> Response {
+fn redirect_response(status: StatusCode, location: &str, cookie: Option<HeaderValue>) -> Response {
     let mut headers = HeaderMap::new();
     if let Ok(value) = HeaderValue::from_str(location) {
         headers.insert(header::LOCATION, value);
@@ -125,11 +121,7 @@ fn consent_form(txn_id: &str, client_name: &str, resource: &str, scope: &str) ->
     )
 }
 
-async fn authorize(
-    State(state): State<OAuthState>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
+async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri) -> Response {
     let params = parse_form(uri.query().unwrap_or("").as_bytes());
     let get = |key: &str| params.get(key).cloned();
 
@@ -165,10 +157,7 @@ async fn authorize(
 
     if !state.admin.is_authenticated(&headers) {
         // No live admin session: serve the same-host login form.
-        return html_response(
-            StatusCode::OK,
-            login_form(uri.query().unwrap_or(""), None),
-        );
+        return html_response(StatusCode::OK, login_form(uri.query().unwrap_or(""), None));
     }
 
     let txn_id = match random_hex(TXN_RANDOM_BYTES) {
@@ -252,7 +241,11 @@ async fn authorize_decision(
             _ => return error_response(StatusCode::BAD_REQUEST, "invalid_request"),
         }
     };
-    if params.get("decision").map(|value| value == "deny").unwrap_or(false) {
+    if params
+        .get("decision")
+        .map(|value| value == "deny")
+        .unwrap_or(false)
+    {
         let mut query = form_urlencoded::Serializer::new(String::new());
         query.append_pair("error", "access_denied");
         if let Some(auth_state) = &pending.state {
@@ -300,8 +293,8 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use scomp_storage::hash_secret;
     use scomp_storage::Store;
+    use scomp_storage::hash_secret;
     use tower::ServiceExt;
 
     use crate::oauth::{test_state, test_state_with_password};
@@ -322,7 +315,9 @@ mod tests {
 
     async fn get_authorize(state: OAuthState, query: &str, cookie: Option<&str>) -> Response {
         let app = router().with_state(state);
-        let mut builder = Request::builder().method("GET").uri(format!("/oauth/authorize?{query}"));
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(format!("/oauth/authorize?{query}"));
         if let Some(cookie) = cookie {
             builder = builder.header(header::COOKIE, cookie);
         }

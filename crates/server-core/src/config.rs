@@ -428,7 +428,10 @@ fn parse_raw(
         .access_token_ttl_secs
         .unwrap_or(DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECS);
     if access_token_ttl_secs < 60 {
-        return Err(invalid("oauth.access_token_ttl_secs", "must be at least 60"));
+        return Err(invalid(
+            "oauth.access_token_ttl_secs",
+            "must be at least 60",
+        ));
     }
     if access_token_ttl_secs > 86_400 {
         return Err(invalid(
@@ -481,10 +484,7 @@ fn parse_raw(
             ));
         }
         if client.redirect_uris.is_empty() {
-            return Err(invalid(
-                "oauth.clients.redirect_uris",
-                "must not be empty",
-            ));
+            return Err(invalid("oauth.clients.redirect_uris", "must not be empty"));
         }
         for uri in &client.redirect_uris {
             validate_oauth_url(uri, "oauth.clients.redirect_uris")?;
@@ -1039,8 +1039,10 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
 
     #[test]
     fn oauth_issuer_validation() -> TestResult {
-        let config =
-            parse_with("[oauth]\nissuer = \"https://scomp.baudchon.net\"\n", &no_env)?;
+        let config = parse_with(
+            "[oauth]\nissuer = \"https://scomp.baudchon.net\"\n",
+            &no_env,
+        )?;
         assert_eq!(
             config.oauth.issuer.as_deref(),
             Some("https://scomp.baudchon.net")
@@ -1097,7 +1099,11 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
     fn oauth_ttl_bounds_enforced() -> TestResult {
         for (key, value, expected) in [
             ("access_token_ttl_secs", "30", "oauth.access_token_ttl_secs"),
-            ("access_token_ttl_secs", "90000", "oauth.access_token_ttl_secs"),
+            (
+                "access_token_ttl_secs",
+                "90000",
+                "oauth.access_token_ttl_secs",
+            ),
             (
                 "authorization_code_ttl_secs",
                 "30",
@@ -1108,7 +1114,11 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
                 "7200",
                 "oauth.authorization_code_ttl_secs",
             ),
-            ("refresh_token_ttl_secs", "100", "oauth.refresh_token_ttl_secs"),
+            (
+                "refresh_token_ttl_secs",
+                "100",
+                "oauth.refresh_token_ttl_secs",
+            ),
             (
                 "refresh_token_ttl_secs",
                 "40000000",

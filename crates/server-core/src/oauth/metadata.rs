@@ -2,9 +2,9 @@
 //! path-insertion variants) and RFC 8414 authorization-server metadata.
 
 use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::routing::get;
-use axum::Router;
 use serde_json::{Value, json};
 
 use super::OAuthState;

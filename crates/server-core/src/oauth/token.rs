@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::Router;
 use scomp_storage::{OAuthTokenPair, OAuthTokenTtl, hash_secret};
 
 use super::{OAuthState, pkce};
@@ -71,13 +71,20 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
     let now = now_secs();
     match get("grant_type").as_deref() {
         Some("authorization_code") => {
-            let (Some(client_id), Some(code), Some(redirect_uri), Some(code_verifier), Some(resource)) = (
+            let (
+                Some(client_id),
+                Some(code),
+                Some(redirect_uri),
+                Some(code_verifier),
+                Some(resource),
+            ) = (
                 get("client_id"),
                 get("code"),
                 get("redirect_uri"),
                 get("code_verifier"),
                 get("resource"),
-            ) else {
+            )
+            else {
                 return error(StatusCode::BAD_REQUEST, "invalid_request");
             };
             if resource != state.resource {
@@ -113,21 +120,20 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
             }
         }
         Some("refresh_token") => {
-            let (Some(client_id), Some(refresh_token), Some(resource)) = (
-                get("client_id"),
-                get("refresh_token"),
-                get("resource"),
-            ) else {
+            let (Some(client_id), Some(refresh_token), Some(resource)) =
+                (get("client_id"), get("refresh_token"), get("resource"))
+            else {
                 return error(StatusCode::BAD_REQUEST, "invalid_request");
             };
             if resource != state.resource {
                 return error(StatusCode::BAD_REQUEST, "invalid_target");
             }
             // Rotation with family reuse detection inside one transaction.
-            match state
-                .store
-                .oauth_refresh_token_rotate(&hash_secret(&refresh_token), now, token_ttl(&state))
-            {
+            match state.store.oauth_refresh_token_rotate(
+                &hash_secret(&refresh_token),
+                now,
+                token_ttl(&state),
+            ) {
                 Ok(Some(pair)) if pair.client_id == client_id => pair_response(&pair, &state),
                 _ => error(StatusCode::BAD_REQUEST, "invalid_grant"),
             }
@@ -258,8 +264,8 @@ mod tests {
 
     async fn exchange(state: &OAuthState) -> String {
         let code = issue_code(state);
-        let (status, body) = post_token(state.clone(), &exchange_body(&code, VERIFIER, RESOURCE))
-            .await;
+        let (status, body) =
+            post_token(state.clone(), &exchange_body(&code, VERIFIER, RESOURCE)).await;
         assert_eq!(status, StatusCode::OK);
         body["refresh_token"].as_str().unwrap().to_owned()
     }
