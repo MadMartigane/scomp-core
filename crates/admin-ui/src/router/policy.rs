@@ -13,6 +13,7 @@ use crate::forms::{
     clear_status, set_status, status_banner, typed_checkbox_field, typed_input_field,
     wrap_group_field,
 };
+use crate::mode::mark_advanced;
 use crate::parsers::{json_string_array, opt_trimmed, parse_err, parse_required_uint};
 
 use super::{fieldset, typed_labeled_select, typed_select_element, wrap_select_field};
@@ -198,6 +199,7 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
     append(&form_el, &core_grid)?;
 
     let (cls_fieldset, cls_grid) = fieldset("Classifier")?;
+    mark_advanced(&cls_fieldset)?;
     let (cls_kind_field, cls_kind_select) = typed_labeled_select(
         "policy-classifier-kind",
         "Kind",
@@ -232,6 +234,7 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
     append(&form_el, &cls_fieldset)?;
 
     let (audit_fieldset, audit_grid) = fieldset("Audit")?;
+    mark_advanced(&audit_fieldset)?;
     let (cap_field, cap_input) = typed_input_field(
         "policy-audit-capacity",
         "number",
@@ -292,6 +295,7 @@ pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
         &sinks_group,
         "Output destinations for routing audit events: tracing_json logs structured JSON and sqlite_batch persists rows to SQLite (at least one required).",
     )?;
+    mark_advanced(&sinks_wrap)?;
 
     append(&audit_grid, &cap_field)?;
     append(&audit_grid, &drop_field)?;

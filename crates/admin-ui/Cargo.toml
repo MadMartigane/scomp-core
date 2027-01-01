@@ -34,6 +34,9 @@ web-sys = { workspace = true, features = [
     "Clipboard",
     "Navigator",
     "console",
+    "Storage",
+    "Location",
+    "NodeList",
 ] }
 
 [lints]

@@ -64,6 +64,8 @@ All foreground/background pairs are verified by `cargo xtask check-ui` against W
 | `--color-warning` | `--color-bg-surface` / `--color-warning-bg` | `11.71:1` / `11.05:1` |
 | `--color-success` | `--color-success-bg` | `13.37:1` |
 
+The navigation and Simple/Advanced mode work (section 6) introduced **no new design tokens**: all new CSS reuses the tokens above and only already contrast-checked pairs — the active / pressed / expanded states reuse the `.badge` pairing (`--color-accent-neon` text on `--color-accent-tint` with a `--color-border-accent` border).
+
 ---
 
 ## 3. Typography & Scale
@@ -111,15 +113,22 @@ All styles target `320px` / `375px` viewports by default and progressively enhan
 - **Responsive `.data-table`**:
   - **Mobile (`< 48rem`)**: `<thead>` is hidden, `<tbody>` renders as a vertical stack of bordered dark cards (`--color-bg-inset`, `1px solid var(--color-border-subtle)`), and each `<td>` renders its column name via `td::before { content: attr(data-label); }` in uppercase monospace. `overflow-wrap: anywhere` prevents horizontal overflow at `320px`.
   - **Desktop (`>= 48rem`)**: Restores standard `table`, `table-header-group`, `table-row`, and `table-cell` layout, hides `td::before`, and applies subtle `--color-accent-tint` row hover highlighting.
+- **Responsive navigation**: below `48rem` a `.nav-menu-toggle` button opens a collapsible `.nav-panel` (`#section-nav-panel`); at `min-width: 48rem` the toggle is hidden and the panel becomes an always-visible horizontal tab bar on its own full-width row inside the sticky `.topbar` (the topbar wraps to give it that row; the tab bar scrolls horizontally via `overflow-x: auto`). Min-width queries only — the `40rem` / `48rem` / `64rem` breakpoints are unchanged.
 
 ---
 
 ## 6. Component Inventory
 
-Every DOM element generated in `crates/admin-ui/src/lib.rs` maps to these semantic classes:
+Every DOM element generated in `crates/admin-ui/src/` (composition root `lib.rs`, plus `nav.rs`, `mode.rs`, and the section modules) maps to these semantic classes:
 
 - **Auth Shell & Card**: `.auth-shell` -> `.panel.auth-card` containing `.brand-kicker` (`SCOMP // CORE`), `.auth-title`, `.auth-subtitle`, `.stack-form`, and `#error`.
 - **Dashboard Shell & Topbar**: `.dashboard-shell` containing `.topbar` (`.brand` with `.brand-dot`, `.topbar-title`, `.badge`, plus `.btn.btn--ghost` sign-out action) and `.dashboard-main`.
+- **Navigation**: `.nav-menu-toggle` (button "Menu" added to the `.topbar`, with `aria-expanded`, `aria-controls="section-nav-panel"`, and `aria-label`; `min-width` + `min-height` 44px touch target; hidden at `min-width: 48rem`) and `.nav-panel` / `#section-nav-panel` (`<nav aria-label="Sections">` in the `.topbar` containing 8 `.nav-link` buttons, one per dashboard section in mount order). Mobile: the panel is `display: none` until `.is-open` (collapsible full-width column row); at `min-width: 48rem` it is an always-visible horizontal tab bar on its own full-width row inside the sticky `.topbar` (`overflow-x: auto`). `.nav-link` has `min-height: 44px`; the active section is marked `aria-current="true"` (active styling reuses the `.badge` token pairing).
+- **Mode switch**: `.mode-switch` (a `div` in the `.topbar` with `role="group"` and `aria-label="Configuration mode"`) containing two `.mode-option` buttons ("Simple" / "Advanced") with `aria-pressed`. Simple is the default; the choice is persisted in `localStorage` under key `scomp-admin-mode` with a session-only fallback when storage is unavailable; active segment styling reuses the `.badge` token pairing. `.mode-advanced` is the DOM hook class tagging Advanced-only field wrappers: wrapped elements are shown/hidden via the `hidden` attribute (NEVER `disabled`, so form values keep submitting); `required` is removed while hidden and restored via the `data-mode-required` marker; control values are never modified.
+  - **Advanced** (tagged via `mark_advanced` in the section modules): harness workdir / turn timeout / idle timeout / permission / args / env + the Capabilities and Health check fieldsets; policy Classifier and Audit fieldsets + output sinks; rule fallbacks / domains / keywords / mime / timeout / permission; task-type TTL override + description.
+  - **Simple**: token name; harness name / command / model / enabled; policy strategy / default harness / allow reroute; rule id / position / target harness; task-type name / ACP command / enabled.
+  - **Always visible in both modes**: Runtime Status, all tables, Memory, Conversations, and the token secret panel.
+- **Hidden-attribute rule**: `@layer utilities { [hidden] { display: none; } }`. Author `display` declarations in `@layer components` (`.field`, `.form-fieldset`, `.checkbox-field`) would otherwise override the UA `[hidden]` rule; `utilities` is the last declared layer, so the rule wins by cascade-layer order without `!important`. It powers both section view-switching and Simple-mode filtering.
 - **Panels**: `.panel` with `1px` top neon accent hairline (`::before`), `.panel-header`, and `.panel-title`.
 - **Forms & Inputs**: `.stack-form` (vertical), `.inline-form` (stacked on mobile, row-aligned at `min-width: 40rem`), `.form-grid` (1-column mobile, 2-column at `40rem`, 3-column at `64rem`), `.form-fieldset` with `.form-legend`, `.form-actions`, `.field`, `.field-header` (flex row placing `.field-help-toggle` immediately before `.field-label`), `.field-help-toggle` (click-only toggle button with `aria-expanded`, `aria-controls`, `aria-label`, and `.field-help-icon` masked from static `help.svg`), `.field-help` (contextual help text toggled via the HTML `hidden` attribute between label and control), `.input`, `.select`, `.textarea`, and `.checkbox-field` / `.checkbox-group` (all interactive controls maintain `min-height: 44px`).
 - **Badges & Status**: `.badge` (accent neon), `.badge--muted` (muted elevated badge for disabled states), and `.status-banner` (`role="status"`, `aria-live="polite"`, hidden via `:empty`).
@@ -144,6 +153,8 @@ Every DOM element generated in `crates/admin-ui/src/lib.rs` maps to these semant
 - **Reduced Motion**: `@media (prefers-reduced-motion: reduce)` disables transitions and animations.
 - **Touch Targets**: Interactive inputs and buttons maintain `min-height: 44px` on mobile viewports.
 - **Live Regions**: `#error` uses `role="alert"` + `aria-live="assertive"`; `.secret-panel` uses `role="status"` + `aria-live="polite"`.
+- **State Attributes**: the active section link carries `aria-current="true"`, the mode segments carry `aria-pressed`, and the menu toggle carries `aria-expanded` + `aria-controls="section-nav-panel"`.
+- **Stable DOM & No Tooltips**: section switching and Simple/Advanced mode filtering only toggle the `hidden` attribute on existing elements — section DOM is never rebuilt — so the Runtime Status 6 s in-place polling contract (DECISIONS.md P9) is preserved. No tooltips are used; field help stays a click toggle (`.field-help-toggle` with `aria-expanded`).
 - **Strict CSP**: `crates/admin-api/src/assets.rs` enforces:
   `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; frame-ancestors 'none'`
   - Zero inline `<style>` tags or `style="..."` attributes in HTML or Rust.

@@ -8,6 +8,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Document, Element, Event, Request, RequestInit, Response};
 
 mod forms;
+mod mode;
+mod nav;
 mod parsers;
 mod router;
 mod runtime_status;
@@ -203,6 +205,63 @@ pub(crate) fn on_click(
     mut action: impl FnMut() + 'static,
 ) -> Result<(), JsValue> {
     on(target, "click", move |_| action())
+}
+
+/// Collects the descendant elements of `root` matching `selector`.
+///
+/// Per DOM spec `query_selector_all` returns a static list of descendants
+/// only — never the context element itself — so collecting the matches before
+/// mutating attributes preserves behavior.
+pub(crate) fn elements(root: &Element, selector: &str) -> Result<Vec<Element>, JsValue> {
+    let list = root.query_selector_all(selector)?;
+    let mut collected = Vec::new();
+    for index in 0..list.length() {
+        let Some(node) = list.get(index) else {
+            continue;
+        };
+        let Some(element) = node.dyn_ref::<Element>() else {
+            continue;
+        };
+        collected.push(element.clone());
+    }
+    Ok(collected)
+}
+
+// Class helpers work on the class attribute string directly: `class_list`
+// would require the `DomTokenList` web-sys feature, which is intentionally
+// not enabled. Existing classes are always preserved.
+
+/// Whether `element` carries `class`.
+pub(crate) fn has_class(element: &Element, class: &str) -> bool {
+    element
+        .class_name()
+        .split_whitespace()
+        .any(|candidate| candidate == class)
+}
+
+/// Appends `class` to `element`'s class attribute, preserving existing
+/// classes; idempotent.
+pub(crate) fn add_class(element: &Element, class: &str) {
+    if has_class(element, class) {
+        return;
+    }
+    let classes = element.class_name();
+    let merged = if classes.is_empty() {
+        class.to_owned()
+    } else {
+        format!("{classes} {class}")
+    };
+    element.set_class_name(&merged);
+}
+
+/// Removes `class` from `element`'s class attribute, preserving the rest.
+pub(crate) fn remove_class(element: &Element, class: &str) {
+    let classes = element.class_name();
+    let remaining: Vec<&str> = classes
+        .split_whitespace()
+        .filter(|candidate| *candidate != class)
+        .collect();
+    element.set_class_name(&remaining.join(" "));
 }
 
 pub(crate) fn input(id: &str, kind: &str) -> Result<Element, JsValue> {
@@ -481,7 +540,6 @@ fn render_dashboard() -> Result<(), JsValue> {
             report(sign_out_now().await);
         });
     })?;
-    append(&header, &sign_out)?;
     append(&shell, &header)?;
 
     let main = element_with_class("main", "dashboard-main", None)?;
@@ -506,9 +564,16 @@ fn render_dashboard() -> Result<(), JsValue> {
         &["conversation_id", "harness", "session_id", "updated_at"],
         &["Conversation", "Harness", "ACP session", "Updated"],
     );
-
+    // Attach first: #error becomes document-visible so report() can write
+    // to it; everything stays synchronous in one task (no paint between).
     append(&shell, &main)?;
     append(&app, &shell)?;
+
+    // Header children end up as brand, mode switch, Sign out, menu toggle,
+    // nav panel — DOM order drives the visual, focus, and AT order.
+    mode::mount_mode_control(&header, &main)?;
+    append(&header, &sign_out)?;
+    nav::mount_nav(&header, &main)?;
     Ok(())
 }
 

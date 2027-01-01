@@ -12,6 +12,7 @@ use crate::forms::{
     clear_status, run_row_action, set_status, status_banner, typed_checkbox_field,
     typed_input_field, typed_textarea_field, wrap_group_field,
 };
+use crate::mode::mark_advanced;
 use crate::parsers::{opt_trimmed, parse_err, parse_optional_uint};
 use crate::{
     TableRow, append, button, call, clear_error, element, element_with_class, field, fill_table,
@@ -143,6 +144,7 @@ pub(crate) fn mount(parent: &Element) -> Result<(), JsValue> {
         false,
         "Optional retention time in seconds after a task finishes. Leave blank to use the server default.",
     )?;
+    mark_advanced(&ttl_field)?;
     ttl_input.set_attribute("min", "1")?;
     ttl_input.set_attribute("placeholder", "Server default")?;
 
@@ -166,6 +168,7 @@ pub(crate) fn mount(parent: &Element) -> Result<(), JsValue> {
         "Description",
         "Shown live to MCP clients in guide and task_create to explain when to select this task type (1-512 characters).",
     )?;
+    mark_advanced(&desc_field)?;
     desc_area.set_attribute("required", "")?;
     desc_area.set_attribute("maxlength", "512")?;
     desc_area.set_attribute(
