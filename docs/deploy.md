@@ -203,9 +203,10 @@ issuer = "https://scomp.baudchon.net"
 ```
 
 - **nginx**: `deploy/scomp.baudchon.net.conf` proxies `/.well-known/` and
-  `/oauth/` to `http://127.0.0.1:8787` with the same headers as the `/mcp`
-  blocks. After changing the nginx template, reload nginx and re-run certbot
-  as usual (the existing TLS docs apply unchanged).
+  `/oauth/` to `http://127.0.0.1:8787` with standard forwarding headers,
+  default proxy buffering, and short `30s` read/send timeouts (no SSE
+  `Upgrade`/`Connection` headers). After changing the nginx template, reload
+  nginx and re-run certbot as usual (the existing TLS docs apply unchanged).
 - **Issuer**: `oauth.issuer` must be the public HTTPS URL (TLS terminated at
   nginx). On a loopback dev bind the issuer is derived automatically; a
   non-loopback bind without an explicit issuer is a startup error.

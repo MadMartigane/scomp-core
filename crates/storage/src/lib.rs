@@ -18,8 +18,9 @@ use sha2::{Digest, Sha256};
 pub use conversations::Conversation;
 pub use memory::MemoryEntry;
 pub use oauth::{
-    AccessTokenInfo, OAuthClient, OAuthClientInput, OAuthCode, OAuthCodeInput, OAuthTokenPair,
-    OAuthTokenTtl, s256_challenge, valid_code_verifier, verify_pkce_s256,
+    AccessTokenInfo, OAuthClient, OAuthClientInput, OAuthCodeExchange, OAuthCodeInput,
+    OAuthTokenPair, OAuthTokenTtl, constant_time_eq, s256_challenge, valid_code_verifier,
+    verify_pkce_s256,
 };
 pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,

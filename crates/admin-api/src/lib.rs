@@ -9,7 +9,7 @@ mod routes;
 mod runtime_status_routes;
 mod task_types_routes;
 
-pub use auth::{SESSION_COOKIE_NAME, session_cookie_header, verify_password};
+pub use auth::{SESSION_TTL, session_cookie_header};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

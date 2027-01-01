@@ -229,8 +229,7 @@ fn history_router(state: HistoryState, security: HttpSecurity) -> Router {
 /// Applies authentication only to the protected routes, then mounts the
 /// public OAuth surfaces unconditionally. When OAuth is disabled, merge the
 /// empty public router first and retain the legacy `.layer()` afterward so
-/// the router fallback keeps its byte-identical bare `Bearer` 401 behavior
-/// (finding #8).
+/// the router fallback keeps its byte-identical bare `Bearer` 401 behavior.
 fn protect_and_mount(protected: Router, auth_state: McpAuthState, public_router: Router) -> Router {
     let oauth_enabled = auth_state.oauth.is_some();
     if oauth_enabled {
@@ -246,19 +245,15 @@ fn protect_and_mount(protected: Router, auth_state: McpAuthState, public_router:
 
 /// Maps OAuth surfaces to the shared MCP auth state and public router.
 fn mcp_auth_parts(store: Store, surfaces: Option<oauth::OAuthSurfaces>) -> (McpAuthState, Router) {
-    let public_router = surfaces
-        .as_ref()
-        .map(|surfaces| surfaces.public_router.clone())
-        .unwrap_or_default();
-    let auth_state = McpAuthState {
-        store,
-        oauth: surfaces.as_ref().map(|surfaces| surfaces.auth_info.clone()),
+    let (oauth, public_router) = match surfaces {
+        Some(s) => (Some(s.auth_info), s.public_router),
+        None => (None, Router::new()),
     };
-    (auth_state, public_router)
+    (McpAuthState { store, oauth }, public_router)
 }
 
 /// Protected MCP assembly: history routes behind the dual auth middleware.
-/// Shared by `start_serve` and the history tests (A4a #17).
+/// Shared by `start_serve` and the history tests.
 fn protected_router(
     mcp_router: Router,
     history_state: HistoryState,

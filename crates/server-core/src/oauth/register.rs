@@ -5,28 +5,30 @@ use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use scomp_storage::{OAuthClientInput, random_hex};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::OAuthState;
+use super::util::oauth_error_response;
+use crate::config::{OAuthUrlKind, validate_oauth_url};
 
 /// Random bytes for a generated DCR `client_id`.
 const CLIENT_ID_RANDOM_BYTES: usize = 16;
+const MAX_CLIENT_NAME_LEN: usize = 256;
+const MAX_REDIRECT_URIS: usize = 16;
+const MAX_REDIRECT_URI_LEN: usize = 2048;
+const MAX_OAUTH_CLIENTS: usize = 1000;
 
 #[derive(Deserialize)]
 struct RegisterRequest {
-    client_name: String,
+    client_name: Option<String>,
     redirect_uris: Vec<String>,
     grant_types: Option<Vec<String>>,
+    response_types: Option<Vec<String>>,
     token_endpoint_auth_method: Option<String>,
-}
-
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
-fn oauth_error(status: StatusCode, code: &str) -> (StatusCode, Json<Value>) {
-    (status, Json(json!({ "error": code })))
 }
 
 /// DCR routes (public, no Bearer token required).
@@ -34,47 +36,70 @@ pub fn router() -> Router<OAuthState> {
     Router::new().route("/oauth/register", post(register))
 }
 
-async fn register(
-    State(state): State<OAuthState>,
-    Json(body): Json<RegisterRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
+async fn register(State(state): State<OAuthState>, Json(body): Json<RegisterRequest>) -> Response {
+    if !state.register_limiter.allow() {
+        return oauth_error_response(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
+    }
+    let client_name = body.client_name.unwrap_or_default();
+    if client_name.len() > MAX_CLIENT_NAME_LEN {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_client_metadata");
+    }
     if body.redirect_uris.is_empty()
+        || body.redirect_uris.len() > MAX_REDIRECT_URIS
         || body.redirect_uris.iter().any(|uri| {
-            crate::config::validate_oauth_url(uri, "oauth.clients.redirect_uris").is_err()
+            uri.len() > MAX_REDIRECT_URI_LEN
+                || validate_oauth_url(
+                    uri,
+                    "oauth.clients.redirect_uris",
+                    OAuthUrlKind::RedirectUri,
+                )
+                .is_err()
         })
     {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri"));
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
     }
     if let Some(grants) = &body.grant_types
-        && grants
-            .iter()
-            .any(|grant| grant != "authorization_code" && grant != "refresh_token")
+        && (grants.is_empty()
+            || grants
+                .iter()
+                .any(|grant| grant != "authorization_code" && grant != "refresh_token"))
     {
-        return Err(oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_client_metadata",
-        ));
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_client_metadata");
+    }
+    if let Some(response_types) = &body.response_types
+        && (response_types.is_empty() || response_types.iter().any(|rt| rt != "code"))
+    {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     }
     if let Some(method) = &body.token_endpoint_auth_method
         && method != "none"
     {
-        return Err(oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_client_metadata",
-        ));
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     }
-    let client_id = random_hex(CLIENT_ID_RANDOM_BYTES)
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"))?;
-    let client = state
-        .store
-        .oauth_client_insert(&OAuthClientInput {
-            client_id,
-            name: body.client_name,
-            redirect_uris: body.redirect_uris,
-            token_endpoint_auth_method: "none".to_owned(),
-        })
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"))?;
-    Ok((
+    match state.store.oauth_client_count() {
+        Ok(count) if count >= MAX_OAUTH_CLIENTS => {
+            return oauth_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+            );
+        }
+        Ok(_) => {}
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    }
+    let client_id = match random_hex(CLIENT_ID_RANDOM_BYTES) {
+        Ok(id) => id,
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    };
+    let client = match state.store.oauth_client_insert(&OAuthClientInput {
+        client_id,
+        name: client_name,
+        redirect_uris: body.redirect_uris,
+        token_endpoint_auth_method: "none".to_owned(),
+    }) {
+        Ok(client) => client,
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    };
+    (
         StatusCode::CREATED,
         Json(json!({
             "client_id": client.client_id,
@@ -84,7 +109,8 @@ async fn register(
             "response_types": ["code"],
             "token_endpoint_auth_method": client.token_endpoint_auth_method,
         })),
-    ))
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -92,10 +118,9 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use scomp_storage::Store;
+    use serde_json::Value;
     use tower::ServiceExt;
 
-    use crate::config::OAuthConfig;
     use crate::oauth::test_state;
 
     async fn post_register(state: OAuthState, body: &str) -> (StatusCode, Value) {
@@ -138,6 +163,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dcr_allows_omitted_client_name() {
+        let (status, body) =
+            post_register(test_state(), r#"{"redirect_uris":["https://a.test/cb"]}"#).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["client_name"], "");
+    }
+
+    #[tokio::test]
     async fn dcr_accepts_loopback_http_redirect_uri() {
         let (status, _) = post_register(
             test_state(),
@@ -169,7 +202,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dcr_rejects_client_secret_auth_and_unsupported_grants() {
+    async fn dcr_rejects_client_secret_auth_and_unsupported_grants_or_response_types() {
         let (status, body) = post_register(
             test_state(),
             r#"{"client_name":"a","redirect_uris":["https://a.test/cb"],"token_endpoint_auth_method":"client_secret_basic"}"#,
@@ -178,27 +211,58 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_client_metadata");
 
+        for payload in [
+            r#"{"client_name":"a","redirect_uris":["https://a.test/cb"],"grant_types":["client_credentials"]}"#,
+            r#"{"client_name":"a","redirect_uris":["https://a.test/cb"],"grant_types":[]}"#,
+            r#"{"client_name":"a","redirect_uris":["https://a.test/cb"],"response_types":[]}"#,
+            r#"{"client_name":"a","redirect_uris":["https://a.test/cb"],"response_types":["token"]}"#,
+        ] {
+            let (status, body) = post_register(test_state(), payload).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"], "invalid_client_metadata");
+        }
+    }
+
+    #[tokio::test]
+    async fn dcr_rejects_oversized_metadata() {
+        let long_name = "a".repeat(MAX_CLIENT_NAME_LEN + 1);
         let (status, body) = post_register(
             test_state(),
-            r#"{"client_name":"a","redirect_uris":["https://a.test/cb"],"grant_types":["client_credentials"]}"#,
+            &format!(r#"{{"client_name":"{long_name}","redirect_uris":["https://a.test/cb"]}}"#),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_client_metadata");
+
+        let too_many_uris: Vec<String> = (0..=MAX_REDIRECT_URIS)
+            .map(|i| format!(r#""https://a.test/cb/{i}""#))
+            .collect();
+        let (status, body) = post_register(
+            test_state(),
+            &format!(r#"{{"redirect_uris":[{}]}}"#, too_many_uris.join(",")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_redirect_uri");
     }
 
-    #[test]
-    fn state_constructs_from_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory().unwrap();
-        let admin = scomp_admin_api::AdminState::new(store.clone(), None, dir.path().to_path_buf())
-            .unwrap();
-        let _ = OAuthState::new(
-            store,
-            "https://scomp.baudchon.net".to_owned(),
-            "https://scomp.baudchon.net/mcp".to_owned(),
-            &OAuthConfig::default(),
-            admin,
-        );
+    #[tokio::test]
+    async fn dcr_enforces_total_client_cap() {
+        let state = test_state();
+        for i in 0..MAX_OAUTH_CLIENTS {
+            state
+                .store
+                .oauth_client_insert(&OAuthClientInput {
+                    client_id: format!("c-{i}"),
+                    name: String::new(),
+                    redirect_uris: vec!["https://a.test/cb".to_owned()],
+                    token_endpoint_auth_method: "none".to_owned(),
+                })
+                .unwrap();
+        }
+        let (status, body) =
+            post_register(state, r#"{"redirect_uris":["https://a.test/cb"]}"#).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], "temporarily_unavailable");
     }
 }

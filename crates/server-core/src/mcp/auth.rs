@@ -53,7 +53,8 @@ pub(crate) async fn require_api_token(
 
 pub(crate) use crate::oauth::OAuthAuthInfo;
 
-use crate::util::{constant_time_eq, now_secs};
+use crate::util::now_secs;
+use scomp_storage::constant_time_eq;
 
 /// Middleware state for the dual static-Bearer/OAuth token check.
 #[derive(Clone)]
@@ -74,7 +75,7 @@ fn unauthorized_oauth(oauth: Option<&OAuthAuthInfo>, token_presented: bool) -> R
         oauth.issuer
     );
     if token_presented {
-        value.push_str(" error=\"invalid_token\"");
+        value.push_str(", error=\"invalid_token\"");
     }
     let mut response = Response::new(axum::body::Body::empty());
     *response.status_mut() = StatusCode::UNAUTHORIZED;
@@ -145,12 +146,13 @@ pub(crate) async fn require_internal_token(
 #[cfg(test)]
 mod tests {
     use crate::test_support::issue_oauth_pair;
-    use crate::util::{constant_time_eq, now_secs};
+    use crate::util::now_secs;
     use axum::Router;
     use axum::body::Body;
     use axum::http::{HeaderValue, Request};
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
+    use scomp_storage::constant_time_eq;
     use tower::ServiceExt;
 
     use super::*;
@@ -357,7 +359,7 @@ mod tests {
         assert_eq!(
             www_authenticate(&app, Some("Bearer wrong")).await?,
             Some(
-                "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\" error=\"invalid_token\""
+                "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\", error=\"invalid_token\""
                     .to_owned()
             )
         );

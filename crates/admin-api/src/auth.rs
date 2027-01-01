@@ -19,10 +19,10 @@ use crate::AdminState;
 use crate::routes::ApiError;
 
 /// Name of the admin session cookie: set on login, sent back on later requests.
-/// Shared by the admin API and the OAuth authorize endpoints.
-pub const SESSION_COOKIE_NAME: &str = "scomp_admin";
+const SESSION_COOKIE_NAME: &str = "scomp_admin";
 
-const SESSION_TTL: Duration = Duration::from_secs(28800);
+/// Lifetime of an admin session, shared with the OAuth authorize login.
+pub const SESSION_TTL: Duration = Duration::from_secs(28800);
 const SESSION_ID_BYTES: usize = 32;
 const COOKIE_ATTRIBUTES: &str = "HttpOnly; SameSite=Strict; Path=/";
 
@@ -33,18 +33,24 @@ pub(crate) struct LoginBody {
 
 /// Builds the `Set-Cookie` header value for a session cookie.
 ///
-/// The cookie carries the `HttpOnly; SameSite=Strict; Path=/` attributes and the
-/// given `Max-Age`; the admin login and the OAuth authorize login both reuse it.
-pub fn session_cookie_header(value: &str, max_age: Duration) -> Result<HeaderValue, AdminError> {
+/// The cookie carries the `HttpOnly; SameSite=Strict; Path=/` attributes,
+/// optional `Secure` when `secure` is true, and the given `Max-Age`.
+pub fn session_cookie_header(
+    value: &str,
+    max_age: Duration,
+    secure: bool,
+) -> Result<HeaderValue, AdminError> {
+    let secure_attr = if secure { "; Secure" } else { "" };
     let cookie = format!(
-        "{SESSION_COOKIE_NAME}={value}; {COOKIE_ATTRIBUTES}; Max-Age={}",
+        "{SESSION_COOKIE_NAME}={value}; {COOKIE_ATTRIBUTES}{secure_attr}; Max-Age={}",
         max_age.as_secs()
     );
     HeaderValue::from_str(&cookie).map_err(|error| AdminError::InvalidCookie(error.to_string()))
 }
 
 fn session_cookie(value: &str, max_age: Duration) -> Result<HeaderValue, ApiError> {
-    session_cookie_header(value, max_age).map_err(|_| ApiError::internal("invalid session cookie"))
+    session_cookie_header(value, max_age, false)
+        .map_err(|_| ApiError::internal("invalid session cookie"))
 }
 
 fn session_id(headers: &HeaderMap) -> Option<&str> {
@@ -82,7 +88,7 @@ impl AdminState {
     /// Verifies a password against the configured admin hash. Returns `Ok(None)`
     /// when no password hash is configured, `Ok(Some(false))` for invalid
     /// credentials or a malformed hash, and `Err` for a verification task
-    /// infrastructure failure (A3a #13, finding E).
+    /// infrastructure failure.
     pub async fn verify_password(
         &self,
         password: &str,
@@ -106,8 +112,11 @@ impl AdminState {
 ///
 /// Returns `Ok(false)` when the hash is malformed or the password does not
 /// match. A verification task infrastructure failure is returned as `Err` so
-/// callers can distinguish it from an authentication failure (finding E).
-pub async fn verify_password(hash: &str, password: &str) -> Result<bool, tokio::task::JoinError> {
+/// callers can distinguish it from an authentication failure.
+pub(crate) async fn verify_password(
+    hash: &str,
+    password: &str,
+) -> Result<bool, tokio::task::JoinError> {
     let hash = hash.to_owned();
     let password = password.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -220,13 +229,17 @@ mod tests {
     fn session_cookie_roundtrip_through_cookie_header() {
         let state = test_state("correct horse");
         let id = state.create_session().unwrap();
-        let set_cookie = session_cookie_header(&id, SESSION_TTL).unwrap();
+        let set_cookie = session_cookie_header(&id, SESSION_TTL, false).unwrap();
         let raw = set_cookie.to_str().unwrap();
         let expected_prefix = format!("{SESSION_COOKIE_NAME}={id}");
         assert!(raw.starts_with(expected_prefix.as_str()));
         assert!(raw.contains("HttpOnly; SameSite=Strict; Path=/"));
+        assert!(!raw.contains("; Secure"));
         let expected_max_age = format!("Max-Age={}", SESSION_TTL.as_secs());
         assert!(raw.contains(expected_max_age.as_str()));
+
+        let secure_cookie = session_cookie_header(&id, SESSION_TTL, true).unwrap();
+        assert!(secure_cookie.to_str().unwrap().contains("; Secure;"));
 
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, cookie_pair(&set_cookie));
@@ -247,7 +260,7 @@ mod tests {
         let state = test_state("correct horse");
         let clone = state.clone();
         let id = clone.create_session().unwrap();
-        let set_cookie = session_cookie_header(&id, SESSION_TTL).unwrap();
+        let set_cookie = session_cookie_header(&id, SESSION_TTL, false).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, cookie_pair(&set_cookie));
         // A session created through one clone validates through the other.

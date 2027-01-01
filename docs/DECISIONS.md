@@ -405,14 +405,17 @@ decision with Context / Decision / Consequences lines, in English.
   production caller although its documentation claimed issuance callers, and
   manual purging was not atomic with token issuance.
 - **Decision**: a shared private `purge_expired_tx` helper runs the two
-  DELETE statements (consumed/expired `oauth_codes`; revoked `oauth_tokens`
-  with `expires_at <= now`) inside the SAME Immediate transaction as token
+  DELETE statements (consumed/expired `oauth_codes`; `oauth_tokens` with
+  `expires_at <= now`) inside the SAME Immediate transaction as token
   issuance, code exchange and refresh rotation via `insert_token_pair_tx`;
   public `oauth_purge_expired` uses the same helper in its own transaction.
-  Errors propagate and roll back all work, preserving A2a atomicity.
+  Unexpired revoked tokens (`revoked_at IS NOT NULL AND expires_at > now`)
+  remain for refresh reuse detection, while naturally expired unrevoked
+  tokens are cleaned up to bound table growth. Errors propagate and roll
+  back all work, preserving A2a atomicity.
 - **Consequences**: purge and issuance/rotation commit or roll back together;
-  consumed/expired codes and revoked expired tokens are removed without
-  deleting live rows.
+  consumed/expired codes and expired tokens are removed without deleting live
+  rows or unexpired revoked rows.
 
 ## D24: Storage owns the canonical PKCE implementation (RE2 N1)
 
@@ -421,10 +424,9 @@ decision with Context / Decision / Consequences lines, in English.
   owner must be storage, and storage must never depend on server-core.
 - **Decision**: storage publicly owns and re-exports `valid_code_verifier`,
   `s256_challenge` and `verify_pkce_s256`, including constant-time comparison.
-  `server-core::oauth::pkce` preserves its existing public API as thin
-  delegates, adapting the verification argument order. There is no dependency
-  reversal; A2a transaction behavior and plain-method refusal are unchanged,
-  and server-core's direct `base64`/`sha2` edges are removed.
-- **Consequences**: one canonical RFC 7636 implementation serves both crates,
-  while existing callers and RFC vectors retain their behavior and no new
-  package or dependency direction is introduced.
+  The unused `server-core::oauth::pkce` shim is removed so callers depend on
+  `scomp_storage` directly (with no reversed argument order). There is no
+  dependency reversal; A2a transaction behavior and plain-method refusal are
+  unchanged, and server-core's direct `base64`/`sha2` edges are removed.
+- **Consequences**: one canonical RFC 7636 implementation serves the workspace
+  with zero duplicate shims or extra dependencies.

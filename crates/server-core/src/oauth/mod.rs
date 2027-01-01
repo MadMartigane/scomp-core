@@ -7,20 +7,29 @@
 
 pub mod authorize;
 pub mod metadata;
-pub mod pkce;
 pub mod register;
 pub mod token;
 pub(crate) mod util;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use scomp_admin_api::AdminState;
 use scomp_storage::Store;
+use tokio::sync::Semaphore;
 
 use crate::config::{OAuthConfig, PreregisteredClient};
+use util::RateLimiter;
+
+/// Maximum concurrent Argon2 password verifications on `/oauth/authorize/login`.
+const MAX_CONCURRENT_LOGINS: usize = 2;
+/// Fixed-window rate limit for `/oauth/authorize/login`.
+const LOGIN_RATE_LIMIT: usize = 20;
+/// Fixed-window rate limit for `/oauth/register`.
+const REGISTER_RATE_LIMIT: usize = 30;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Pending consent transaction between the authorize GET and the decision
 /// POST (10-minute TTL, see `authorize`).
@@ -45,14 +54,14 @@ pub(crate) struct OAuthAuthInfo {
 }
 
 /// The public OAuth surfaces: middleware auth info + the public router to
-/// merge unconditionally after route-scoped protection (A3a #9, finding #8).
+/// merge unconditionally after route-scoped protection.
 pub(crate) struct OAuthSurfaces {
     pub(crate) auth_info: OAuthAuthInfo,
     pub(crate) public_router: Router,
 }
 
-/// Shared authorization-server state, built once at startup. T5 wires it
-/// into `start_serve`; tests construct it directly.
+/// Shared authorization-server state, built once in `start_serve` (tests
+/// construct it directly).
 #[derive(Clone)]
 pub struct OAuthState {
     pub store: Store,
@@ -64,6 +73,9 @@ pub struct OAuthState {
     pub refresh_token_ttl_secs: u64,
     pub authorization_code_ttl_secs: u64,
     pub pending: Arc<Mutex<HashMap<String, PendingAuth>>>,
+    pub(crate) login_semaphore: Arc<Semaphore>,
+    pub(crate) login_limiter: RateLimiter,
+    pub(crate) register_limiter: RateLimiter,
 }
 
 impl OAuthState {
@@ -92,12 +104,15 @@ impl OAuthState {
             refresh_token_ttl_secs: config.refresh_token_ttl_secs,
             authorization_code_ttl_secs: config.authorization_code_ttl_secs,
             pending: Arc::new(Mutex::new(HashMap::new())),
+            login_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGINS)),
+            login_limiter: RateLimiter::new(LOGIN_RATE_LIMIT, RATE_LIMIT_WINDOW),
+            register_limiter: RateLimiter::new(REGISTER_RATE_LIMIT, RATE_LIMIT_WINDOW),
         }
     }
 
     /// Resolves the request `resource` (RFC 8707): omitted → configured
     /// default; provided → must equal the configured resource. Shared by
-    /// authorize.rs and token.rs so the semantics cannot diverge (A1 #2).
+    /// authorize.rs and token.rs so the semantics cannot diverge.
     pub(crate) fn resolve_resource(&self, provided: Option<&str>) -> Option<String> {
         match provided {
             None => Some(self.resource.clone()),

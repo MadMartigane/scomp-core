@@ -79,11 +79,11 @@ pub struct OAuthCodeInput {
     pub expires_at: i64,
 }
 
-/// A consumed authorization code row, returned once by
-/// [`Store::oauth_code_consume`] so the caller can bind the code to the token
-/// request (client, redirect URI, resource, PKCE challenge).
+/// A consumed authorization code row returned by the token exchange query
+/// (and test-only consume helper) so the caller can bind the code to the
+/// token request (client, redirect URI, resource, PKCE challenge).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuthCode {
+struct OAuthCode {
     pub client_id: String,
     pub redirect_uri: String,
     pub resource: String,
@@ -107,6 +107,19 @@ impl OAuthCode {
             created_at: row.get(7)?,
         })
     }
+}
+
+/// Parameters for exchanging an authorization code via
+/// [`Store::oauth_code_exchange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OAuthCodeExchange<'a> {
+    pub code_hash: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub resource: &'a str,
+    pub code_verifier: &'a str,
+    pub ttl: OAuthTokenTtl,
+    pub now: i64,
 }
 
 /// Bound context of a valid OAuth access token, returned by
@@ -200,15 +213,17 @@ fn revoke_family_tx(tx: &Transaction<'_>, family_id: &str) -> Result<usize, Stor
     )?)
 }
 
-/// Deletes consumed/expired authorization codes and long-expired revoked
-/// tokens inside `tx`, returning the number of deleted rows.
+/// Deletes consumed/expired authorization codes and expired tokens inside
+/// `tx`, returning the number of deleted rows. Unexpired revoked tokens
+/// (`revoked_at IS NOT NULL AND expires_at > now`) are retained for refresh
+/// reuse detection.
 fn purge_expired_tx(tx: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
     let codes = tx.execute(
         "DELETE FROM oauth_codes WHERE consumed_at IS NOT NULL OR expires_at <= ?1",
         params![now],
     )?;
     let tokens = tx.execute(
-        "DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND expires_at <= ?1",
+        "DELETE FROM oauth_tokens WHERE expires_at <= ?1",
         params![now],
     )?;
     Ok(codes + tokens)
@@ -230,7 +245,7 @@ pub fn s256_challenge(verifier: &str) -> String {
 }
 
 /// Constant-time comparison of two byte strings; lengths must be equal.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -297,6 +312,15 @@ impl Store {
         })
     }
 
+    /// Returns the total number of persisted DCR clients.
+    pub fn oauth_client_count(&self) -> Result<usize, StoreError> {
+        self.with_conn(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM oauth_clients", [], |row| row.get(0))?;
+            Ok(usize::try_from(count).unwrap_or(usize::MAX))
+        })
+    }
+
     /// Persists a newly issued authorization code. Only the `hash_secret`
     /// digest of `input.code` is stored.
     pub fn oauth_code_insert(&self, input: &OAuthCodeInput) -> Result<(), StoreError> {
@@ -324,10 +348,10 @@ impl Store {
 
     /// Atomically consumes a single-use authorization code: the row is marked
     /// `consumed_at` only when it is not consumed yet and not expired, so a
-    /// second consume returns `None`. Returns the consumed row on success.
-    /// The token endpoint exchanges codes via [`Store::oauth_code_exchange`],
-    /// which additionally verifies the client binding and PKCE S256.
-    pub fn oauth_code_consume(
+    /// second consume returns `None`. Test-only: production uses
+    /// [`Store::oauth_code_exchange`].
+    #[cfg(test)]
+    fn oauth_code_consume(
         &self,
         code_hash: &str,
         now: i64,
@@ -354,18 +378,9 @@ impl Store {
     /// fresh token pair inserted under a new `family_id`. Any check failure
     /// returns `Ok(None)` without burning the code; a replay after a
     /// successful exchange returns `Ok(None)`.
-    // The parameter list is fixed by the token-endpoint contract (review
-    // finding #5); keep every exchange parameter explicit.
-    #[allow(clippy::too_many_arguments)]
     pub fn oauth_code_exchange(
         &self,
-        code_hash: &str,
-        client_id: &str,
-        redirect_uri: &str,
-        resource: &str,
-        code_verifier: &str,
-        ttl: OAuthTokenTtl,
-        now: i64,
+        exchange: &OAuthCodeExchange<'_>,
     ) -> Result<Option<OAuthTokenPair>, StoreError> {
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -375,20 +390,20 @@ impl Store {
                         "SELECT {OAUTH_CODE_COLUMNS} FROM oauth_codes \
                          WHERE code_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2"
                     ),
-                    params![code_hash, now],
+                    params![exchange.code_hash, exchange.now],
                     OAuthCode::from_row,
                 )
                 .optional()?;
             let Some(code) = code else {
                 return Ok(None);
             };
-            if code.client_id != client_id
-                || code.redirect_uri != redirect_uri
-                || code.resource != resource
+            if code.client_id != exchange.client_id
+                || code.redirect_uri != exchange.redirect_uri
+                || code.resource != exchange.resource
                 || !verify_pkce_s256(
                     &code.code_challenge_method,
                     &code.code_challenge,
-                    code_verifier,
+                    exchange.code_verifier,
                 )
             {
                 return Ok(None);
@@ -396,7 +411,7 @@ impl Store {
             let consumed = tx.execute(
                 "UPDATE oauth_codes SET consumed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') \
                  WHERE code_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2",
-                params![code_hash, now],
+                params![exchange.code_hash, exchange.now],
             )?;
             if consumed != 1 {
                 return Ok(None);
@@ -408,8 +423,8 @@ impl Store {
                 &code.client_id,
                 &code.resource,
                 &code.scope,
-                ttl,
-                now,
+                exchange.ttl,
+                exchange.now,
             )?;
             tx.commit()?;
             Ok(Some(pair))
@@ -549,8 +564,9 @@ impl Store {
         })
     }
 
-    /// Deletes consumed/expired authorization codes and long-expired revoked
-    /// tokens in a single transaction; returns the number of deleted rows.
+    /// Deletes consumed/expired authorization codes and expired tokens in a
+    /// single transaction; returns the number of deleted rows. Unexpired
+    /// revoked tokens are kept for refresh reuse detection.
     /// Token issuance, code exchange and refresh rotation also purge inside
     /// their own transaction (via `insert_token_pair_tx`); any error before
     /// commit rolls back all work of that transaction.
@@ -932,13 +948,13 @@ mod tests {
     }
 
     #[test]
-    fn purge_expired_removes_consumed_codes_and_expired_revoked_tokens() -> TestResult {
+    fn purge_expired_removes_consumed_codes_and_expired_tokens() -> TestResult {
         let store = Store::open_in_memory()?;
-        // A revoked family whose tokens are already expired, plus a live family.
-        // Issued first so the automatic purge at issuance cannot delete the
-        // codes set up below (short_lived expires at NOW+10 > NOW and survives
-        // the purge at the live issuance).
-        let short_lived = store.oauth_token_issue(
+        // A revoked family whose tokens are already expired, an unrevoked
+        // family whose tokens are already expired, a revoked family whose
+        // tokens are still unexpired (must survive for reuse detection), and
+        // a live family.
+        let expired_revoked = store.oauth_token_issue(
             "client-1",
             RESOURCE,
             "mcp",
@@ -948,7 +964,19 @@ mod tests {
             },
             NOW,
         )?;
-        store.oauth_family_revoke(&short_lived.family_id)?;
+        store.oauth_family_revoke(&expired_revoked.family_id)?;
+        let expired_unrevoked = store.oauth_token_issue(
+            "client-1",
+            RESOURCE,
+            "mcp",
+            OAuthTokenTtl {
+                access_secs: 10,
+                refresh_secs: 10,
+            },
+            NOW,
+        )?;
+        let unexpired_revoked = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
+        store.oauth_family_revoke(&unexpired_revoked.family_id)?;
         let live = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
         // Consumed code, expired unconsumed code and a live code. Code inserts
         // do not purge, so these rows survive until the explicit purge below.
@@ -958,10 +986,10 @@ mod tests {
         store.oauth_code_insert(&code_input("code-live", NOW + 600))?;
 
         let purged = store.oauth_purge_expired(NOW + 100)?;
-        // consumed code + expired code + 2 revoked expired tokens.
-        assert_eq!(purged, 4);
+        // consumed code + expired code + 2 revoked expired tokens + 2 unrevoked expired tokens.
+        assert_eq!(purged, 6);
 
-        // Live rows survive the purge.
+        // Live rows and unexpired revoked rows survive the purge.
         assert!(
             store
                 .oauth_code_consume(&hash_secret("code-live"), NOW + 100)?
@@ -972,6 +1000,21 @@ mod tests {
                 .oauth_access_token_verify(&hash_secret(&live.access_token), RESOURCE, NOW + 100)?
                 .is_some()
         );
+        store.with_conn(|conn| {
+            let expired_unrevoked_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?1",
+                params![expired_unrevoked.family_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(expired_unrevoked_count, 0);
+            let unexpired_revoked_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM oauth_tokens WHERE family_id = ?1",
+                params![unexpired_revoked.family_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(unexpired_revoked_count, 2);
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -988,28 +1031,28 @@ mod tests {
         let wrong_verifier = "a".repeat(43);
         assert!(
             store
-                .oauth_code_exchange(
-                    &code_hash,
-                    "client-1",
-                    "https://client.example/cb",
-                    RESOURCE,
-                    &wrong_verifier,
-                    TTL,
-                    NOW,
-                )?
+                .oauth_code_exchange(&OAuthCodeExchange {
+                    code_hash: &code_hash,
+                    client_id: "client-1",
+                    redirect_uri: "https://client.example/cb",
+                    resource: RESOURCE,
+                    code_verifier: &wrong_verifier,
+                    ttl: TTL,
+                    now: NOW,
+                })?
                 .is_none()
         );
         // The correct exchange succeeds and returns the bound pair.
         let pair = store
-            .oauth_code_exchange(
-                &code_hash,
-                "client-1",
-                "https://client.example/cb",
-                RESOURCE,
-                VERIFIER,
-                TTL,
-                NOW,
-            )?
+            .oauth_code_exchange(&OAuthCodeExchange {
+                code_hash: &code_hash,
+                client_id: "client-1",
+                redirect_uri: "https://client.example/cb",
+                resource: RESOURCE,
+                code_verifier: VERIFIER,
+                ttl: TTL,
+                now: NOW,
+            })?
             .ok_or("expected exchanged token pair")?;
         assert_eq!(pair.client_id, "client-1");
         assert_eq!(pair.resource, RESOURCE);
@@ -1019,17 +1062,66 @@ mod tests {
         // Replay after a successful exchange is rejected.
         assert!(
             store
-                .oauth_code_exchange(
-                    &code_hash,
-                    "client-1",
-                    "https://client.example/cb",
-                    RESOURCE,
-                    VERIFIER,
-                    TTL,
-                    NOW,
-                )?
+                .oauth_code_exchange(&OAuthCodeExchange {
+                    code_hash: &code_hash,
+                    client_id: "client-1",
+                    redirect_uri: "https://client.example/cb",
+                    resource: RESOURCE,
+                    code_verifier: VERIFIER,
+                    ttl: TTL,
+                    now: NOW,
+                })?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn code_exchange_rejects_expired_and_plain_method() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.oauth_code_insert(&exchange_code_input("code-exp", NOW))?;
+        assert!(
+            store
+                .oauth_code_exchange(&OAuthCodeExchange {
+                    code_hash: &hash_secret("code-exp"),
+                    client_id: "client-1",
+                    redirect_uri: "https://client.example/cb",
+                    resource: RESOURCE,
+                    code_verifier: VERIFIER,
+                    ttl: TTL,
+                    now: NOW,
+                })?
+                .is_none()
+        );
+
+        let mut plain_input = exchange_code_input("code-plain-method", NOW + 600);
+        plain_input.code_challenge_method = "plain".to_owned();
+        plain_input.code_challenge = VERIFIER.to_owned();
+        store.oauth_code_insert(&plain_input)?;
+        let plain_hash = hash_secret("code-plain-method");
+        assert!(
+            store
+                .oauth_code_exchange(&OAuthCodeExchange {
+                    code_hash: &plain_hash,
+                    client_id: "client-1",
+                    redirect_uri: "https://client.example/cb",
+                    resource: RESOURCE,
+                    code_verifier: VERIFIER,
+                    ttl: TTL,
+                    now: NOW,
+                })?
+                .is_none()
+        );
+        // The rejected "plain" code was not burned.
+        store.with_conn(|conn| {
+            let consumed_at: Option<String> = conn.query_row(
+                "SELECT consumed_at FROM oauth_codes WHERE code_hash = ?1",
+                params![plain_hash],
+                |row| row.get(0),
+            )?;
+            assert!(consumed_at.is_none());
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1039,7 +1131,15 @@ mod tests {
         store.oauth_code_insert(&exchange_code_input("code-y", NOW + 600))?;
         let code_hash = hash_secret("code-y");
         let exchange = |client: &str, redirect: &str, resource: &str| {
-            store.oauth_code_exchange(&code_hash, client, redirect, resource, VERIFIER, TTL, NOW)
+            store.oauth_code_exchange(&OAuthCodeExchange {
+                code_hash: &code_hash,
+                client_id: client,
+                redirect_uri: redirect,
+                resource,
+                code_verifier: VERIFIER,
+                ttl: TTL,
+                now: NOW,
+            })
         };
         // Wrong client, redirect URI and resource are each rejected.
         assert!(exchange("other-client", "https://client.example/cb", RESOURCE)?.is_none());

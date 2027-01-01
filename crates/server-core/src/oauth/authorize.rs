@@ -5,34 +5,43 @@
 
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use scomp_admin_api::session_cookie_header;
+use scomp_admin_api::{SESSION_TTL, session_cookie_header};
 use scomp_storage::{OAuthCodeInput, random_hex};
 
-use super::{OAuthState, PendingAuth, util::parse_form};
+use super::util::{oauth_error_response, parse_form};
+use super::{OAuthState, PendingAuth};
 
 use crate::util::now_secs;
 
-/// Session cookie max age, matching admin-api's 8 h session TTL.
-const SESSION_MAX_AGE: Duration = Duration::from_secs(28_800);
 /// Pending consent transactions expire after 10 minutes.
 const PENDING_TTL: Duration = Duration::from_secs(600);
+/// Upper bound on concurrent pending consent transactions.
+const MAX_PENDING_AUTHS: usize = 1024;
+/// Body limit for `POST /oauth/authorize/login` (16 KiB).
+const LOGIN_BODY_LIMIT: usize = 16 * 1024;
+/// Maximum password length accepted by the login form.
+const MAX_PASSWORD_LEN: usize = 1024;
 /// Random bytes for a generated authorization code.
 const CODE_RANDOM_BYTES: usize = 32;
 /// Random bytes for a generated pending transaction id.
 const TXN_RANDOM_BYTES: usize = 16;
 
+const HTML_CSP: &str = "default-src 'none'; frame-ancestors 'none'; form-action 'self'";
+
 /// Authorization routes (public; the login form authenticates the owner).
 pub fn router() -> Router<OAuthState> {
     Router::new()
         .route("/oauth/authorize", get(authorize))
-        .route("/oauth/authorize/login", post(authorize_login))
+        .route(
+            "/oauth/authorize/login",
+            post(authorize_login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
+        )
         .route("/oauth/authorize/decision", post(authorize_decision))
 }
 
@@ -46,19 +55,36 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn error_response(status: StatusCode, code: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": code }))).into_response()
-}
-
 fn html_response(status: StatusCode, body: String) -> Response {
-    (status, Html(body)).into_response()
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(HTML_CSP),
+    );
+    (status, headers, Html(body)).into_response()
 }
 
 fn redirect_response(status: StatusCode, location: &str, cookie: Option<HeaderValue>) -> Response {
+    let Ok(value) = HeaderValue::from_str(location) else {
+        return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    };
     let mut headers = HeaderMap::new();
-    if let Ok(value) = HeaderValue::from_str(location) {
-        headers.insert(header::LOCATION, value);
-    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::LOCATION, value);
     if let Some(cookie) = cookie {
         headers.append(header::SET_COOKIE, cookie);
     }
@@ -67,7 +93,7 @@ fn redirect_response(status: StatusCode, location: &str, cookie: Option<HeaderVa
 
 /// Appends `state` (when present) and `iss` (RFC 9207, advertised in the AS
 /// metadata) to the authorization-response query — identical on approve and
-/// deny so the two shapes cannot diverge (A1 #1).
+/// deny so the two shapes cannot diverge.
 fn append_state_and_iss(
     query: &mut form_urlencoded::Serializer<String>,
     state: &OAuthState,
@@ -83,6 +109,18 @@ fn append_state_and_iss(
 fn response_redirect_uri(redirect_uri: &str, query: String) -> String {
     let separator = if redirect_uri.contains('?') { '&' } else { '?' };
     format!("{redirect_uri}{separator}{query}")
+}
+
+fn validate_scope(provided: Option<&str>) -> Option<&'static str> {
+    let Some(raw) = provided else {
+        return Some("mcp");
+    };
+    let mut tokens = raw.split_ascii_whitespace();
+    let first = tokens.next()?;
+    if first != "mcp" || tokens.any(|t| t != "mcp") {
+        return None;
+    }
+    Some("mcp")
 }
 
 struct RegisteredClient {
@@ -103,7 +141,17 @@ fn resolve_client(state: &OAuthState, client_id: &str) -> Result<RegisteredClien
             name: client.name,
             redirect_uris: client.redirect_uris,
         }),
-        _ => Err(error_response(StatusCode::BAD_REQUEST, "invalid_request")),
+        Ok(None) => Err(oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )),
+        Err(error) => {
+            tracing::error!(%error, "OAuth client lookup failed");
+            Err(oauth_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+            ))
+        }
     }
 }
 
@@ -136,36 +184,40 @@ fn consent_form(
 }
 
 async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri) -> Response {
-    let params = parse_form(uri.query().unwrap_or("").as_bytes());
+    let Ok(params) = parse_form(uri.query().unwrap_or("").as_bytes()) else {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let get = |key: &str| params.get(key).cloned();
 
     if get("response_type").as_deref() != Some("code") {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let Some(client_id) = get("client_id") else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let client = match resolve_client(&state, &client_id) {
         Ok(client) => client,
         Err(response) => return response,
     };
     let Some(redirect_uri) = get("redirect_uri") else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     if !client.redirect_uris.iter().any(|uri| uri == &redirect_uri) {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let Some(code_challenge) = get("code_challenge") else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    let Some(code_challenge) = get("code_challenge").filter(|c| !c.is_empty()) else {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     if get("code_challenge_method").as_deref() != Some("S256") {
         // `plain` and a missing method are refused.
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_target");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_target");
     };
-    let scope = get("scope").unwrap_or_else(|| "mcp".to_owned());
+    let Some(scope) = validate_scope(get("scope").as_deref()) else {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_scope");
+    };
     let auth_state = get("state");
 
     if !state.admin.is_authenticated(&headers) {
@@ -175,17 +227,17 @@ async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri
 
     let txn_id = match random_hex(TXN_RANDOM_BYTES) {
         Ok(id) => id,
-        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
     // Build the consent HTML from the exact redirect_uri that is validated
-    // and bound into the pending transaction (A2b #3).
-    let consent_html = consent_form(&txn_id, &client.name, &redirect_uri, &resource, &scope);
+    // and bound into the pending transaction.
+    let consent_html = consent_form(&txn_id, &client.name, &redirect_uri, &resource, scope);
     let pending = PendingAuth {
         client_id,
         client_name: client.name.clone(),
         redirect_uri,
         resource: resource.clone(),
-        scope: scope.clone(),
+        scope: scope.to_owned(),
         code_challenge,
         state: auth_state,
         created: Instant::now(),
@@ -193,18 +245,45 @@ async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri
     {
         let mut map = match state.pending.lock() {
             Ok(map) => map,
-            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Err(_) => {
+                return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+            }
         };
+        map.retain(|_, entry| entry.created.elapsed() <= PENDING_TTL);
+        if map.len() >= MAX_PENDING_AUTHS {
+            return oauth_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+            );
+        }
         map.insert(txn_id.clone(), pending);
     }
     html_response(StatusCode::OK, consent_html)
 }
 
 async fn authorize_login(State(state): State<OAuthState>, body: Bytes) -> Response {
-    let params = parse_form(&body);
+    if !state.login_limiter.allow() {
+        return oauth_error_response(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
+    }
+    let Ok(params) = parse_form(&body) else {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let return_to = params.get("return_to").cloned().unwrap_or_default();
+    if return_to.bytes().any(|b| b.is_ascii_control()) {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
     let password = params.get("password").cloned().unwrap_or_default();
+    if password.len() > MAX_PASSWORD_LEN {
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            login_form(&return_to, Some("invalid password")),
+        );
+    }
 
+    let _permit = match state.login_semaphore.acquire().await {
+        Ok(permit) => permit,
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    };
     match state.admin.verify_password(&password).await {
         Ok(None) => {
             return html_response(
@@ -221,16 +300,20 @@ async fn authorize_login(State(state): State<OAuthState>, body: Bytes) -> Respon
         Ok(Some(true)) => {}
         Err(error) => {
             tracing::error!(%error, "password verification task failed");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+            return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
         }
     }
     let session_id = match state.admin.create_session() {
         Ok(id) => id,
-        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
-    let cookie = match session_cookie_header(&session_id, SESSION_MAX_AGE) {
+    let issuer_is_https = state
+        .issuer
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+    let cookie = match session_cookie_header(&session_id, SESSION_TTL, issuer_is_https) {
         Ok(cookie) => cookie,
-        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
     redirect_response(
         StatusCode::SEE_OTHER,
@@ -245,24 +328,28 @@ async fn authorize_decision(
     body: Bytes,
 ) -> Response {
     if !state.admin.is_authenticated(&headers) {
-        return error_response(StatusCode::UNAUTHORIZED, "access_denied");
+        return oauth_error_response(StatusCode::UNAUTHORIZED, "access_denied");
     }
-    let params = parse_form(&body);
+    let Ok(params) = parse_form(&body) else {
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let decision = params.get("decision").map(|value| value.as_str());
     if decision != Some("approve") && decision != Some("deny") {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let Some(txn_id) = params.get("txn_id") else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+        return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let pending = {
         let mut map = match state.pending.lock() {
             Ok(map) => map,
-            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Err(_) => {
+                return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+            }
         };
         match map.remove(txn_id) {
             Some(pending) if pending.created.elapsed() <= PENDING_TTL => pending,
-            _ => return error_response(StatusCode::BAD_REQUEST, "invalid_request"),
+            _ => return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request"),
         }
     };
     if decision == Some("deny") {
@@ -278,7 +365,7 @@ async fn authorize_decision(
     // Approve: issue the authorization code (stored hashed, single-use).
     let code = match random_hex(CODE_RANDOM_BYTES) {
         Ok(code) => code,
-        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
     let input = OAuthCodeInput {
         code: code.clone(),
@@ -291,7 +378,7 @@ async fn authorize_decision(
         expires_at: now_secs() + state.authorization_code_ttl_secs as i64,
     };
     if state.store.oauth_code_insert(&input).is_err() {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     }
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair("code", &code);
@@ -309,12 +396,12 @@ mod tests {
     use crate::util::now_secs;
     use axum::body::Body;
     use axum::http::Request;
-    use scomp_storage::Store;
-    use scomp_storage::hash_secret;
+    use scomp_storage::{OAuthCodeExchange, OAuthTokenTtl, hash_secret, s256_challenge};
     use tower::ServiceExt;
 
     use crate::oauth::{test_state, test_state_with_password};
 
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const QUERY: &str = "response_type=code&client_id=client-1&redirect_uri=https%3A%2F%2Fa.test%2Fcb&code_challenge=abc&code_challenge_method=S256&state=xyz";
 
     fn register_client(state: &OAuthState) {
@@ -462,6 +549,17 @@ mod tests {
         register_client(&state);
         let response = get_authorize(state, QUERY, None).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            HTML_CSP
+        );
         let body = body_text(response).await;
         assert!(body.contains("action=\"/oauth/authorize/login\""));
     }
@@ -534,7 +632,9 @@ mod tests {
         let state = test_state_with_password(Some("secret"));
         register_client(&state);
         let cookie = login_cookie(state.clone(), "secret").await;
-        let response = get_authorize(state.clone(), QUERY, Some(&cookie)).await;
+        let challenge = s256_challenge(VERIFIER);
+        let query = QUERY.replace("code_challenge=abc", &format!("code_challenge={challenge}"));
+        let response = get_authorize(state.clone(), &query, Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let txn_id = {
             let map = state.pending.lock().unwrap();
@@ -548,12 +648,14 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
         let location = response.headers()[header::LOCATION].to_str().unwrap();
         assert!(location.starts_with("https://a.test/cb?"));
         assert!(location.contains("code="));
         assert!(location.contains("state=xyz"));
         assert!(location.contains("iss=http%3A%2F%2F127.0.0.1%3A8787"));
-        // The code row is persisted hashed and single-use.
+        // The code row is persisted hashed and single-use, bound to client/redirect/resource/PKCE.
         let code = location
             .split("code=")
             .nth(1)
@@ -561,13 +663,41 @@ mod tests {
             .split('&')
             .next()
             .unwrap();
-        let consumed = state
+        let code_hash = hash_secret(code);
+        let ttl = OAuthTokenTtl {
+            access_secs: 3600,
+            refresh_secs: 86_400,
+        };
+        let now = now_secs();
+        let pair = state
             .store
-            .oauth_code_consume(&hash_secret(code), now_secs())
+            .oauth_code_exchange(&OAuthCodeExchange {
+                code_hash: &code_hash,
+                client_id: "client-1",
+                redirect_uri: "https://a.test/cb",
+                resource: &state.resource,
+                code_verifier: VERIFIER,
+                ttl,
+                now,
+            })
             .unwrap()
             .unwrap();
-        assert_eq!(consumed.client_id, "client-1");
-        assert_eq!(consumed.redirect_uri, "https://a.test/cb");
+        assert_eq!(pair.client_id, "client-1");
+        assert!(
+            state
+                .store
+                .oauth_code_exchange(&OAuthCodeExchange {
+                    code_hash: &code_hash,
+                    client_id: "client-1",
+                    redirect_uri: "https://a.test/cb",
+                    resource: &state.resource,
+                    code_verifier: VERIFIER,
+                    ttl,
+                    now,
+                })
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -672,9 +802,143 @@ mod tests {
         assert_eq!(html_escape("<b>\"&'"), "&lt;b&gt;&quot;&amp;&#39;");
     }
 
-    #[test]
-    fn store_handle_is_usable() {
-        let _ = Store::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn empty_code_challenge_is_400() {
+        let state = test_state();
+        register_client(&state);
+        let response = get_authorize(
+            state,
+            &QUERY.replace("code_challenge=abc", "code_challenge="),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn scope_validation_accepts_mcp_and_rejects_others() {
+        let state = test_state();
+        register_client(&state);
+        let ok = get_authorize(state.clone(), &format!("{QUERY}&scope=mcp"), None).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        for scope in ["", "admin", "mcp%20other"] {
+            let response =
+                get_authorize(state.clone(), &format!("{QUERY}&scope={scope}"), None).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = body_text(response).await;
+            assert!(body.contains("invalid_scope"));
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_query_param_is_400() {
+        let state = test_state();
+        register_client(&state);
+        let response = get_authorize(state, &format!("{QUERY}&client_id=other"), None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn login_without_configured_password_is_401() {
+        let state = test_state_with_password(None);
+        let response = post_form(
+            state,
+            "/oauth/authorize/login",
+            &format!("return_to={QUERY}&password=anything"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_rejects_control_chars_in_return_to() {
+        let state = test_state_with_password(Some("secret"));
+        let response = post_form(
+            state,
+            "/oauth/authorize/login",
+            "return_to=a%0d%0ab&password=secret",
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn decision_rejects_unauthenticated_unknown_replayed_and_expired_txn() {
+        let state = test_state_with_password(Some("secret"));
+        register_client(&state);
+
+        // (1) Unauthenticated decision -> 401 access_denied
+        let response = post_form(
+            state.clone(),
+            "/oauth/authorize/decision",
+            "txn_id=x&decision=approve",
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(body_text(response).await.contains("access_denied"));
+
+        let cookie = login_cookie(state.clone(), "secret").await;
+
+        // (2) Unknown txn_id -> 400 invalid_request
+        let response = post_form(
+            state.clone(),
+            "/oauth/authorize/decision",
+            "txn_id=missing&decision=approve",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(response).await.contains("invalid_request"));
+
+        // (3) Replayed txn_id -> 400 invalid_request
+        let response = get_authorize(state.clone(), QUERY, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let txn_id = state.pending.lock().unwrap().keys().next().unwrap().clone();
+        let first = post_form(
+            state.clone(),
+            "/oauth/authorize/decision",
+            &format!("txn_id={txn_id}&decision=deny"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::FOUND);
+        let replay = post_form(
+            state.clone(),
+            "/oauth/authorize/decision",
+            &format!("txn_id={txn_id}&decision=approve"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(replay).await.contains("invalid_request"));
+
+        // (4) Expired txn_id -> 400 invalid_request
+        state.pending.lock().unwrap().insert(
+            "expired-txn".to_owned(),
+            PendingAuth {
+                client_id: "client-1".to_owned(),
+                client_name: "Test client".to_owned(),
+                redirect_uri: "https://a.test/cb".to_owned(),
+                resource: state.resource.clone(),
+                scope: "mcp".to_owned(),
+                code_challenge: "abc".to_owned(),
+                state: None,
+                created: Instant::now() - PENDING_TTL - Duration::from_secs(1),
+            },
+        );
+        let expired = post_form(
+            state,
+            "/oauth/authorize/decision",
+            "txn_id=expired-txn&decision=approve",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(expired).await.contains("invalid_request"));
     }
 
     #[tokio::test]

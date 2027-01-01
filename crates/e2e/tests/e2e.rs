@@ -208,12 +208,7 @@ async fn http_oauth_full_flow() {
         // D17: issuer derived from the bound loopback address.
         let issuer = format!("http://{}", running.mcp_addr);
         let verifier = scomp_storage::random_hex(32).unwrap();
-        let challenge = {
-            use base64::Engine as _;
-            use sha2::Digest;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(sha2::Sha256::digest(verifier.as_bytes()))
-        };
+        let challenge = scomp_storage::s256_challenge(&verifier);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -241,7 +236,7 @@ async fn http_oauth_full_flow() {
             .unwrap();
         assert_eq!(response.status(), 401);
         let expected = format!(
-            "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\" error=\"invalid_token\""
+            "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\", error=\"invalid_token\""
         );
         assert_eq!(
             response.headers()[reqwest::header::WWW_AUTHENTICATE]

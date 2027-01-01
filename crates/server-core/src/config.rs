@@ -277,50 +277,94 @@ fn host_is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(ip_is_loopback)
 }
 
-/// Splits an absolute URL into its scheme and host. Returns `None` when the
-/// value is not an absolute `scheme://host` URL.
-fn split_absolute_url(value: &str) -> Option<(&str, &str)> {
+/// Role of an OAuth URL for role-specific validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthUrlKind {
+    Issuer,
+    Resource,
+    RedirectUri,
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Splits an absolute URL into `(scheme, authority, host)`. Rejects ASCII
+/// control/whitespace chars, backslashes, `@` userinfo, malformed IPv6
+/// literals, trailing junk after `]`, and invalid ports.
+fn split_absolute_url(value: &str) -> Option<(&str, &str, &str)> {
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return None;
+    }
     let (scheme, rest) = value.split_once("://")?;
     if scheme.is_empty() {
         return None;
     }
-    let authority_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let end = bracketed.find(']')?;
-        &bracketed[..end]
+        let (addr, after) = bracketed.split_once(']')?;
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if !valid_port(port) {
+                return None;
+            }
+        }
+        addr
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || !valid_port(port) {
+            return None;
+        }
+        host
     } else {
-        let end = authority.find(':').unwrap_or(authority.len());
-        &authority[..end]
+        authority
     };
     if host.is_empty() {
         return None;
     }
-    Some((scheme, host))
+    Some((scheme, authority, host))
 }
 
 /// Splits an absolute HTTP(S) URL into its origin (`scheme://authority`)
 /// and host. Returns `None` for missing or malformed authority/host.
 pub(crate) fn url_origin_and_host(value: &str) -> Option<(String, String)> {
-    let (scheme, host) = split_absolute_url(value)?;
-    let authority = value
-        .split_once("://")?
-        .1
-        .split(&['/', '?', '#'][..])
-        .next()?;
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let (scheme, authority, host) = split_absolute_url(value)?;
     Some((format!("{scheme}://{authority}"), host.to_owned()))
 }
 
-/// Validates an OAuth URL (issuer or redirect URI): an absolute URL with
-/// scheme `https`, or `http` restricted to loopback hosts.
-pub(crate) fn validate_oauth_url(value: &str, name: &str) -> Result<(), ConfigError> {
-    let Some((scheme, host)) = split_absolute_url(value) else {
+/// Validates an OAuth URL (issuer, resource, or redirect URI): an absolute URL
+/// with scheme `https`, or `http` restricted to loopback hosts, enforcing
+/// role-specific fragment/query/trailing-slash constraints.
+pub(crate) fn validate_oauth_url(
+    value: &str,
+    name: &str,
+    kind: OAuthUrlKind,
+) -> Result<(), ConfigError> {
+    let Some((scheme, _authority, host)) = split_absolute_url(value) else {
         return Err(invalid(name, "must be an absolute URL"));
     };
+    if value.contains('#') {
+        return Err(invalid(name, "must not contain a fragment"));
+    }
+    if kind == OAuthUrlKind::Issuer {
+        if value.contains('?') {
+            return Err(invalid(name, "must not contain a query string"));
+        }
+        if value.ends_with('/') {
+            return Err(invalid(name, "must not have a trailing slash"));
+        }
+    }
     if scheme.eq_ignore_ascii_case("https") {
         return Ok(());
     }
@@ -434,10 +478,10 @@ fn parse_raw(
         .or(raw.oauth.resource)
         .filter(|resource| !resource.is_empty());
     if let Some(issuer) = &oauth_issuer {
-        validate_oauth_url(issuer, "oauth.issuer")?;
+        validate_oauth_url(issuer, "oauth.issuer", OAuthUrlKind::Issuer)?;
     }
     if let Some(resource) = &oauth_resource {
-        validate_oauth_url(resource, "oauth.resource")?;
+        validate_oauth_url(resource, "oauth.resource", OAuthUrlKind::Resource)?;
     }
     let access_token_ttl_secs = raw
         .oauth
@@ -503,7 +547,11 @@ fn parse_raw(
             return Err(invalid("oauth.clients.redirect_uris", "must not be empty"));
         }
         for uri in &client.redirect_uris {
-            validate_oauth_url(uri, "oauth.clients.redirect_uris")?;
+            validate_oauth_url(
+                uri,
+                "oauth.clients.redirect_uris",
+                OAuthUrlKind::RedirectUri,
+            )?;
         }
         clients.push(PreregisteredClient {
             client_id: client.client_id,
@@ -1298,5 +1346,53 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
         );
         assert_eq!(url_origin_and_host("not-a-url"), None);
         assert_eq!(url_origin_and_host("https://"), None);
+        assert_eq!(url_origin_and_host("http://evil.com\\@127.0.0.1/"), None);
+        assert_eq!(url_origin_and_host("http://user:pass@127.0.0.1/"), None);
+        assert_eq!(url_origin_and_host("http://127.0.0.1:99999/"), None);
+        assert_eq!(url_origin_and_host("http://127.0.0.1:0/"), None);
+        assert_eq!(url_origin_and_host("http://[::1]junk/"), None);
+        assert_eq!(url_origin_and_host("http://[not-ipv6]:8787/"), None);
+        assert_eq!(url_origin_and_host("http://127.0.0.1\n/"), None);
+    }
+
+    #[test]
+    fn validate_oauth_url_enforces_role_rules() {
+        assert!(
+            validate_oauth_url("https://scomp.example", "issuer", OAuthUrlKind::Issuer).is_ok()
+        );
+        assert!(
+            validate_oauth_url("https://scomp.example/", "issuer", OAuthUrlKind::Issuer).is_err()
+        );
+        assert!(
+            validate_oauth_url("https://scomp.example?a=1", "issuer", OAuthUrlKind::Issuer)
+                .is_err()
+        );
+        assert!(
+            validate_oauth_url("https://scomp.example#f", "issuer", OAuthUrlKind::Issuer).is_err()
+        );
+        assert!(
+            validate_oauth_url(
+                "https://scomp.example/mcp#f",
+                "resource",
+                OAuthUrlKind::Resource
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oauth_url(
+                "https://client.example/cb?next=1",
+                "redirect_uri",
+                OAuthUrlKind::RedirectUri
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_oauth_url(
+                "https://client.example/cb#f",
+                "redirect_uri",
+                OAuthUrlKind::RedirectUri
+            )
+            .is_err()
+        );
     }
 }

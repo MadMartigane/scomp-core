@@ -53,7 +53,7 @@ async fn history_route_accepts_oauth_token() {
         .unwrap();
     assert_eq!(
         header,
-        "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\" error=\"invalid_token\""
+        "Bearer resource_metadata=\"http://127.0.0.1:8787/.well-known/oauth-protected-resource\", error=\"invalid_token\""
     );
 }
 
@@ -105,26 +105,6 @@ async fn oauth_enabled_accepts_static_and_oauth_tokens() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-
-    // The OAuth access token is also accepted on history routes.
-    let harness: Arc<dyn Harness> = Arc::new(StubHarness(StubLoadResult::ReplayTooLarge));
-    let history_app = history_router(
-        HistoryState::new(store.clone(), Arc::from("fake"), harness),
-        HttpSecurity::new(vec!["localhost".to_owned()], Vec::new()),
-    )
-    .layer(middleware::from_fn_with_state(
-        McpAuthState {
-            store: store.clone(),
-            oauth: Some(oauth::OAuthAuthInfo {
-                issuer: OAUTH_ISSUER.to_owned(),
-                resource: OAUTH_RESOURCE.to_owned(),
-            }),
-        },
-        require_mcp_auth,
-    ));
-    let auth = format!("Bearer {}", pair.access_token);
-    let response = send_history_get(&history_app, "conv-1", Some(&auth)).await;
-    assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
