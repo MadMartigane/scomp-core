@@ -423,6 +423,9 @@ fn parse_raw(
     if let Some(issuer) = &oauth_issuer {
         validate_oauth_url(issuer, "oauth.issuer")?;
     }
+    if let Some(resource) = &oauth_resource {
+        validate_oauth_url(resource, "oauth.resource")?;
+    }
     let access_token_ttl_secs = raw
         .oauth
         .access_token_ttl_secs
@@ -1239,6 +1242,27 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
             result,
             Err(ConfigError::Invalid { ref name, .. }) if name == "SCOMP_OAUTH_ENABLED"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_resource_validation() -> TestResult {
+        for resource in ["mcp", "http://example.com/mcp", "ftp://example.com"] {
+            let result = parse_with(&format!("[oauth]\nresource = \"{resource}\"\n"), &no_env);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { ref name, .. }) if name == "oauth.resource"),
+                "resource {resource} must be rejected"
+            );
+        }
+        for resource in [
+            "https://scomp.baudchon.net/mcp",
+            "http://127.0.0.1:8787/mcp",
+        ] {
+            let config = parse_with(&format!("[oauth]\nresource = \"{resource}\"\n"), &no_env)?;
+            assert_eq!(config.oauth.resource.as_deref(), Some(resource));
+        }
+        let config = parse_with("", &no_env)?;
+        assert_eq!(config.oauth.resource, None);
         Ok(())
     }
 }

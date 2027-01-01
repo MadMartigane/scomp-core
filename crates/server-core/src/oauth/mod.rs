@@ -79,6 +79,17 @@ impl OAuthState {
             pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+
+    /// Resolves the request `resource` (RFC 8707): omitted → configured
+    /// default; provided → must equal the configured resource. Shared by
+    /// authorize.rs and token.rs so the semantics cannot diverge (A1 #2).
+    pub(crate) fn resolve_resource(&self, provided: Option<&str>) -> Option<String> {
+        match provided {
+            None => Some(self.resource.clone()),
+            Some(resource) if resource == self.resource => Some(resource.to_owned()),
+            Some(_) => None,
+        }
+    }
 }
 
 /// OAuth endpoints router. Merge after the auth layer so the endpoints

@@ -71,25 +71,17 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
     let now = now_secs();
     match get("grant_type").as_deref() {
         Some("authorization_code") => {
-            let (
-                Some(client_id),
-                Some(code),
-                Some(redirect_uri),
-                Some(code_verifier),
-                Some(resource),
-            ) = (
+            let (Some(client_id), Some(code), Some(redirect_uri), Some(code_verifier)) = (
                 get("client_id"),
                 get("code"),
                 get("redirect_uri"),
                 get("code_verifier"),
-                get("resource"),
-            )
-            else {
+            ) else {
                 return error(StatusCode::BAD_REQUEST, "invalid_request");
             };
-            if resource != state.resource {
+            let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
                 return error(StatusCode::BAD_REQUEST, "invalid_target");
-            }
+            };
             // Atomic single-use consume of the hashed code.
             let consumed = match state.store.oauth_code_consume(&hash_secret(&code), now) {
                 Ok(Some(consumed)) => consumed,
@@ -120,14 +112,13 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
             }
         }
         Some("refresh_token") => {
-            let (Some(client_id), Some(refresh_token), Some(resource)) =
-                (get("client_id"), get("refresh_token"), get("resource"))
+            let (Some(client_id), Some(refresh_token)) = (get("client_id"), get("refresh_token"))
             else {
                 return error(StatusCode::BAD_REQUEST, "invalid_request");
             };
-            if resource != state.resource {
+            let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
                 return error(StatusCode::BAD_REQUEST, "invalid_target");
-            }
+            };
             // Rotation with family reuse detection inside one transaction.
             match state.store.oauth_refresh_token_rotate(
                 &hash_secret(&refresh_token),
@@ -307,5 +298,26 @@ mod tests {
         let (status, body) = post_token(state, &refresh_body(&new_refresh)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_grant");
+    }
+
+    #[tokio::test]
+    async fn token_resource_optional_defaults_to_configured() {
+        let state = test_state();
+        // resource omitted → defaults to the configured resource
+        let code = issue_code(&state);
+        let body = format!(
+            "grant_type=authorization_code&client_id=client-1&code={code}&redirect_uri=https%3A%2F%2Fa.test%2Fcb&code_verifier={VERIFIER}"
+        );
+        let (status, _) = post_token(state.clone(), &body).await;
+        assert_eq!(status, StatusCode::OK);
+        // provided but wrong resource → 400 invalid_target
+        let code = issue_code(&state);
+        let (status, body) = post_token(
+            state,
+            &exchange_body(&code, VERIFIER, "http://other.test/mcp"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_target");
     }
 }

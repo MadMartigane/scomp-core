@@ -343,3 +343,17 @@ decision with Context / Decision / Consequences lines, in English.
   to already-locked crates (`base64`, `sha2`, `form_urlencoded`).
 - **Consequences**: no new `[[package]]` entries in Cargo.lock; discovery and
   DCR are reachable without a Bearer token.
+
+## D20: OAuth contract amendments (resource optional at token endpoint; iss on deny)
+
+- **Context**: Review findings #1/#2 (lot A1): the deny authorization response
+  lacked `iss` although the AS metadata advertises
+  `authorization_response_iss_parameter_supported = true` (RFC 9207), and
+  `resource` was required at the token endpoint but optional at authorize.
+- **Decision**: amends D14/D15 — `iss` (and `state`) are appended on BOTH
+  approve and deny authorization responses via one shared helper; `resource`
+  is optional at the token endpoint too, defaulting to the configured
+  resource, with provided values required to equal it (shared
+  `OAuthState::resolve_resource`).
+- **Consequences**: consistent RFC 9207 error responses; MCP clients that
+  omit `resource` now receive tokens bound to the configured resource.

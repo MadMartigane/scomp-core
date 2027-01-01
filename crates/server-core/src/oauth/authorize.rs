@@ -78,6 +78,20 @@ fn redirect_response(status: StatusCode, location: &str, cookie: Option<HeaderVa
     (status, headers).into_response()
 }
 
+/// Appends `state` (when present) and `iss` (RFC 9207, advertised in the AS
+/// metadata) to the authorization-response query — identical on approve and
+/// deny so the two shapes cannot diverge (A1 #1).
+fn append_state_and_iss(
+    query: &mut form_urlencoded::Serializer<String>,
+    state: &OAuthState,
+    auth_state: &Option<String>,
+) {
+    if let Some(auth_state) = auth_state {
+        query.append_pair("state", auth_state);
+    }
+    query.append_pair("iss", &state.issuer);
+}
+
 struct RegisteredClient {
     name: String,
     redirect_uris: Vec<String>,
@@ -148,10 +162,9 @@ async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri
         // `plain` and a missing method are refused.
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let resource = get("resource").unwrap_or_else(|| state.resource.clone());
-    if resource != state.resource {
+    let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_target");
-    }
+    };
     let scope = get("scope").unwrap_or_else(|| "mcp".to_owned());
     let auth_state = get("state");
 
@@ -248,9 +261,7 @@ async fn authorize_decision(
     {
         let mut query = form_urlencoded::Serializer::new(String::new());
         query.append_pair("error", "access_denied");
-        if let Some(auth_state) = &pending.state {
-            query.append_pair("state", auth_state);
-        }
+        append_state_and_iss(&mut query, &state, &pending.state);
         return redirect_response(
             StatusCode::FOUND,
             &format!("{}?{}", pending.redirect_uri, query.finish()),
@@ -277,10 +288,7 @@ async fn authorize_decision(
     }
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair("code", &code);
-    if let Some(auth_state) = &pending.state {
-        query.append_pair("state", auth_state);
-    }
-    query.append_pair("iss", &state.issuer);
+    append_state_and_iss(&mut query, &state, &pending.state);
     redirect_response(
         StatusCode::FOUND,
         &format!("{}?{}", pending.redirect_uri, query.finish()),
@@ -502,6 +510,7 @@ mod tests {
         let location = response.headers()[header::LOCATION].to_str().unwrap();
         assert!(location.contains("error=access_denied"));
         assert!(location.contains("state=xyz"));
+        assert!(location.contains("iss="));
     }
 
     #[test]
