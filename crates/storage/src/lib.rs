@@ -3,6 +3,7 @@
 
 mod conversations;
 mod memory;
+mod oauth;
 mod router_config;
 mod task_types;
 mod tokens;
@@ -16,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 pub use conversations::Conversation;
 pub use memory::MemoryEntry;
+pub use oauth::{
+    AccessTokenInfo, OAuthClient, OAuthClientInput, OAuthCode, OAuthCodeInput, OAuthTokenPair,
+};
 pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,
     ExecutionMode, HarnessCapabilities, HarnessEnvEntry, HarnessEnvUpdate, HarnessHealthCheck,
@@ -61,6 +65,7 @@ const MIGRATIONS: &[Migration] = &[
     )),
     Migration::Sql(include_str!("../migrations/0008_seed_vibe_harness.sql")),
     Migration::Sql(include_str!("../migrations/0009_task_types.sql")),
+    Migration::Sql(include_str!("../migrations/0010_oauth.sql")),
 ];
 
 /// Errors raised by the storage layer.
@@ -256,6 +261,10 @@ mod tests {
             "0009_task_types.sql",
             "6b1bad5cbcf4878d66ab966323fb70db67cfa3694ecb66af494ceac095aab315",
         ),
+        (
+            "0010_oauth.sql",
+            "c303b2e9fa9ed60242cec93d523ce1853fcff129bfe74ece7d1cc24b81abb686",
+        ),
     ];
 
     fn sql_migration(index: usize) -> Result<&'static str, Box<dyn std::error::Error>> {
@@ -295,7 +304,7 @@ mod tests {
 
     #[test]
     fn migration_sets_schema_version() -> TestResult {
-        assert_eq!(Store::open_in_memory()?.schema_version()?, 9);
+        assert_eq!(Store::open_in_memory()?.schema_version()?, 10);
         Ok(())
     }
 
@@ -304,7 +313,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nested").join("scomp.db");
         Store::open(&path)?;
-        assert_eq!(Store::open(&path)?.schema_version()?, 9);
+        assert_eq!(Store::open(&path)?.schema_version()?, 10);
         Ok(())
     }
 
@@ -349,7 +358,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 9);
+        assert_eq!(store.schema_version()?, 10);
 
         let migrated = store
             .router_rule_get("legacy-rule")?
@@ -422,6 +431,15 @@ mod tests {
         Ok(conn)
     }
 
+    /// Builds a v9 database by applying migrations 0..=8 and setting
+    /// `user_version = 9`, so that `Store::open` applies only migration 0010.
+    fn create_v9_database(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+        let conn = create_v8_database(path)?;
+        conn.execute_batch(sql_migration(8)?)?;
+        conn.pragma_update(None, "user_version", 9_u32)?;
+        Ok(conn)
+    }
+
     fn insert_v3_harness(
         conn: &Connection,
         name: &str,
@@ -474,7 +492,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 9);
+        assert_eq!(store.schema_version()?, 10);
         assert_eq!(
             store.router_config_get()?.default_harness.as_deref(),
             Some("omp")
@@ -558,7 +576,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 9);
+        assert_eq!(store.schema_version()?, 10);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model, None);
         Ok(())
@@ -579,7 +597,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 9);
+        assert_eq!(store.schema_version()?, 10);
         let agy = store.harness_get("agy")?.ok_or("expected agy")?;
         assert_eq!(agy.model.as_deref(), Some("gemini-4-neon-medium"));
         Ok(())
@@ -617,7 +635,7 @@ mod tests {
         }
 
         let store = Store::open(&path)?;
-        assert_eq!(store.schema_version()?, 9);
+        assert_eq!(store.schema_version()?, 10);
 
         let sys_rule = store
             .router_rule_get("legacy-sys")?
@@ -702,7 +720,7 @@ mod tests {
 
         drop(store);
         let reopened = Store::open(&path)?;
-        assert_eq!(reopened.schema_version()?, 9);
+        assert_eq!(reopened.schema_version()?, 10);
         let mcp_ids: Vec<String> = reopened
             .router_rule_list()?
             .into_iter()
@@ -725,7 +743,7 @@ mod tests {
     fn migration_v6_to_v7_seeds_clarify_and_ship_acp_route_rules() -> TestResult {
         // (a) Fresh database: both rows are seeded with the exact expected values.
         let fresh = Store::open_in_memory()?;
-        assert_eq!(fresh.schema_version()?, 9);
+        assert_eq!(fresh.schema_version()?, 10);
         for (id, keyword) in [
             ("system-mcp-clarify", "clarify"),
             ("system-mcp-ship", "ship"),
@@ -771,7 +789,7 @@ mod tests {
             assert_eq!(version, 6);
         }
         let upgraded = Store::open(&path)?;
-        assert_eq!(upgraded.schema_version()?, 9);
+        assert_eq!(upgraded.schema_version()?, 10);
         let ids: Vec<String> = upgraded
             .router_rule_list()?
             .into_iter()
@@ -812,7 +830,7 @@ mod tests {
             )?;
         }
         let guarded = Store::open(&guard_path)?;
-        assert_eq!(guarded.schema_version()?, 9);
+        assert_eq!(guarded.schema_version()?, 10);
         assert!(guarded.router_rule_get("system-mcp-clarify")?.is_none());
         assert!(guarded.router_rule_get("system-mcp-ship")?.is_none());
         assert!(guarded.router_rule_get("system-ask-agent")?.is_some());
@@ -824,7 +842,7 @@ mod tests {
         // (a) Fresh database: the 0008 seed row is present with the placeholder
         // VIBE_HOME env, and the router default harness stays `agy`.
         let fresh = Store::open_in_memory()?;
-        assert_eq!(fresh.schema_version()?, 9);
+        assert_eq!(fresh.schema_version()?, 10);
         let vibe = fresh
             .harness_get("vibe")?
             .ok_or("expected seeded vibe harness")?;
@@ -892,7 +910,7 @@ mod tests {
             insert_v3_harness(&conn, "sentinel", "sentinel-cmd", "[]", "{}", true)?;
         }
         let upgraded = Store::open(&path)?;
-        assert_eq!(upgraded.schema_version()?, 9);
+        assert_eq!(upgraded.schema_version()?, 10);
         let sentinel = upgraded
             .harness_get("sentinel")?
             .ok_or("expected sentinel harness")?;
@@ -925,7 +943,7 @@ mod tests {
         }
         custom_input.args = vec!["--custom".to_owned()];
         let upgraded_custom = Store::open(&custom_path)?;
-        assert_eq!(upgraded_custom.schema_version()?, 9);
+        assert_eq!(upgraded_custom.schema_version()?, 10);
         let preserved = upgraded_custom
             .harness_get("vibe")?
             .ok_or("expected preserved vibe harness")?;
@@ -943,7 +961,7 @@ mod tests {
     fn migration_v8_to_v9_creates_and_seeds_task_types() -> TestResult {
         // (a) Fresh database: seeded ask, clarify, ship rows exist at schema v9.
         let fresh = Store::open_in_memory()?;
-        assert_eq!(fresh.schema_version()?, 9);
+        assert_eq!(fresh.schema_version()?, 10);
         let seeded: Vec<String> = fresh
             .task_type_list()?
             .into_iter()
@@ -984,7 +1002,7 @@ mod tests {
             insert_v3_harness(&conn, "sentinel", "sentinel-cmd", "[]", "{}", true)?;
         }
         let upgraded = Store::open(&path)?;
-        assert_eq!(upgraded.schema_version()?, 9);
+        assert_eq!(upgraded.schema_version()?, 10);
         assert!(upgraded.harness_get("sentinel")?.is_some());
         let upgraded_names: Vec<String> = upgraded
             .task_type_list()?
@@ -1016,6 +1034,39 @@ mod tests {
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v9_to_v10_creates_oauth_tables_preserving_existing_rows() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v9.db");
+        {
+            let conn = create_v9_database(&path)?;
+            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, 9);
+            insert_v3_harness(&conn, "sentinel", "sentinel-cmd", "[]", "{}", true)?;
+            conn.execute(
+                "INSERT INTO api_tokens (name, token_hash, created_at) \
+                 VALUES ('sentinel', 'deadbeef', '2025-01-01T00:00:00.000Z')",
+                [],
+            )?;
+        }
+
+        let store = Store::open(&path)?;
+        assert_eq!(store.schema_version()?, 10);
+        // Pre-existing rows survive the v9 -> v10 upgrade.
+        assert!(store.harness_get("sentinel")?.is_some());
+        assert_eq!(store.token_list()?.len(), 1);
+        // The OAuth tables exist and are usable on the upgraded database.
+        let client = store.oauth_client_insert(&OAuthClientInput {
+            client_id: "client-1".to_owned(),
+            name: "Upgraded client".to_owned(),
+            redirect_uris: vec!["https://client.example/cb".to_owned()],
+            token_endpoint_auth_method: "none".to_owned(),
+        })?;
+        assert_eq!(client.client_id, "client-1");
+        assert_eq!(store.oauth_client_get("client-1")?, Some(client));
         Ok(())
     }
 

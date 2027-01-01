@@ -915,6 +915,7 @@ has_password=true
                 retention_margin_secs: 300,
                 poll_interval_ms: 500,
             },
+            oauth: config::OAuthConfig::default(),
         }
     }
 

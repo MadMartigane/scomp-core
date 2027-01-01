@@ -1,4 +1,5 @@
-//! Admin login, in-memory sessions and the guard protecting the API.
+//! Admin login, in-memory sessions, the API guard and the reusable
+//! session/password helpers shared with the OAuth authorize endpoints.
 
 use std::time::{Duration, Instant};
 
@@ -13,10 +14,14 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use scomp_storage::random_hex;
 
+use crate::AdminError;
 use crate::AdminState;
 use crate::routes::ApiError;
 
-const SESSION_COOKIE: &str = "scomp_admin";
+/// Name of the admin session cookie: set on login, sent back on later requests.
+/// Shared by the admin API and the OAuth authorize endpoints.
+pub const SESSION_COOKIE_NAME: &str = "scomp_admin";
+
 const SESSION_TTL: Duration = Duration::from_secs(28800);
 const SESSION_ID_BYTES: usize = 32;
 const COOKIE_ATTRIBUTES: &str = "HttpOnly; SameSite=Strict; Path=/";
@@ -26,16 +31,24 @@ pub(crate) struct LoginBody {
     password: String,
 }
 
-fn session_cookie(value: &str, max_age: Duration) -> Result<HeaderValue, ApiError> {
+/// Builds the `Set-Cookie` header value for a session cookie.
+///
+/// The cookie carries the `HttpOnly; SameSite=Strict; Path=/` attributes and the
+/// given `Max-Age`; the admin login and the OAuth authorize login both reuse it.
+pub fn session_cookie_header(value: &str, max_age: Duration) -> Result<HeaderValue, AdminError> {
     let cookie = format!(
-        "{SESSION_COOKIE}={value}; {COOKIE_ATTRIBUTES}; Max-Age={}",
+        "{SESSION_COOKIE_NAME}={value}; {COOKIE_ATTRIBUTES}; Max-Age={}",
         max_age.as_secs()
     );
-    HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal("invalid session cookie"))
+    HeaderValue::from_str(&cookie).map_err(|error| AdminError::InvalidCookie(error.to_string()))
+}
+
+fn session_cookie(value: &str, max_age: Duration) -> Result<HeaderValue, ApiError> {
+    session_cookie_header(value, max_age).map_err(|_| ApiError::internal("invalid session cookie"))
 }
 
 fn session_id(headers: &HeaderMap) -> Option<&str> {
-    let prefix = format!("{SESSION_COOKIE}=");
+    let prefix = format!("{SESSION_COOKIE_NAME}=");
     headers
         .get_all(COOKIE)
         .iter()
@@ -45,15 +58,21 @@ fn session_id(headers: &HeaderMap) -> Option<&str> {
 }
 
 impl AdminState {
-    fn create_session(&self) -> Result<String, ApiError> {
-        let id = random_hex(SESSION_ID_BYTES).map_err(ApiError::from)?;
+    /// Creates a new in-memory session and returns its id.
+    ///
+    /// Sessions live in the `Arc<Mutex<..>>` map shared by every `AdminState`
+    /// clone, so a session created through one clone validates through the
+    /// others (SSO between the admin API and the OAuth authorize endpoints).
+    pub fn create_session(&self) -> Result<String, AdminError> {
+        let id = random_hex(SESSION_ID_BYTES)
+            .map_err(|error| AdminError::SessionId(error.to_string()))?;
         self.lock_sessions()
             .insert(id.clone(), Instant::now() + SESSION_TTL);
         Ok(id)
     }
 
     /// Purges expired sessions, then tells whether the request carries a live one.
-    fn is_authenticated(&self, headers: &HeaderMap) -> bool {
+    pub fn is_authenticated(&self, headers: &HeaderMap) -> bool {
         let now = Instant::now();
         let mut sessions = self.lock_sessions();
         sessions.retain(|_, expiry| *expiry > now);
@@ -69,6 +88,29 @@ impl AdminState {
     }
 }
 
+/// Verifies `password` against an Argon2 PHC `hash` on a blocking thread.
+///
+/// Returns `false` when the hash is malformed or the password does not match; a
+/// failed verification task is logged and also yields `false`.
+pub async fn verify_password(hash: &str, password: &str) -> bool {
+    let hash = hash.to_owned();
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash)
+            .map(|parsed| {
+                Argon2::default()
+                    .verify_password(password.as_bytes(), &parsed)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "password verification task failed");
+        false
+    })
+}
+
 pub(crate) async fn login(
     State(state): State<AdminState>,
     Json(body): Json<LoginBody>,
@@ -79,24 +121,14 @@ pub(crate) async fn login(
             "admin password not configured",
         )
     })?;
-    let verified = tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&hash)
-            .map(|parsed| {
-                Argon2::default()
-                    .verify_password(body.password.as_bytes(), &parsed)
-                    .is_ok()
-            })
-            .unwrap_or(false)
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "password verification task failed");
-        ApiError::internal("internal error")
-    })?;
-    if !verified {
+    if !verify_password(&hash, &body.password).await {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid password"));
     }
-    let cookie = session_cookie(&state.create_session()?, SESSION_TTL)?;
+    let session_id = state.create_session().map_err(|error| {
+        tracing::error!(%error, "session creation failed");
+        ApiError::internal("internal error")
+    })?;
+    let cookie = session_cookie(&session_id, SESSION_TTL)?;
     Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response())
 }
 
@@ -125,5 +157,71 @@ pub(crate) async fn require_session(
         next.run(request).await
     } else {
         ApiError::new(StatusCode::UNAUTHORIZED, "not authenticated").into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scomp_storage::Store;
+
+    fn test_state(password: &str) -> AdminState {
+        let store = Store::open_in_memory().unwrap();
+        let hash = crate::hash_password(password).unwrap();
+        AdminState::new(store, Some(hash), std::env::temp_dir()).unwrap()
+    }
+
+    /// Derives the `Cookie` request header pair from a `Set-Cookie` value.
+    fn cookie_pair(set_cookie: &HeaderValue) -> HeaderValue {
+        let value = set_cookie.to_str().unwrap();
+        let pair = value.split(';').next().unwrap().trim();
+        HeaderValue::from_str(pair).unwrap()
+    }
+
+    #[tokio::test]
+    async fn verify_password_accepts_correct_and_rejects_wrong_password() {
+        let hash = crate::hash_password("correct horse").unwrap();
+        assert!(verify_password(&hash, "correct horse").await);
+        assert!(!verify_password(&hash, "wrong password").await);
+        assert!(!verify_password("not-a-phc-string", "correct horse").await);
+    }
+
+    #[test]
+    fn session_cookie_roundtrip_through_cookie_header() {
+        let state = test_state("correct horse");
+        let id = state.create_session().unwrap();
+        let set_cookie = session_cookie_header(&id, SESSION_TTL).unwrap();
+        let raw = set_cookie.to_str().unwrap();
+        let expected_prefix = format!("{SESSION_COOKIE_NAME}={id}");
+        assert!(raw.starts_with(expected_prefix.as_str()));
+        assert!(raw.contains("HttpOnly; SameSite=Strict; Path=/"));
+        let expected_max_age = format!("Max-Age={}", SESSION_TTL.as_secs());
+        assert!(raw.contains(expected_max_age.as_str()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, cookie_pair(&set_cookie));
+        assert!(state.is_authenticated(&headers));
+
+        // Without a cookie, or with an unknown session id, the request is rejected.
+        assert!(!state.is_authenticated(&HeaderMap::new()));
+        let mut foreign = HeaderMap::new();
+        foreign.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}=unknown")).unwrap(),
+        );
+        assert!(!state.is_authenticated(&foreign));
+    }
+
+    #[test]
+    fn cloned_states_share_the_session_map() {
+        let state = test_state("correct horse");
+        let clone = state.clone();
+        let id = clone.create_session().unwrap();
+        let set_cookie = session_cookie_header(&id, SESSION_TTL).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, cookie_pair(&set_cookie));
+        // A session created through one clone validates through the other.
+        assert!(state.is_authenticated(&headers));
+        assert!(clone.is_authenticated(&headers));
     }
 }
