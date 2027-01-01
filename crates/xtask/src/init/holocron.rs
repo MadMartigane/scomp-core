@@ -14,7 +14,7 @@
 //!    detect-don't-install, a missing `bun` never fails init (D6 spirit);
 //! 4. print the wiring note: per-harness plugin registration is versioned in
 //!    the harness config repos, and `just init` does not modify harness
-//!    plugin config (scope boundary, D10/D11).
+//!    plugin config (scope boundary, D10).
 
 use std::fs;
 use std::io::Write;
@@ -79,7 +79,7 @@ fn print_wiring_note<W: Write>(writer: &mut W) -> Result<()> {
     )?;
     writeln!(
         writer,
-        "  (vibe-config tracks plugins/holocron; agy-config links config/plugins/ via its install.sh)."
+        "  (vibe-config tracks plugins/holocron; agy-config links config/plugins/ via its install.sh; omp-config exposes agent/extensions/ via the omp-home/.omp symlink)."
     )?;
     writeln!(
         writer,
@@ -153,6 +153,7 @@ mod tests {
             config_path: workspace.join("scomp.toml"),
             detection: Detection {
                 agy: None,
+                omp: None,
                 vibe_acp: None,
                 git: PathBuf::from("git"),
                 bun,
@@ -274,6 +275,7 @@ mod tests {
             printed.contains("does not modify harness plugin config"),
             "output: {printed}"
         );
+        assert!(printed.contains("omp-config"), "output: {printed}");
         Ok(())
     }
 

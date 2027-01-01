@@ -681,9 +681,10 @@ mod tests {
         assert!(err.to_string().contains("not valid UTF-8"), "error: {err}");
     }
 
-    fn detection_with(agy: Option<&str>, vibe: Option<&str>) -> Detection {
+    fn detection_with(agy: Option<&str>, omp: Option<&str>, vibe: Option<&str>) -> Detection {
         Detection {
             agy: agy.map(PathBuf::from),
+            omp: omp.map(PathBuf::from),
             vibe_acp: vibe.map(PathBuf::from),
             git: PathBuf::from("/usr/bin/git"),
             bun: None,
@@ -692,30 +693,31 @@ mod tests {
     }
 
     #[test]
-    fn harness_menu_skips_when_neither_installed() -> Result<()> {
-        let detection = detection_with(None, None);
+    fn harness_menu_skips_when_none_installed() -> Result<()> {
+        let detection = detection_with(None, None, None);
         let mut reader = &b""[..];
         let mut output = Vec::new();
         let selected = harness_menu(&mut reader, &mut output, &detection)?;
         assert!(selected.is_empty());
         let printed = String::from_utf8(output)?;
         assert!(printed.contains("agy [not installed"));
+        assert!(printed.contains("omp [not installed"));
         assert!(printed.contains("vibe-acp [not installed"));
         Ok(())
     }
 
     #[test]
     fn harness_menu_handles_yes_no_and_default_yes() -> Result<()> {
-        let detection = detection_with(Some("/bin/agy"), Some("/bin/vibe-acp"));
+        let detection = detection_with(Some("/bin/agy"), Some("/bin/omp"), Some("/bin/vibe-acp"));
 
-        let mut reader = &b"yes\nyes\n"[..];
+        let mut reader = &b"yes\nyes\nyes\n"[..];
         let mut output = Vec::new();
         assert_eq!(
             harness_menu(&mut reader, &mut output, &detection)?,
-            vec![HarnessKind::Agy, HarnessKind::Vibe]
+            vec![HarnessKind::Agy, HarnessKind::Omp, HarnessKind::Vibe]
         );
 
-        let mut reader = &b"no\nno\n"[..];
+        let mut reader = &b"no\nno\nno\n"[..];
         let mut output = Vec::new();
         assert!(harness_menu(&mut reader, &mut output, &detection)?.is_empty());
 
@@ -724,20 +726,21 @@ mod tests {
         let mut output = Vec::new();
         assert_eq!(
             harness_menu(&mut reader, &mut output, &detection)?,
-            vec![HarnessKind::Agy, HarnessKind::Vibe]
+            vec![HarnessKind::Agy, HarnessKind::Omp, HarnessKind::Vibe]
         );
         Ok(())
     }
 
     #[test]
     fn harness_menu_handles_mixed_installed_and_missing() -> Result<()> {
-        let detection = detection_with(None, Some("/bin/vibe-acp"));
-        let mut reader = &b"yes\n"[..];
+        let detection = detection_with(None, Some("/bin/omp"), Some("/bin/vibe-acp"));
+        let mut reader = &b"no\nyes\n"[..];
         let mut output = Vec::new();
         let selected = harness_menu(&mut reader, &mut output, &detection)?;
         assert_eq!(selected, vec![HarnessKind::Vibe]);
         let printed = String::from_utf8(output)?;
         assert!(printed.contains("agy [not installed"));
+        assert!(printed.contains("omp found at /bin/omp"));
         assert!(printed.contains("vibe-acp found at /bin/vibe-acp"));
         Ok(())
     }
