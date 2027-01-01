@@ -135,20 +135,21 @@ pub(crate) async fn login(
     State(state): State<AdminState>,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, ApiError> {
-    let hash = state.password_hash.clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "admin password not configured",
-        )
-    })?;
-    let verified = verify_password(&hash, &body.password)
-        .await
-        .map_err(|error| {
+    match state.verify_password(&body.password).await {
+        Ok(None) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin password not configured",
+            ));
+        }
+        Ok(Some(false)) => {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid password"));
+        }
+        Ok(Some(true)) => {}
+        Err(error) => {
             tracing::error!(%error, "password verification task failed");
-            ApiError::internal("internal error")
-        })?;
-    if !verified {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid password"));
+            return Err(ApiError::internal("internal error"));
+        }
     }
     let session_id = state.create_session().map_err(|error| {
         tracing::error!(%error, "session creation failed");

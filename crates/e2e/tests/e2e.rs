@@ -407,6 +407,12 @@ async fn http_oauth_full_flow() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+        let rotated: serde_json::Value = response.json().await.unwrap();
+        let rotated_access = rotated["access_token"].as_str().unwrap().to_owned();
+        let rotated_refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+        assert_ne!(rotated_access, access_token);
+        assert_ne!(rotated_refresh, refresh_token);
+
         let response = client
             .post(format!("{issuer}/oauth/token"))
             .header(
@@ -418,6 +424,18 @@ async fn http_oauth_full_flow() {
             .await
             .unwrap();
         assert_eq!(response.status(), 400);
+        let replay_err: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(replay_err["error"], "invalid_grant");
+
+        // Reuse detection revoked the entire token family, including the rotated access token.
+        let revoked_mcp = client
+            .post(format!("{issuer}/mcp"))
+            .bearer_auth(&rotated_access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_mcp.status(), 401);
+
         let response = client
             .post(format!("{issuer}/oauth/token"))
             .header(
@@ -429,6 +447,8 @@ async fn http_oauth_full_flow() {
             .await
             .unwrap();
         assert_eq!(response.status(), 400);
+        let code_replay_err: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(code_replay_err["error"], "invalid_grant");
     };
     within(flow).await;
 }

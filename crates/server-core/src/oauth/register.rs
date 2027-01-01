@@ -1,19 +1,22 @@
 //! RFC 7591 Dynamic Client Registration: `POST /oauth/register`.
 //! Public clients only (`token_endpoint_auth_method = "none"`), PKCE-bound.
 
+use std::net::SocketAddr;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::http::{Extensions, StatusCode};
+use axum::response::Response;
 use axum::routing::post;
 use scomp_storage::{OAuthClientInput, random_hex};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::OAuthState;
-use super::util::oauth_error_response;
-use crate::config::{OAuthUrlKind, validate_oauth_url};
+use super::util::{json_no_store_response, oauth_error_response};
+use crate::config::{OAuthUrlKind, check_oauth_url};
+use crate::util::now_secs;
 
 /// Random bytes for a generated DCR `client_id`.
 const CLIENT_ID_RANDOM_BYTES: usize = 16;
@@ -21,6 +24,8 @@ const MAX_CLIENT_NAME_LEN: usize = 256;
 const MAX_REDIRECT_URIS: usize = 16;
 const MAX_REDIRECT_URI_LEN: usize = 2048;
 const MAX_OAUTH_CLIENTS: usize = 1000;
+/// Grace period (24 h) before unused DCR clients become eligible for pruning.
+const STALE_CLIENT_GRACE_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Deserialize)]
 struct RegisterRequest {
@@ -36,24 +41,36 @@ pub fn router() -> Router<OAuthState> {
     Router::new().route("/oauth/register", post(register))
 }
 
-async fn register(State(state): State<OAuthState>, Json(body): Json<RegisterRequest>) -> Response {
-    if !state.register_limiter.allow() {
+fn has_disallowed_client_name_char(name: &str) -> bool {
+    name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+async fn register(
+    State(state): State<OAuthState>,
+    extensions: Extensions,
+    Json(body): Json<RegisterRequest>,
+) -> Response {
+    let client_ip = extensions
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if !state.register_limiter.allow(client_ip) {
         return oauth_error_response(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
     }
     let client_name = body.client_name.unwrap_or_default();
-    if client_name.len() > MAX_CLIENT_NAME_LEN {
+    if client_name.len() > MAX_CLIENT_NAME_LEN || has_disallowed_client_name_char(&client_name) {
         return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     }
     if body.redirect_uris.is_empty()
         || body.redirect_uris.len() > MAX_REDIRECT_URIS
         || body.redirect_uris.iter().any(|uri| {
             uri.len() > MAX_REDIRECT_URI_LEN
-                || validate_oauth_url(
-                    uri,
-                    "oauth.clients.redirect_uris",
-                    OAuthUrlKind::RedirectUri,
-                )
-                .is_err()
+                || check_oauth_url(uri, OAuthUrlKind::RedirectUri).is_err()
         })
     {
         return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
@@ -76,41 +93,41 @@ async fn register(State(state): State<OAuthState>, Json(body): Json<RegisterRequ
     {
         return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     }
-    match state.store.oauth_client_count() {
-        Ok(count) if count >= MAX_OAUTH_CLIENTS => {
+    let client_id = match random_hex(CLIENT_ID_RANDOM_BYTES) {
+        Ok(id) => id,
+        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    };
+    let stale_before = now_secs() - STALE_CLIENT_GRACE_SECS;
+    let client = match state.store.oauth_client_insert_capped(
+        &OAuthClientInput {
+            client_id,
+            name: client_name,
+            redirect_uris: body.redirect_uris,
+            token_endpoint_auth_method: "none".to_owned(),
+        },
+        MAX_OAUTH_CLIENTS,
+        stale_before,
+    ) {
+        Ok(Some(client)) => client,
+        Ok(None) => {
             return oauth_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
             );
         }
-        Ok(_) => {}
-        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
-    }
-    let client_id = match random_hex(CLIENT_ID_RANDOM_BYTES) {
-        Ok(id) => id,
         Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
-    let client = match state.store.oauth_client_insert(&OAuthClientInput {
-        client_id,
-        name: client_name,
-        redirect_uris: body.redirect_uris,
-        token_endpoint_auth_method: "none".to_owned(),
-    }) {
-        Ok(client) => client,
-        Err(_) => return oauth_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
-    };
-    (
+    json_no_store_response(
         StatusCode::CREATED,
-        Json(json!({
+        json!({
             "client_id": client.client_id,
             "client_name": client.name,
             "redirect_uris": client.redirect_uris,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": client.token_endpoint_auth_method,
-        })),
+        }),
     )
-        .into_response()
 }
 
 #[cfg(test)]
@@ -123,7 +140,7 @@ mod tests {
 
     use crate::oauth::test_state;
 
-    async fn post_register(state: OAuthState, body: &str) -> (StatusCode, Value) {
+    async fn post_register_raw(state: OAuthState, body: &str) -> (Response, Value) {
         let app = router().with_state(state);
         let response = app
             .oneshot(
@@ -136,24 +153,31 @@ mod tests {
             )
             .await
             .unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&bytes).unwrap();
-        (status, json)
+        (Response::from_parts(parts, Body::empty()), json)
+    }
+
+    async fn post_register(state: OAuthState, body: &str) -> (StatusCode, Value) {
+        let (response, json) = post_register_raw(state, body).await;
+        (response.status(), json)
     }
 
     #[tokio::test]
     async fn dcr_registers_and_persists_client() {
         let state = test_state();
         let store = state.store.clone();
-        let (status, body) = post_register(
+        let (response, body) = post_register_raw(
             state,
             r#"{"client_name":"Gemini web","redirect_uris":["https://oauth-redirect.googleusercontent.com/r/abc"]}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(axum::http::header::CACHE_CONTROL),
+            Some(&axum::http::HeaderValue::from_static("no-store"))
+        );
         let client_id = body["client_id"].as_str().unwrap();
         assert!(!client_id.is_empty());
         assert!(body.get("client_id_issued_at").is_none());
@@ -264,5 +288,30 @@ mod tests {
             post_register(state, r#"{"redirect_uris":["https://a.test/cb"]}"#).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"], "temporarily_unavailable");
+    }
+
+    #[tokio::test]
+    async fn dcr_rejects_oversized_redirect_uri() {
+        let long_uri = format!("https://a.test/{}", "x".repeat(MAX_REDIRECT_URI_LEN));
+        let (status, body) = post_register(
+            test_state(),
+            &format!(r#"{{"redirect_uris":["{long_uri}"]}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_redirect_uri");
+    }
+
+    #[tokio::test]
+    async fn dcr_rejects_control_and_bidi_chars_in_client_name() {
+        for name in ["bad\\u0007name", "bad\\u202Ename", "bad\\u2066name"] {
+            let (status, body) = post_register(
+                test_state(),
+                &format!(r#"{{"client_name":"{name}","redirect_uris":["https://a.test/cb"]}}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {name}");
+            assert_eq!(body["error"], "invalid_client_metadata");
+        }
     }
 }

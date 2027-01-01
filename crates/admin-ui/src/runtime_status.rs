@@ -52,23 +52,21 @@ struct PanelHandles {
     /// Section-local polite status banner for background poll/reload errors.
     status_banner: Element,
     in_flight: Rc<Cell<bool>>,
+    /// Generation counter to discard stale `reload_configured` completions.
+    reload_gen: Rc<Cell<u64>>,
 }
 
 /// The single 6 s polling interval owned by one dashboard mount: its browser
 /// handle plus the closure registered on it. The closure holds this state
 /// strongly, so the interval stays alive for exactly as long as it is ticking;
 /// stopping it breaks that reference and releases the closure instead of
-/// forgetting it.
+/// forgetting it. `PollInterval::stop` owns cleanup (not `Drop`) because the
+/// closure holds a strong `Rc<PollInterval>` cycle so polling outlives the
+/// dropped `RuntimeStatusView` handle.
 #[derive(Default)]
 struct PollInterval {
     handle: Cell<Option<i32>>,
     closure: RefCell<Option<Closure<dyn FnMut()>>>,
-}
-
-impl Drop for PollInterval {
-    fn drop(&mut self) {
-        self.clear_timer();
-    }
 }
 
 impl PollInterval {
@@ -285,15 +283,23 @@ async fn fetch_status_snapshot() -> Result<Option<RuntimeStatusSnapshot>, JsValu
 /// Failures write the section-local polite banner; a fully successful reload
 /// clears it after applying its updates. No global `report`/`clear_error`.
 async fn reload_configured(handles: &PanelHandles, owned_rows: Vec<ConfiguredHarnessRow>) {
+    let generation = handles.reload_gen.get().wrapping_add(1);
+    handles.reload_gen.set(generation);
     let snapshot = match fetch_status_snapshot().await {
         Ok(Some(snapshot)) => Some(snapshot),
         // 401: `call` already rendered the login view; stop silently.
         Ok(None) => return,
         Err(error) => {
+            if handles.reload_gen.get() != generation {
+                return;
+            }
             set_status(&handles.status_banner, &error_message(&error));
             None // status unavailable: every configured row is labeled inactive
         }
     };
+    if handles.reload_gen.get() != generation {
+        return;
+    }
     if let Some(snapshot) = snapshot.as_ref() {
         apply_status(handles, snapshot);
     }
@@ -370,6 +376,7 @@ pub(crate) fn mount(parent: &Element) -> Result<RuntimeStatusView, JsValue> {
             configured_rows: Rc::new(RefCell::new(Vec::new())),
             status_banner: status_banner.clone(),
             in_flight: Rc::new(Cell::new(false)),
+            reload_gen: Rc::new(Cell::new(0)),
         },
         interval: Rc::new(PollInterval::default()),
     };

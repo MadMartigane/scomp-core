@@ -270,9 +270,12 @@ fn protected_router(
 
 fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
     tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(cancel.cancelled_owned())
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(cancel.cancelled_owned())
+        .await
     })
 }
 
@@ -313,14 +316,14 @@ fn oauth_parts(
         oauth_config,
         admin_state,
     );
-    let Some((issuer_origin, issuer_host)) = config::url_origin_and_host(&issuer) else {
+    let Some((issuer_origin, issuer_authority)) = config::url_origin_and_host(&issuer) else {
         return Err(ConfigError::Invalid {
             name: "oauth.issuer".to_owned(),
             message: "oauth.issuer must be an absolute URL with a valid authority".to_owned(),
         });
     };
     let mut hosts = allowed_hosts.to_vec();
-    hosts.push(issuer_host);
+    hosts.push(issuer_authority);
     let mut origins = allowed_origins.to_vec();
     origins.push(issuer_origin);
     let router = oauth::router(state).layer(middleware::from_fn_with_state(

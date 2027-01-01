@@ -262,6 +262,7 @@ impl AcpHarness {
             if let Some(dead) = guard.take() {
                 dead.task.abort();
             }
+            self.spawned.store(false, Ordering::Relaxed);
             let started = self.start().await;
             // Mirror `spawned` from the guard on every exit path: on success
             // the assignment below makes `guard` `Some`, on failure it stays
@@ -1326,5 +1327,65 @@ mod tests {
                 active_turns: 0
             }
         );
+    }
+
+    #[tokio::test]
+    async fn live_connection_present_falls_back_to_spawned_while_locked() {
+        let harness = AcpHarness::new(status_test_config("/nonexistent/scomp-harness"));
+        let _guard = harness.live.lock().await;
+
+        harness.spawned.store(false, Ordering::Relaxed);
+        assert!(!harness.live_connection_present());
+
+        harness.spawned.store(true, Ordering::Relaxed);
+        assert!(harness.live_connection_present());
+    }
+
+    #[tokio::test]
+    async fn live_connection_present_is_false_after_connection_termination() {
+        let harness = AcpHarness::new(status_test_config("/bin/true"));
+        let agent = AcpAgent::new(AcpAgentConfig::new("/bin/true"));
+        let (conn_tx, conn_rx) = oneshot::channel();
+        let (stop, stop_rx) = oneshot::channel();
+
+        let task = tokio::spawn(Client.v1().connect_with(
+            agent,
+            async move |connection: ConnectionTo<Agent>| {
+                let _ = conn_tx.send(connection.clone());
+                let res = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await;
+                res?;
+                let _ = stop_rx.await;
+                Ok(())
+            },
+        ));
+        let conn = tokio::time::timeout(Duration::from_secs(5), conn_rx)
+            .await
+            .expect("connect_with should yield a connection")
+            .expect("connection channel closed");
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while conn.termination().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            conn.termination().is_some(),
+            "connection must report termination after process exit"
+        );
+
+        *harness.live.lock().await = Some(Live {
+            generation: 1,
+            connection: conn,
+            capabilities: AgentCapabilities::default(),
+            sessions: HashSet::new(),
+            stop,
+            task,
+        });
+        harness.spawned.store(true, Ordering::Relaxed);
+        assert!(!harness.live_connection_present());
     }
 }

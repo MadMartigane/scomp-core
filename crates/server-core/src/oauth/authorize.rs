@@ -3,12 +3,13 @@
 //! Errors are always answered directly with 400, never via redirect
 //! (open-redirect prevention).
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use scomp_admin_api::{SESSION_TTL, session_cookie_header};
@@ -261,15 +262,22 @@ async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri
     html_response(StatusCode::OK, consent_html)
 }
 
-async fn authorize_login(State(state): State<OAuthState>, body: Bytes) -> Response {
-    if !state.login_limiter.allow() {
+async fn authorize_login(
+    State(state): State<OAuthState>,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
+    let client_ip = extensions
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if !state.login_limiter.allow(client_ip) {
         return oauth_error_response(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
     }
     let Ok(params) = parse_form(&body) else {
         return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let return_to = params.get("return_to").cloned().unwrap_or_default();
-    if return_to.bytes().any(|b| b.is_ascii_control()) {
+    if return_to.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
         return oauth_error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let password = params.get("password").cloned().unwrap_or_default();
@@ -969,5 +977,90 @@ mod tests {
         assert!(body.contains("&lt;b&gt;Client&lt;/b&gt; &amp; &quot;Q&quot;"));
         assert!(body.contains("https://a.test/cb?next=1&amp;x=2"));
         assert!(!body.contains("<b>Client</b>"));
+    }
+
+    #[tokio::test]
+    async fn login_rejects_non_ascii_return_to_without_creating_session() {
+        let state = test_state_with_password(Some("secret"));
+        let response = post_form(
+            state.clone(),
+            "/oauth/authorize/login",
+            "return_to=a%C3%A9&password=secret",
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn login_sets_secure_cookie_only_for_https_issuer() {
+        for (issuer, expect_secure) in [
+            ("https://scomp.example", true),
+            ("HTTPS://scomp.example", true),
+            ("http://127.0.0.1:8787", false),
+        ] {
+            let mut state = test_state_with_password(Some("secret"));
+            state.issuer = issuer.to_owned();
+            let response = post_form(
+                state,
+                "/oauth/authorize/login",
+                &format!("return_to={QUERY}&password=secret"),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert_eq!(
+                cookie.contains("; Secure"),
+                expect_secure,
+                "issuer={issuer}, cookie={cookie}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn login_rejects_oversized_password_and_body() {
+        let state = test_state_with_password(Some("secret"));
+        let long_pw = "a".repeat(MAX_PASSWORD_LEN + 1);
+        let resp = post_form(
+            state.clone(),
+            "/oauth/authorize/login",
+            &format!("return_to={QUERY}&password={long_pw}"),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let huge_body = "x".repeat(LOGIN_BODY_LIMIT + 1);
+        let resp = post_form(state, "/oauth/authorize/login", &huge_body, None).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn authorize_enforces_max_pending_auths() {
+        let state = test_state_with_password(Some("secret"));
+        register_client(&state);
+        let cookie = login_cookie(state.clone(), "secret").await;
+        {
+            let mut map = state.pending.lock().unwrap();
+            for i in 0..MAX_PENDING_AUTHS {
+                map.insert(
+                    format!("txn-{i}"),
+                    PendingAuth {
+                        client_id: "client-1".to_owned(),
+                        client_name: "Test".to_owned(),
+                        redirect_uri: "https://a.test/cb".to_owned(),
+                        resource: state.resource.clone(),
+                        scope: "mcp".to_owned(),
+                        code_challenge: "abc".to_owned(),
+                        state: None,
+                        created: Instant::now(),
+                    },
+                );
+            }
+        }
+        let response = get_authorize(state, QUERY, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

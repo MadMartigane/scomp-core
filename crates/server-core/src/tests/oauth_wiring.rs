@@ -306,3 +306,27 @@ async fn oauth_enabled_rejects_revoked_token() {
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn oauth_public_surface_rejects_wrong_port_for_issuer_host() {
+    let store = Store::open_in_memory().unwrap();
+    let app = test_mcp_app(&store, &oauth_enabled_config());
+    let ok = request(
+        &app,
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        &[("host", "127.0.0.1:8787")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let wrong_port = request(
+        &app,
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        &[("host", "127.0.0.1:9999")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(wrong_port.status(), StatusCode::FORBIDDEN);
+}

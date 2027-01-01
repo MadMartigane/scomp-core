@@ -145,6 +145,21 @@ impl TaskEntry {
         self.expires_at = Some(now.checked_add(capped_ttl).unwrap_or(now));
         true
     }
+
+    fn transition_terminal_counted(
+        &mut self,
+        active: &AtomicU64,
+        status: TaskStatus,
+        message: &str,
+        now: Instant,
+    ) -> bool {
+        if self.transition_terminal(status, message, now) {
+            active.fetch_sub(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -187,10 +202,9 @@ impl Drop for HandleGuard {
         let mut inner = lock_inner(&self.inner);
         inner.handles.remove(&self.task_id);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Failed, "failed", now)
+            && entry.transition_terminal_counted(&self.active, TaskStatus::Failed, "failed", now)
         {
             entry.error = Some("task terminated unexpectedly".to_owned());
-            self.active.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -305,11 +319,15 @@ impl TaskHandle {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Completed, "completed", now)
+            && entry.transition_terminal_counted(
+                &self.active,
+                TaskStatus::Completed,
+                "completed",
+                now,
+            )
         {
             entry.conversation_id = Some(conversation_id);
             entry.answer = Some(answer);
-            self.active.fetch_sub(1, Ordering::Relaxed);
             return true;
         }
         false
@@ -320,10 +338,9 @@ impl TaskHandle {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
         if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Failed, "failed", now)
+            && entry.transition_terminal_counted(&self.active, TaskStatus::Failed, "failed", now)
         {
             entry.error = Some(error);
-            self.active.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -331,10 +348,13 @@ impl TaskHandle {
     pub(crate) fn mark_cancelled(&self) {
         let now = Instant::now();
         let mut inner = lock_inner(&self.inner);
-        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now)
-        {
-            self.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id) {
+            entry.transition_terminal_counted(
+                &self.active,
+                TaskStatus::Cancelled,
+                "cancelled",
+                now,
+            );
         }
     }
 }
@@ -493,9 +513,12 @@ impl TaskRegistry {
             let result = if entry.status.is_terminal() {
                 (None, entry.status)
             } else {
-                if entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now) {
-                    self.active.fetch_sub(1, Ordering::Relaxed);
-                }
+                entry.transition_terminal_counted(
+                    &self.active,
+                    TaskStatus::Cancelled,
+                    "cancelled",
+                    now,
+                );
                 (Some(entry.cancel.clone()), TaskStatus::Cancelled)
             };
             evict_excess_terminal(&mut inner, self.max_retained_terminal_tasks);
@@ -530,8 +553,12 @@ impl TaskRegistry {
                 .tasks
                 .values_mut()
                 .filter_map(|entry| {
-                    if entry.transition_terminal(TaskStatus::Cancelled, "cancelled", now) {
-                        self.active.fetch_sub(1, Ordering::Relaxed);
+                    if entry.transition_terminal_counted(
+                        &self.active,
+                        TaskStatus::Cancelled,
+                        "cancelled",
+                        now,
+                    ) {
                         Some(entry.cancel.clone())
                     } else {
                         None

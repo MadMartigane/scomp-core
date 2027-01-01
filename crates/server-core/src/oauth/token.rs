@@ -1,30 +1,24 @@
 //! Token endpoint: authorization-code exchange and refresh-token rotation
 //! (RFC 6749 + OAuth 2.1 rotation with family reuse detection).
 
-use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+#[cfg(test)]
+use axum::http::header;
+use axum::response::Response;
 use axum::routing::post;
 use scomp_storage::{OAuthCodeExchange, OAuthTokenPair, OAuthTokenTtl, StoreError, hash_secret};
 
 use super::OAuthState;
-use super::util::{oauth_error_response, parse_form};
+use super::util::{json_no_store_response, oauth_error_response, parse_form};
 
 use crate::util::now_secs;
 
 /// Token route (public; public clients are PKCE-bound, no client auth).
 pub fn router() -> Router<OAuthState> {
     Router::new().route("/oauth/token", post(token))
-}
-
-/// Token endpoint responses always carry `Cache-Control: no-store`.
-fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (status, headers, Json(value)).into_response()
 }
 
 fn token_ttl(state: &OAuthState) -> OAuthTokenTtl {
@@ -35,7 +29,7 @@ fn token_ttl(state: &OAuthState) -> OAuthTokenTtl {
 }
 
 fn pair_response(pair: &OAuthTokenPair, state: &OAuthState) -> Response {
-    json_response(
+    json_no_store_response(
         StatusCode::OK,
         serde_json::json!({
             "access_token": pair.access_token.clone(),

@@ -321,6 +321,68 @@ impl Store {
         })
     }
 
+    /// Prunes stale unused DCR clients (created before `stale_before` with no
+    /// unconsumed authorization codes or tokens expiring after `stale_before`),
+    /// checks the total count against `max_clients`, and inserts `input` all
+    /// inside a single `IMMEDIATE` transaction. Returns `Ok(None)` if the cap
+    /// is still reached after pruning.
+    pub fn oauth_client_insert_capped(
+        &self,
+        input: &OAuthClientInput,
+        max_clients: usize,
+        stale_before: i64,
+    ) -> Result<Option<OAuthClient>, StoreError> {
+        let redirect_uris_json = serde_json::to_string(&input.redirect_uris)?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM oauth_clients \
+                 WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, 'unixepoch') \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM oauth_tokens t \
+                       WHERE t.client_id = oauth_clients.client_id AND t.expires_at > ?1 \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM oauth_codes c \
+                       WHERE c.client_id = oauth_clients.client_id \
+                         AND c.consumed_at IS NULL AND c.expires_at > ?1 \
+                   )",
+                params![stale_before],
+            )?;
+            let count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM oauth_clients", [], |row| row.get(0))?;
+            if usize::try_from(count).unwrap_or(usize::MAX) >= max_clients {
+                return Ok(None);
+            }
+            let result = tx.query_row(
+                &format!(
+                    "INSERT INTO oauth_clients \
+                         (client_id, name, redirect_uris_json, token_endpoint_auth_method, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now')) \
+                     RETURNING {OAUTH_CLIENT_COLUMNS}"
+                ),
+                params![
+                    input.client_id,
+                    input.name,
+                    redirect_uris_json,
+                    input.token_endpoint_auth_method,
+                ],
+                OAuthClient::from_row,
+            );
+            let client = match result {
+                Ok(client) => client?,
+                Err(err) => {
+                    return Err(map_insert_error(
+                        err,
+                        format!("oauth client '{}' already exists", input.client_id),
+                    ));
+                }
+            };
+            tx.commit()?;
+            Ok(Some(client))
+        })
+    }
+
     /// Persists a newly issued authorization code. Only the `hash_secret`
     /// digest of `input.code` is stored.
     pub fn oauth_code_insert(&self, input: &OAuthCodeInput) -> Result<(), StoreError> {
@@ -1228,6 +1290,42 @@ mod tests {
                 .oauth_access_token_verify(&hash_secret(&pair.access_token), RESOURCE, NOW)?
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_client_insert_capped_enforces_cap_and_prunes_stale_unused() -> TestResult {
+        let store = Store::open_in_memory()?;
+        // Insert two clients and backdate their created_at before stale_before.
+        store.oauth_client_insert(&client_input("stale-unused"))?;
+        store.oauth_client_insert(&client_input("stale-with-token"))?;
+        store.oauth_client_insert(&client_input("stale-with-code"))?;
+        store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE oauth_clients SET created_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        // Give one client an active token and another an unconsumed unexpired code.
+        store.oauth_token_issue("stale-with-token", RESOURCE, "mcp", TTL, NOW)?;
+        store.oauth_code_insert(&OAuthCodeInput {
+            client_id: "stale-with-code".to_owned(),
+            ..code_input("active-code", NOW + 600)
+        })?;
+
+        let stale_before = NOW - 86_400;
+        // With cap = 3, stale-unused is pruned so the new client fits.
+        let inserted = store.oauth_client_insert_capped(&client_input("new-1"), 3, stale_before)?;
+        assert!(inserted.is_some());
+        assert!(store.oauth_client_get("stale-unused")?.is_none());
+        assert!(store.oauth_client_get("stale-with-token")?.is_some());
+        assert!(store.oauth_client_get("stale-with-code")?.is_some());
+
+        // Now all 3 slots are occupied by active/fresh clients: cap rejects new insert.
+        let capped = store.oauth_client_insert_capped(&client_input("new-2"), 3, stale_before)?;
+        assert!(capped.is_none());
+        assert!(store.oauth_client_get("new-2")?.is_none());
         Ok(())
     }
 }
