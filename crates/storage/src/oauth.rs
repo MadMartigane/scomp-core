@@ -304,8 +304,7 @@ impl Store {
         let family_id = random_hex(OAUTH_FAMILY_ID_RANDOM_BYTES)?;
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let pair =
-                insert_token_pair_tx(&tx, &family_id, client_id, resource, scope, ttl, now)?;
+            let pair = insert_token_pair_tx(&tx, &family_id, client_id, resource, scope, ttl, now)?;
             tx.commit()?;
             Ok(pair)
         })
@@ -392,15 +391,8 @@ impl Store {
                  WHERE token_hash = ?1 AND revoked_at IS NULL",
                 params![refresh_hash],
             )?;
-            let pair = insert_token_pair_tx(
-                &tx,
-                &family_id,
-                &client_id,
-                &resource,
-                &scope,
-                ttl,
-                now,
-            )?;
+            let pair =
+                insert_token_pair_tx(&tx, &family_id, &client_id, &resource, &scope, ttl, now)?;
             tx.commit()?;
             Ok(Some(pair))
         })
@@ -552,7 +544,7 @@ mod tests {
     #[test]
     fn access_token_verify_enforces_resource_expiry_and_revocation() -> TestResult {
         let store = Store::open_in_memory()?;
-        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", 3600, 86_400, NOW)?;
+        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
         let access_hash = hash_secret(&pair.access_token);
 
         let info = store
@@ -595,25 +587,25 @@ mod tests {
     #[test]
     fn refresh_rotation_rotates_and_detects_reuse() -> TestResult {
         let store = Store::open_in_memory()?;
-        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", 3600, 86_400, NOW)?;
+        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
         let old_refresh_hash = hash_secret(&pair.refresh_token);
 
         // Unknown hashes and access-token hashes cannot be rotated.
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret("unknown"), NOW, 3600, 86_400)?
+                .oauth_refresh_token_rotate(&hash_secret("unknown"), NOW, TTL)?
                 .is_none()
         );
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret(&pair.access_token), NOW, 3600, 86_400)?
+                .oauth_refresh_token_rotate(&hash_secret(&pair.access_token), NOW, TTL)?
                 .is_none()
         );
 
         // Rotation revokes the old refresh token and issues a new pair in the
         // same family, atomically.
         let rotated = store
-            .oauth_refresh_token_rotate(&old_refresh_hash, NOW + 10, 3600, 86_400)?
+            .oauth_refresh_token_rotate(&old_refresh_hash, NOW + 10, TTL)?
             .ok_or("expected rotated token pair")?;
         assert_eq!(rotated.family_id, pair.family_id);
         assert_eq!(rotated.client_id, "client-1");
@@ -639,17 +631,12 @@ mod tests {
         // new refresh token is rejected as well.
         assert!(
             store
-                .oauth_refresh_token_rotate(&old_refresh_hash, NOW + 20, 3600, 86_400)?
+                .oauth_refresh_token_rotate(&old_refresh_hash, NOW + 20, TTL)?
                 .is_none()
         );
         assert!(
             store
-                .oauth_refresh_token_rotate(
-                    &hash_secret(&rotated.refresh_token),
-                    NOW + 20,
-                    3600,
-                    86_400
-                )?
+                .oauth_refresh_token_rotate(&hash_secret(&rotated.refresh_token), NOW + 20, TTL,)?
                 .is_none()
         );
         assert!(
@@ -663,10 +650,26 @@ mod tests {
     #[test]
     fn refresh_rotation_rejects_expired_refresh_token() -> TestResult {
         let store = Store::open_in_memory()?;
-        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", 3600, 60, NOW)?;
+        let pair = store.oauth_token_issue(
+            "client-1",
+            RESOURCE,
+            "mcp",
+            OAuthTokenTtl {
+                access_secs: 3600,
+                refresh_secs: 60,
+            },
+            NOW,
+        )?;
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret(&pair.refresh_token), NOW + 60, 3600, 60)?
+                .oauth_refresh_token_rotate(
+                    &hash_secret(&pair.refresh_token),
+                    NOW + 60,
+                    OAuthTokenTtl {
+                        access_secs: 3600,
+                        refresh_secs: 60
+                    }
+                )?
                 .is_none()
         );
         Ok(())
@@ -676,7 +679,7 @@ mod tests {
     fn plaintext_secrets_are_never_stored() -> TestResult {
         let store = Store::open_in_memory()?;
         store.oauth_code_insert(&code_input("code-plain", NOW + 600))?;
-        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", 3600, 86_400, NOW)?;
+        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
         store.with_conn(|conn| {
             let stored_code_hash: String =
                 conn.query_row("SELECT code_hash FROM oauth_codes", [], |row| row.get(0))?;
@@ -720,9 +723,18 @@ mod tests {
         store.oauth_code_insert(&code_input("code-expired", NOW - 1))?;
         store.oauth_code_insert(&code_input("code-live", NOW + 600))?;
         // A revoked family whose tokens are already expired, plus a live family.
-        let short_lived = store.oauth_token_issue("client-1", RESOURCE, "mcp", 10, 10, NOW)?;
+        let short_lived = store.oauth_token_issue(
+            "client-1",
+            RESOURCE,
+            "mcp",
+            OAuthTokenTtl {
+                access_secs: 10,
+                refresh_secs: 10,
+            },
+            NOW,
+        )?;
         store.oauth_family_revoke(&short_lived.family_id)?;
-        let live = store.oauth_token_issue("client-1", RESOURCE, "mcp", 3600, 86_400, NOW)?;
+        let live = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
 
         let purged = store.oauth_purge_expired(NOW + 100)?;
         // consumed code + expired code + 2 revoked expired tokens.
