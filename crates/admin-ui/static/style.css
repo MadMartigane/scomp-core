@@ -218,18 +218,47 @@
     gap: var(--space-5);
   }
 
+  /* Navigation layer: DOM order in render_dashboard drives visual, focus,
+   * and assistive-technology order — no CSS `order` properties. Header
+   * children: brand, mode switch, Sign out, menu toggle, nav panel. The
+   * base `.topbar` rule wraps at all widths (`flex-wrap: wrap`), and the
+   * base `.nav-panel` rule's `flex-basis: 100%` gives the panel its own
+   * full-width row below. */
+
+  /* Mobile-first nav panel: hidden until the menu toggle adds `.is-open`;
+   * when open it takes a full-width column row inside the wrapping topbar. */
+  .nav-panel {
+    display: none;
+    flex-basis: 100%;
+    gap: var(--space-2);
+  }
+
+  .nav-panel.is-open {
+    display: flex;
+    flex-direction: column;
+  }
+
   @media (min-width: 48rem) {
     .dashboard-shell {
       gap: var(--space-6);
     }
 
     .topbar {
-      flex-wrap: nowrap;
       padding: var(--space-3) var(--space-5);
     }
 
     .dashboard-main {
       gap: var(--space-6);
+    }
+
+    /* Always-visible horizontal tab bar on its own row — also when `.is-open`
+     * survives a mobile-to-desktop resize (later source order beats the base
+     * `.nav-panel.is-open` column rule at equal specificity). */
+    .nav-panel,
+    .nav-panel.is-open {
+      display: flex;
+      flex-direction: row;
+      overflow-x: auto;
     }
   }
 }
@@ -824,6 +853,79 @@
     text-align: center;
   }
 
+  /* Navigation & mode controls (mobile-first: full-width tap targets below
+   * 48rem; horizontal tab bar at >=48rem, see the 48rem block below). Color
+   * usage mirrors the existing `.btn--ghost` / `.badge` token pairings.
+   * Shared control chrome is declared once in a grouped rule; the per-class
+   * rules after it hold only the differing declarations. */
+  .nav-menu-toggle,
+  .nav-link,
+  .mode-option {
+    min-height: 44px;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-xs);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    letter-spacing: var(--tracking-wide);
+    text-transform: uppercase;
+    color: var(--color-text-secondary);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-out),
+      border-color var(--duration-fast) var(--ease-out),
+      color var(--duration-fast) var(--ease-out);
+  }
+
+  .nav-menu-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    background-color: var(--color-bg-elevated);
+    border: var(--border-hairline) solid var(--color-border-default);
+    white-space: nowrap;
+  }
+
+  .nav-link {
+    display: block;
+    width: 100%;
+    background-color: transparent;
+    border: var(--border-hairline) solid transparent;
+    text-align: left;
+  }
+
+  .mode-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .mode-option {
+    background-color: transparent;
+    border: var(--border-hairline) solid var(--color-border-default);
+    white-space: nowrap;
+  }
+
+  .nav-menu-toggle:hover,
+  .nav-link:hover,
+  .mode-option:hover {
+    border-color: var(--color-border-accent);
+    color: var(--color-accent-neon);
+    background-color: var(--color-accent-tint);
+  }
+
+  /* Active, pressed and expanded states share the exact `.badge` token
+   * pairing (neon text on accent tint with accent border). Placed after
+   * `:hover` so the active state wins at equal specificity. */
+  .nav-menu-toggle[aria-expanded="true"],
+  .nav-link[aria-current="true"],
+  .mode-option[aria-pressed="true"] {
+    color: var(--color-accent-neon);
+    background-color: var(--color-accent-tint);
+    border-color: var(--color-border-accent);
+  }
+
   @media (min-width: 40rem) {
     .form-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -923,6 +1025,18 @@
     .data-table td.table-actions > .btn + .btn {
       margin-left: var(--space-2);
     }
+
+    /* Desktop navigation: the menu toggle is redundant — the nav panel is
+     * always visible as a horizontal tab bar (see the layout layer); links
+     * become intrinsic-width tabs that the panel scrolls horizontally. */
+    .nav-menu-toggle {
+      display: none;
+    }
+
+    .nav-link {
+      width: auto;
+      white-space: nowrap;
+    }
   }
 
   @media (min-width: 64rem) {
@@ -933,6 +1047,16 @@
 }
 
 @layer utilities {
+  /* Author-level `[hidden]` rule. The UA `[hidden]` display rule loses to
+   * author `display` declarations (`.field`, `.form-fieldset`,
+   * `.checkbox-field` in `@layer components`) because author origin beats
+   * UA origin. `utilities` is the last declared layer, so this rule wins
+   * over every earlier layer by cascade-layer order alone. This makes both
+   * section view-switching and Simple-mode field filtering work. */
+  [hidden] {
+    display: none;
+  }
+
   .sr-only {
     position: absolute;
     width: 1px;

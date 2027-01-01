@@ -14,6 +14,7 @@ use crate::{
 };
 
 use crate::forms::{clear_status, run_row_action, set_status, status_banner, typed_input_field};
+use crate::mode::mark_advanced;
 use crate::parsers::{
     json_string_array, opt_trimmed, parse_csv_list, parse_err, parse_optional_uint,
     parse_signed_or_zero,
@@ -117,6 +118,7 @@ pub(crate) fn build_rule_payload(
 pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
     let panel = section(parent, "MCP Tools & ACP Routing Rules")?;
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
 
@@ -153,6 +155,7 @@ pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
         false,
         "Optional comma-separated backup harness names tried in order if the target harness is unavailable or unhealthy.",
     )?;
+    mark_advanced(&fallbacks_field)?;
     let (domains_field, domains_input) = typed_input_field(
         "rule-domains",
         "text",
@@ -160,6 +163,7 @@ pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
         false,
         "Comma-separated classified request domains that trigger this rule; leave blank to match any domain.",
     )?;
+    mark_advanced(&domains_field)?;
     let (keywords_field, keywords_input) = typed_input_field(
         "rule-keywords",
         "text",
@@ -167,6 +171,7 @@ pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
         false,
         "Comma-separated keywords matched against incoming request content; leave blank to ignore keywords.",
     )?;
+    mark_advanced(&keywords_field)?;
     let (mime_field, mime_input) = typed_input_field(
         "rule-mime-types",
         "text",
@@ -174,6 +179,7 @@ pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
         false,
         "Comma-separated attachment or content MIME types (for example, text/rust) that trigger this rule; leave blank to match any type.",
     )?;
+    mark_advanced(&mime_field)?;
     let (timeout_field, timeout_input) = typed_input_field(
         "rule-timeout",
         "number",
@@ -181,12 +187,14 @@ pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
         false,
         "Optional turn timeout in seconds that overrides the target harness timeout for requests matching this rule.",
     )?;
+    mark_advanced(&timeout_field)?;
     timeout_input.set_attribute("min", "1")?;
     let (perm_field, perm_select) = permission_select(
         "rule-permission",
         "Permission override",
         "Optional ACP permission policy for matching requests: Inherit uses the harness default, reject denies, allow approves.",
     )?;
+    mark_advanced(&perm_field)?;
 
     append(&grid, &id_field)?;
     append(&grid, &pos_field)?;

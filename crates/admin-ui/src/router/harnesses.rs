@@ -18,6 +18,7 @@ use crate::forms::{
     clear_status, run_row_action, set_status, status_banner, typed_checkbox_field,
     typed_input_field, typed_textarea_field, wrap_group_field,
 };
+use crate::mode::mark_advanced;
 use crate::parsers::{
     MASKED_ENV_DISPLAY, format_masked_env_lines, json_string_array, opt_trimmed, parse_csv_list,
     parse_env_lines, parse_err, parse_lines_list, parse_optional_uint, parse_required_uint,
@@ -316,6 +317,7 @@ pub(super) fn mount_into(
     sync_harnesses: HarnessSyncFn,
 ) -> Result<HarnessesView, JsValue> {
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
 
@@ -362,6 +364,7 @@ pub(super) fn mount_into(
         false,
         "Relative subpath under the server's configured assistant workdir; '.' uses the base directory.",
     )?;
+    mark_advanced(&workdir_field)?;
     workdir_input.set_value(".");
     workdir_input.set_attribute("placeholder", ".")?;
     let (timeout_field, timeout_input) = typed_input_field(
@@ -371,6 +374,7 @@ pub(super) fn mount_into(
         false,
         "Optional absolute cap on the total duration in seconds of a single ACP turn; the turn is cancelled once this cap is exceeded; leave blank to use the server default.",
     )?;
+    mark_advanced(&timeout_field)?;
     timeout_input.set_attribute("min", "1")?;
     let (idle_field, idle_input) = typed_input_field(
         "harness-idle-timeout",
@@ -379,12 +383,14 @@ pub(super) fn mount_into(
         false,
         "Optional maximum silence in seconds between progress updates before the turn is cancelled; rearmed on every progress update and must be at most the turn cap timeout; leave blank to use the server default.",
     )?;
+    mark_advanced(&idle_field)?;
     idle_input.set_attribute("min", "1")?;
     let (perm_field, perm_select) = permission_select(
         "harness-permission",
         "Permission default",
         "Default decision for ACP tool permission requests from this harness: Inherit defers to server policy, reject denies, allow approves.",
     )?;
+    mark_advanced(&perm_field)?;
 
     append(&core_grid, &name_field)?;
     append(&core_grid, &cmd_field)?;
@@ -402,18 +408,21 @@ pub(super) fn mount_into(
         "Arguments (one per line)",
         "Command-line arguments passed to the harness executable, entered one argument per line in order.",
     )?;
+    mark_advanced(&args_field)?;
     args_area.set_attribute("placeholder", "--stdio")?;
     let (env_field, env_area) = typed_textarea_field(
         "harness-env",
         "Environment (KEY=VALUE per line; existing values masked)",
         "Environment variables injected into the harness process as KEY=VALUE lines; keep masked placeholders unchanged to preserve existing secrets.",
     )?;
+    mark_advanced(&env_field)?;
     env_area.set_attribute("placeholder", "RUST_LOG=info")?;
     append(&proc_grid, &args_field)?;
     append(&proc_grid, &env_field)?;
     append(&form_el, &proc_grid)?;
 
     let (cap_fieldset, cap_grid) = fieldset("Capabilities")?;
+    mark_advanced(&cap_fieldset)?;
     let (domains_field, domains_input) = typed_input_field(
         "harness-cap-domains",
         "text",
@@ -459,6 +468,7 @@ pub(super) fn mount_into(
     append(&form_el, &cap_fieldset)?;
 
     let (hc_fieldset, hc_grid) = fieldset("Health check")?;
+    mark_advanced(&hc_fieldset)?;
     let (hc_int_field, hc_int_input) = typed_input_field(
         "harness-hc-interval",
         "number",

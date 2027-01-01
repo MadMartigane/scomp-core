@@ -12,6 +12,7 @@ use crate::forms::{
     clear_status, run_row_action, set_status, status_banner, typed_checkbox_field,
     typed_input_field, typed_textarea_field, wrap_group_field,
 };
+use crate::mode::mark_advanced;
 use crate::parsers::{opt_trimmed, parse_err, parse_optional_uint};
 use crate::{
     TableRow, append, button, call, clear_error, element, element_with_class, field, fill_table,
@@ -112,6 +113,7 @@ pub(crate) fn build_task_type_payload(
 pub(crate) fn mount(parent: &Element) -> Result<(), JsValue> {
     let panel = section(parent, "Task Types")?;
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
 
@@ -143,6 +145,7 @@ pub(crate) fn mount(parent: &Element) -> Result<(), JsValue> {
         false,
         "Optional retention time in seconds after a task finishes. Leave blank to use the server default.",
     )?;
+    mark_advanced(&ttl_field)?;
     ttl_input.set_attribute("min", "1")?;
     ttl_input.set_attribute("placeholder", "Server default")?;
 
