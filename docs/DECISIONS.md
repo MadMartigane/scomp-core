@@ -270,3 +270,76 @@ decision with Context / Decision / Consequences lines, in English.
   turn and never touches SQLite; the endpoint carries no env values,
   command args, or `HarnessError` details by construction; all dependent
   admin views share one config snapshot.
+
+## D13: Embedded OAuth 2.1 AS+RS in server-core (opt-in)
+
+- **Context**: Gemini web/mobile require standard OAuth on the MCP endpoint;
+  an external IdP would add infrastructure and a third party to the trust
+  model of a single-operator, single-binary deployment.
+- **Decision**: the authorization server and resource server behavior live in
+  `crates/server-core` and are opt-in via `[oauth] enabled` (default `false`
+  → zero behavior change).
+- **Consequences**: no new infrastructure; static Bearer tokens keep working.
+
+## D14: Opaque hashed tokens with RFC 8707 binding and rotation families
+
+- **Context**: JWT/JWKS would add crypto dependencies; RFC 8707 audience
+  binding does not mandate JWTs.
+- **Decision**: opaque tokens, SHA-256-hashed at rest; the AS records the
+  `resource` at issuance and the RS re-checks it per request; refresh tokens
+  rotate in families with reuse detection (replay revokes the family).
+- **Consequences**: no new crypto dependency; rotation is one SQLite
+  transaction.
+
+## D15: Resource-owner auth via shared admin session + login form + consent
+
+- **Context**: the admin session cookie is `SameSite=Strict`, so it is not
+  sent on the initial cross-site redirect from gemini.google.com.
+- **Decision**: `/oauth/authorize` shares the admin session map and serves its
+  own same-host HTML login form when no live session exists, then an explicit
+  consent screen.
+- **Consequences**: the operator enters the admin password once per browser
+  session on first authorize.
+
+## D16: DCR + preregistered clients; public clients only; PKCE S256 mandatory
+
+- **Context**: Google docs state Gemini web accepts both DCR and manual
+  preregistration; CLI/Antigravity prefer DCR.
+- **Decision**: `POST /oauth/register` (RFC 7591, SQLite-persisted) plus
+  `[[oauth.clients]]` config entries; public clients only
+  (`token_endpoint_auth_method = "none"`); PKCE S256 mandatory, `plain`
+  refused.
+- **Consequences**: no client secret handling; exact redirect-URI matching.
+
+## D17: Issuer resolution and resource default
+
+- **Context**: the issuer must be known before the router is assembled, but
+  the bind address is only known after binding.
+- **Decision**: explicit `oauth.issuer` wins; otherwise, when enabled and the
+  bound address is loopback, derive `http://<bound addr>`; enabled +
+  non-loopback + no issuer is a startup error. `oauth.resource` defaults to
+  `<issuer>/mcp`.
+- **Consequences**: dev works with zero config; prod requires an explicit
+  HTTPS issuer.
+
+## D18: Conditional 401 shape
+
+- **Context**: RFC 9728 §5.1 requires `resource_metadata` on 401 when OAuth
+  is in use, while existing clients/tests assert the bare header.
+- **Decision**: OAuth enabled → `WWW-Authenticate: Bearer
+  resource_metadata="<issuer>/.well-known/oauth-protected-resource"` (plus
+  `error="invalid_token"` when a token was presented but rejected); disabled
+  → legacy bare `Bearer`, byte-identical.
+- **Consequences**: all pre-existing header assertions stay green.
+
+## D19: OAuth endpoints on the MCP listener + dependency policy
+
+- **Context**: the OAuth endpoints must be public while `/mcp` stays
+  protected, on the same listener behind nginx.
+- **Decision**: OAuth routes are merged into the MCP router AFTER the auth
+  layer (axum layers apply only to earlier routes) with their own
+  Host/Origin security augmented with the issuer host/origin; nginx gains
+  `/.well-known/` and `/oauth/` location blocks. Dependencies are edges only
+  to already-locked crates (`base64`, `sha2`, `form_urlencoded`).
+- **Consequences**: no new `[[package]]` entries in Cargo.lock; discovery and
+  DCR are reachable without a Bearer token.

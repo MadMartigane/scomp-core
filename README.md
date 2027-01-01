@@ -83,6 +83,51 @@ Call `guide()` first for `{ workflow_guide, task_types: [{ name, description, us
 
 Port `8788` remains admin-session-only (`scomp_admin` cookie).
 
+## OAuth 2.1 (Gemini web/mobile)
+
+Scomp Core embeds a native OAuth 2.1 authorization server (AS) plus resource
+server (RS) behavior on the MCP endpoint, so Gemini web/mobile apps can
+connect with standard OAuth instead of a static Bearer token. OAuth is
+opt-in: `[oauth] enabled = false` (default) keeps behavior byte-identical;
+static Bearer API tokens keep working unchanged in both modes (the dual
+middleware tries static tokens first).
+
+- Enablement: `[oauth] enabled = true` plus `issuer`. On a loopback bind the
+  issuer is derived from the bound address at startup (`http://<bound
+  addr>`); a non-loopback bind without an explicit issuer is a startup
+  error.
+- Discovery: `/.well-known/oauth-protected-resource` (RFC 9728, including
+  the `/mcp` path-insertion variant) and
+  `/.well-known/oauth-authorization-server` (RFC 8414). Check with
+  `just oauth-discovery https://<host>`.
+- Registration: dynamic client registration `POST /oauth/register`
+  (RFC 7591, SQLite-persisted) or preregistered clients via
+  `[[oauth.clients]]`.
+- PKCE: S256 only (`plain` is refused).
+- Lifetimes: `access_token_ttl_secs` (default 3600), `refresh_token_ttl_secs`
+  (default 2592000), `authorization_code_ttl_secs` (default 600).
+- Refresh tokens rotate in families with reuse detection (replaying a rotated
+  token revokes the whole family). RFC 8707 resource indicators bind tokens
+  to `<issuer>/mcp`; RFC 9207 adds `iss` to the authorization response.
+- Compatibility: static Bearer API tokens are unchanged (compat path).
+
+### Connecting Gemini web/mobile
+
+Prerequisites: a personal Google account with History enabled, a browser for
+the OAuth redirect, and — for real use — public HTTPS with a trusted
+certificate (`oauth.issuer` set to the public URL). In the Gemini WEB app:
+Settings → Connected Apps → Custom apps → add the MCP server URL
+`https://<host>/mcp`, then complete the OAuth consent in the browser (admin
+password login + Approve). Tools become callable via `@`; the connection then
+also works in the Gemini mobile app.
+
+> **Honest status**: real Gemini web/mobile interoperability has NOT been
+> validated from the development environment. The redirect URI reported
+> unofficially for Gemini is
+> `https://oauth-redirect.googleusercontent.com/r/...`; prefer DCR so the
+> client registers its own redirect URIs, or preregister Google's exact URI
+> via `[[oauth.clients]]` if manual credential entry is needed.
+
 ## Configuration
 
 Every table and key is optional. Unknown keys are rejected. Relative paths in the file resolve against the file's directory; relative paths in variables resolve against the current directory. Variables override the file.
