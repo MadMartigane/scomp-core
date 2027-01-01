@@ -19,6 +19,7 @@ pub use conversations::Conversation;
 pub use memory::MemoryEntry;
 pub use oauth::{
     AccessTokenInfo, OAuthClient, OAuthClientInput, OAuthCode, OAuthCodeInput, OAuthTokenPair,
+    OAuthTokenTtl,
 };
 pub use router_config::{
     AuditDropPolicy, AuditSettings, AuditSinkKind, ClassifierKind, ClassifierSettings,

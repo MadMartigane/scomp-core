@@ -1,19 +1,37 @@
 //! Embedded OAuth 2.1 authorization server (AS) protocol module (D13-D19).
 //!
-//! Discovery and registration endpoints are merged into the MCP router
-//! after the auth layer so they stay reachable without a Bearer token
-//! (D19). `/authorize` and `/token` land in the next increment.
+//! All endpoints are merged into the MCP router after the auth layer so
+//! they stay reachable without a Bearer token (D19).
 
+pub mod authorize;
 pub mod metadata;
 pub mod pkce;
 pub mod register;
+pub mod token;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::Router;
+use scomp_admin_api::AdminState;
 use scomp_storage::Store;
 
 use crate::config::{OAuthConfig, PreregisteredClient};
+
+/// Pending consent transaction between the authorize GET and the decision
+/// POST (10-minute TTL, see `authorize`).
+#[derive(Debug, Clone)]
+pub struct PendingAuth {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uri: String,
+    pub resource: String,
+    pub scope: String,
+    pub code_challenge: String,
+    pub state: Option<String>,
+    pub created: Instant,
+}
 
 /// Shared authorization-server state, built once at startup. T5 wires it
 /// into `start_serve`; tests construct it directly.
@@ -23,12 +41,26 @@ pub struct OAuthState {
     pub issuer: String,
     pub resource: String,
     pub preregistered_clients: HashMap<String, PreregisteredClient>,
+    pub admin: AdminState,
+    pub admin_password_hash: Option<String>,
+    pub access_token_ttl_secs: u64,
+    pub refresh_token_ttl_secs: u64,
+    pub authorization_code_ttl_secs: u64,
+    pub pending: Arc<Mutex<HashMap<String, PendingAuth>>>,
 }
 
 impl OAuthState {
-    /// Builds the state from the resolved issuer/resource and the `[oauth]`
-    /// config section (preregistered clients indexed by `client_id`).
-    pub fn new(store: Store, issuer: String, resource: String, config: &OAuthConfig) -> Self {
+    /// Builds the state from the resolved issuer/resource, the `[oauth]`
+    /// config section (TTLs + preregistered clients) and the shared admin
+    /// state (sessions + password hash for the authorize login form).
+    pub fn new(
+        store: Store,
+        issuer: String,
+        resource: String,
+        config: &OAuthConfig,
+        admin: AdminState,
+        admin_password_hash: Option<String>,
+    ) -> Self {
         let preregistered_clients = config
             .clients
             .iter()
@@ -39,6 +71,12 @@ impl OAuthState {
             issuer,
             resource,
             preregistered_clients,
+            admin,
+            admin_password_hash,
+            access_token_ttl_secs: config.access_token_ttl_secs,
+            refresh_token_ttl_secs: config.refresh_token_ttl_secs,
+            authorization_code_ttl_secs: config.authorization_code_ttl_secs,
+            pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -48,16 +86,29 @@ impl OAuthState {
 pub fn router(state: OAuthState) -> Router {
     metadata::router()
         .merge(register::router())
+        .merge(authorize::router())
+        .merge(token::router())
         .with_state(state)
 }
 
 #[cfg(test)]
 pub(crate) fn test_state() -> OAuthState {
+    test_state_with_password(None)
+}
+
+#[cfg(test)]
+pub(crate) fn test_state_with_password(password: Option<&str>) -> OAuthState {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let hash = password.map(|value| scomp_admin_api::hash_password(value).unwrap());
+    let admin = AdminState::new(store.clone(), hash.clone(), dir.path().to_path_buf()).unwrap();
     OAuthState::new(
-        scomp_storage::Store::open_in_memory().unwrap(),
+        store,
         "http://127.0.0.1:8787".to_owned(),
         "http://127.0.0.1:8787/mcp".to_owned(),
         &OAuthConfig::default(),
+        admin,
+        hash,
     )
 }
 
@@ -67,6 +118,9 @@ mod tests {
 
     #[test]
     fn state_indexes_preregistered_clients_by_client_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let admin = AdminState::new(store.clone(), None, dir.path().to_path_buf()).unwrap();
         let config = OAuthConfig {
             clients: vec![PreregisteredClient {
                 client_id: "gemini-web".to_owned(),
@@ -76,10 +130,12 @@ mod tests {
             ..OAuthConfig::default()
         };
         let state = OAuthState::new(
-            scomp_storage::Store::open_in_memory().unwrap(),
+            store,
             "https://scomp.baudchon.net".to_owned(),
             "https://scomp.baudchon.net/mcp".to_owned(),
             &config,
+            admin,
+            None,
         );
         assert!(state.preregistered_clients.contains_key("gemini-web"));
         assert!(!state.preregistered_clients.contains_key("unknown"));

@@ -196,11 +196,17 @@ mod tests {
 
     #[test]
     fn state_constructs_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let admin = scomp_admin_api::AdminState::new(store.clone(), None, dir.path().to_path_buf())
+            .unwrap();
         let _ = OAuthState::new(
-            Store::open_in_memory().unwrap(),
+            store,
             "https://scomp.baudchon.net".to_owned(),
             "https://scomp.baudchon.net/mcp".to_owned(),
             &OAuthConfig::default(),
+            admin,
+            None,
         );
     }
 }
