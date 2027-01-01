@@ -231,25 +231,6 @@ fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken
     })
 }
 
-/// Splits an absolute URL into its origin (`scheme://authority`) and host
-/// part, for augmenting the Host/Origin allowlists with the issuer.
-fn url_origin_and_host(url: &str) -> (String, String) {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return (String::new(), String::new());
-    };
-    let end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed
-            .find(']')
-            .map_or(authority, |end| &bracketed[..end])
-    } else {
-        let end = authority.find(':').unwrap_or(authority.len());
-        &authority[..end]
-    };
-    (format!("{scheme}://{authority}"), host.to_owned())
-}
-
 /// D17 issuer/resource resolution plus OAuth router assembly, shared by
 /// `start_serve` and the integration tests so both exercise the same
 /// wiring. Returns the middleware auth info and the public OAuth router
@@ -265,10 +246,7 @@ fn oauth_parts(
     if !oauth_config.enabled {
         return Ok(None);
     }
-    let bind_loopback = match bound_addr.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_loopback(),
-        std::net::IpAddr::V6(ip) => ip.is_loopback(),
-    };
+    let bind_loopback = config::ip_is_loopback(bound_addr.ip());
     let issuer = match &oauth_config.issuer {
         Some(issuer) => issuer.clone(),
         None if bind_loopback => format!("http://{bound_addr}"),
@@ -290,7 +268,12 @@ fn oauth_parts(
         oauth_config,
         admin_state,
     );
-    let (issuer_origin, issuer_host) = url_origin_and_host(&issuer);
+    let Some((issuer_origin, issuer_host)) = config::url_origin_and_host(&issuer) else {
+        return Err(ConfigError::Invalid {
+            name: "oauth.issuer".to_owned(),
+            message: "oauth.issuer must be an absolute URL with a valid authority".to_owned(),
+        });
+    };
     let mut hosts = allowed_hosts.to_vec();
     hosts.push(issuer_host);
     let mut origins = allowed_origins.to_vec();

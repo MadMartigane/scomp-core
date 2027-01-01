@@ -265,7 +265,7 @@ fn split_list(value: &str) -> Vec<String> {
 }
 
 /// Loopback check shared by URL hosts and bind addresses: 127.0.0.0/8 and ::1.
-fn ip_is_loopback(ip: IpAddr) -> bool {
+pub(crate) fn ip_is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback(),
         IpAddr::V6(ip) => ip.is_loopback(),
@@ -300,6 +300,19 @@ fn split_absolute_url(value: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((scheme, host))
+}
+
+/// Splits an absolute HTTP(S) URL into its origin (`scheme://authority`)
+/// and host. Returns `None` for missing or malformed authority/host.
+pub(crate) fn url_origin_and_host(value: &str) -> Option<(String, String)> {
+    let (scheme, host) = split_absolute_url(value)?;
+    let authority = value
+        .split_once("://")?
+        .1
+        .split(&['/', '?', '#'][..])
+        .next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    Some((format!("{scheme}://{authority}"), host.to_owned()))
 }
 
 /// Validates an OAuth URL (issuer or redirect URI): an absolute URL with
@@ -1264,5 +1277,26 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
         let config = parse_with("", &no_env)?;
         assert_eq!(config.oauth.resource, None);
         Ok(())
+    }
+
+    #[test]
+    fn url_origin_and_host_parses_and_rejects() {
+        assert_eq!(
+            url_origin_and_host("https://scomp.baudchon.net"),
+            Some((
+                "https://scomp.baudchon.net".to_owned(),
+                "scomp.baudchon.net".to_owned()
+            ))
+        );
+        assert_eq!(
+            url_origin_and_host("http://127.0.0.1:8787/mcp"),
+            Some(("http://127.0.0.1:8787".to_owned(), "127.0.0.1".to_owned()))
+        );
+        assert_eq!(
+            url_origin_and_host("http://[::1]:8787"),
+            Some(("http://[::1]:8787".to_owned(), "::1".to_owned()))
+        );
+        assert_eq!(url_origin_and_host("not-a-url"), None);
+        assert_eq!(url_origin_and_host("https://"), None);
     }
 }
