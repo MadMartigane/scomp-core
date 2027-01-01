@@ -78,7 +78,6 @@ async fn register(
         StatusCode::CREATED,
         Json(json!({
             "client_id": client.client_id,
-            "client_id_issued_at": client.created_at,
             "client_name": client.name,
             "redirect_uris": client.redirect_uris,
             "grant_types": ["authorization_code", "refresh_token"],
@@ -132,7 +131,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         let client_id = body["client_id"].as_str().unwrap();
         assert!(!client_id.is_empty());
-        assert!(body["client_id_issued_at"].is_string());
+        assert!(body.get("client_id_issued_at").is_none());
         assert_eq!(body["token_endpoint_auth_method"], "none");
         let stored = store.oauth_client_get(client_id).unwrap();
         assert!(stored.is_some());

@@ -79,6 +79,12 @@ fn append_state_and_iss(
     query.append_pair("iss", &state.issuer);
 }
 
+/// Joins an already serialized authorization response to a registered redirect URI.
+fn response_redirect_uri(redirect_uri: &str, query: String) -> String {
+    let separator = if redirect_uri.contains('?') { '&' } else { '?' };
+    format!("{redirect_uri}{separator}{query}")
+}
+
 struct RegisteredClient {
     name: String,
     redirect_uris: Vec<String>,
@@ -238,6 +244,10 @@ async fn authorize_decision(
         return error_response(StatusCode::UNAUTHORIZED, "access_denied");
     }
     let params = parse_form(&body);
+    let decision = params.get("decision").map(|value| value.as_str());
+    if decision != Some("approve") && decision != Some("deny") {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
     let Some(txn_id) = params.get("txn_id") else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
@@ -251,17 +261,13 @@ async fn authorize_decision(
             _ => return error_response(StatusCode::BAD_REQUEST, "invalid_request"),
         }
     };
-    if params
-        .get("decision")
-        .map(|value| value == "deny")
-        .unwrap_or(false)
-    {
+    if decision == Some("deny") {
         let mut query = form_urlencoded::Serializer::new(String::new());
         query.append_pair("error", "access_denied");
         append_state_and_iss(&mut query, &state, &pending.state);
         return redirect_response(
             StatusCode::FOUND,
-            &format!("{}?{}", pending.redirect_uri, query.finish()),
+            &response_redirect_uri(&pending.redirect_uri, query.finish()),
             None,
         );
     }
@@ -288,7 +294,7 @@ async fn authorize_decision(
     append_state_and_iss(&mut query, &state, &pending.state);
     redirect_response(
         StatusCode::FOUND,
-        &format!("{}?{}", pending.redirect_uri, query.finish()),
+        &response_redirect_uri(&pending.redirect_uri, query.finish()),
         None,
     )
 }
@@ -317,6 +323,35 @@ mod tests {
                 token_endpoint_auth_method: "none".to_owned(),
             })
             .unwrap();
+    }
+
+    fn register_query_client(state: &mut OAuthState) {
+        state.preregistered_clients.insert(
+            "client-1".to_owned(),
+            crate::config::PreregisteredClient {
+                client_id: "client-1".to_owned(),
+                name: "Test client".to_owned(),
+                redirect_uris: vec!["https://a.test/cb?next=1&x=2".to_owned()],
+            },
+        );
+    }
+
+    fn query_with_existing_redirect() -> String {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("response_type", "code");
+        query.append_pair("client_id", "client-1");
+        query.append_pair("redirect_uri", "https://a.test/cb?next=1&x=2");
+        query.append_pair("code_challenge", "abc");
+        query.append_pair("code_challenge_method", "S256");
+        query.append_pair("state", "xyz");
+        query.finish()
+    }
+
+    fn location_params(location: &str) -> std::collections::HashMap<String, String> {
+        let query = location.split_once('?').unwrap().1;
+        form_urlencoded::parse(query.as_bytes())
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect()
     }
 
     async fn get_authorize(state: OAuthState, query: &str, cookie: Option<&str>) -> Response {
@@ -448,6 +483,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_decisions_preserve_pending_transaction() {
+        for decision in [None, Some(""), Some("unknown")] {
+            let state = test_state_with_password(Some("secret"));
+            register_client(&state);
+            let cookie = login_cookie(state.clone(), "secret").await;
+            let response = get_authorize(state.clone(), QUERY, Some(&cookie)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let txn_id = {
+                let map = state.pending.lock().unwrap();
+                map.keys().next().unwrap().clone()
+            };
+            let body = match decision {
+                Some(value) => format!("txn_id={txn_id}&decision={value}"),
+                None => format!("txn_id={txn_id}"),
+            };
+            let response = post_form(
+                state.clone(),
+                "/oauth/authorize/decision",
+                &body,
+                Some(&cookie),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(header::LOCATION));
+            let response_body = body_text(response).await;
+            assert!(response_body.contains("invalid_request"));
+            assert!(!response_body.contains("code="));
+            assert!(state.pending.lock().unwrap().contains_key(&txn_id));
+
+            // The same transaction remains approvable after each invalid attempt.
+            let response = post_form(
+                state,
+                "/oauth/authorize/decision",
+                &format!("txn_id={txn_id}&decision=approve"),
+                Some(&cookie),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert!(response.headers().contains_key(header::LOCATION));
+        }
+    }
+
+    #[tokio::test]
     async fn approve_redirects_with_code_state_and_iss() {
         let state = test_state_with_password(Some("secret"));
         register_client(&state);
@@ -513,6 +591,76 @@ mod tests {
         assert!(location.contains("error=access_denied"));
         assert!(location.contains("state=xyz"));
         assert!(location.contains("iss="));
+    }
+
+    #[tokio::test]
+    async fn approve_preserves_existing_redirect_query() {
+        let mut state = test_state_with_password(Some("secret"));
+        register_query_client(&mut state);
+        let cookie = login_cookie(state.clone(), "secret").await;
+        let query = query_with_existing_redirect();
+        let response = get_authorize(state.clone(), &query, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let txn_id = {
+            let map = state.pending.lock().unwrap();
+            map.keys().next().unwrap().clone()
+        };
+        let response = post_form(
+            state.clone(),
+            "/oauth/authorize/decision",
+            &format!("txn_id={txn_id}&decision=approve"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("https://a.test/cb?next=1&x=2&"));
+        let params = location_params(location);
+        assert_eq!(params.get("next").map(|value| value.as_str()), Some("1"));
+        assert_eq!(params.get("x").map(|value| value.as_str()), Some("2"));
+        assert!(params.get("code").is_some_and(|code| !code.is_empty()));
+        assert_eq!(params.get("state").map(|value| value.as_str()), Some("xyz"));
+        assert_eq!(
+            params.get("iss").map(|value| value.as_str()),
+            Some(state.issuer.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn deny_preserves_existing_redirect_query() {
+        let mut state = test_state_with_password(Some("secret"));
+        register_query_client(&mut state);
+        let cookie = login_cookie(state.clone(), "secret").await;
+        let query = query_with_existing_redirect();
+        let response = get_authorize(state.clone(), &query, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let txn_id = {
+            let map = state.pending.lock().unwrap();
+            map.keys().next().unwrap().clone()
+        };
+        let response = post_form(
+            state.clone(),
+            "/oauth/authorize/decision",
+            &format!("txn_id={txn_id}&decision=deny"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("https://a.test/cb?next=1&x=2&"));
+        let params = location_params(location);
+        assert_eq!(params.get("next").map(|value| value.as_str()), Some("1"));
+        assert_eq!(params.get("x").map(|value| value.as_str()), Some("2"));
+        assert_eq!(
+            params.get("error").map(|value| value.as_str()),
+            Some("access_denied")
+        );
+        assert!(!params.contains_key("code"));
+        assert_eq!(params.get("state").map(|value| value.as_str()), Some("xyz"));
+        assert_eq!(
+            params.get("iss").map(|value| value.as_str()),
+            Some(state.issuer.as_str())
+        );
     }
 
     #[test]
