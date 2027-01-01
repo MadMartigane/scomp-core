@@ -12,8 +12,13 @@ database = "data/scomp.db"
 # .agents/skills/) plus the runtime directories projects/, harnesses/,
 # and memory/ created by `just init`.
 workdir = "workspace"
-# Turn timeout in seconds (at least 1); the turn is cancelled after it.
-turn_timeout_secs = 600
+# Absolute turn cap in seconds (at least 1): the turn or session load is
+# cancelled once this total duration is exceeded, regardless of activity.
+turn_timeout_secs = 3600
+# Idle timeout in seconds (at least 1, at most turn_timeout_secs): the idle
+# deadline is rearmed on every sign of life from the harness; the turn is
+# cancelled after this much silence.
+turn_idle_timeout_secs = 600
 # Default answer to session/request_permission: "reject" or "allow".
 permission_default = "reject"
 

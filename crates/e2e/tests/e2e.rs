@@ -77,11 +77,22 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(turn_timeout_secs: u64, permission_default: &str, fake_args: &[&str]) -> Self {
-        Self::with_options(turn_timeout_secs, permission_default, fake_args, &[], None)
+        // Derive the idle timeout from the cap: both deadlines stay equal, which
+        // preserves the previous fixed-deadline behavior for every existing test
+        // and satisfies the `idle <= cap` config validation.
+        Self::with_options(
+            turn_timeout_secs,
+            turn_timeout_secs,
+            permission_default,
+            fake_args,
+            &[],
+            None,
+        )
     }
 
     fn with_options(
         turn_timeout_secs: u64,
+        turn_idle_timeout_secs: u64,
         permission_default: &str,
         fake_args: &[&str],
         allowed_origins: &[&str],
@@ -105,6 +116,7 @@ impl TestEnv {
 [assistant]
 workdir = "assistant"
 turn_timeout_secs = {turn_timeout_secs}
+turn_idle_timeout_secs = {turn_idle_timeout_secs}
 permission_default = "{permission_default}"
 
 [http]
@@ -129,6 +141,7 @@ bind = "127.0.0.1:0"
                     enabled: true,
                     workdir: None,
                     turn_timeout_secs: None,
+                    turn_idle_timeout_secs: None,
                     permission_default: None,
                     capabilities: scomp_storage::HarnessCapabilities::default(),
                     health_check: scomp_storage::HarnessHealthCheck::default(),
@@ -158,6 +171,7 @@ bind = "127.0.0.1:0"
         admin_password_hash: Option<&str>,
     ) -> Self {
         let env = Self::with_options(
+            turn_timeout_secs,
             turn_timeout_secs,
             permission_default,
             fake_args,
@@ -1158,9 +1172,11 @@ async fn permission_request_gets_default_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turn_timeout_cancels_the_turn() {
+async fn turn_idle_timeout_cancels_the_turn() {
     within(async {
-        let env = TestEnv::new(1, "reject", &[]);
+        // Idle 1s < cap 60s: the silent "sleep" turn (no session updates) must
+        // be cut by the idle deadline with the pinned idle message.
+        let env = TestEnv::with_options(60, 1, "reject", &[], &[], None);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
         let client = http_client(&running, &secret).await;
@@ -1168,7 +1184,39 @@ async fn turn_timeout_cancels_the_turn() {
         let started = Instant::now();
         let snapshot = ask(&client, "sleep", Some(&id)).await;
         let text = task_error_of(&snapshot);
-        assert_eq!(text, "turn timed out after 1s and was cancelled");
+        assert_eq!(
+            text,
+            "turn timed out after 1s of inactivity and was cancelled"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let (answer, _) = answer_of(&ask(&client, "session", Some(&id)).await);
+        assert!(answer.ends_with("cancelled=1"), "{answer}");
+        let _ = client.cancel().await;
+        running.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_cap_timeout_cancels_active_turn() {
+    within(async {
+        // Idle 1s < cap 2s: the "progress-loop" turn emits a sign-of-life chunk
+        // every ~200 ms, rearming the idle deadline, so the turn survives past
+        // 1s and is cut only by the absolute 2s cap with the pinned cap message.
+        let env = TestEnv::with_options(2, 1, "reject", &[], &[], None);
+        let running = start_serve(env.config()).await.unwrap();
+        let (_, secret) = env.store().token_create("e2e").unwrap();
+        let client = http_client(&running, &secret).await;
+        let (_, id) = answer_of(&ask(&client, "hello", None).await);
+        let started = Instant::now();
+        let snapshot = ask(&client, "progress-loop", Some(&id)).await;
+        let text = task_error_of(&snapshot);
+        assert_eq!(text, "turn exceeded its total cap of 2s and was cancelled");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "turn was cut before the progress chunks could rearm the idle deadline: {:?}",
+            started.elapsed()
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
         let (answer, _) = answer_of(&ask(&client, "session", Some(&id)).await);
         assert!(answer.ends_with("cancelled=1"), "{answer}");
@@ -1230,7 +1278,7 @@ async fn http_validates_host_and_allowed_origins() {
         );
         running.shutdown().await;
 
-        let env = TestEnv::with_options(60, "reject", &[], &["http://allowed.example"], None);
+        let env = TestEnv::with_options(60, 60, "reject", &[], &["http://allowed.example"], None);
         let running = start_serve(env.config()).await.unwrap();
         let (_, secret) = env.store().token_create("e2e").unwrap();
         let url = format!("http://{}/mcp", running.mcp_addr);
@@ -1401,6 +1449,7 @@ database = \"custom/scomp.db\"
 [assistant]
 workdir = \"custom-assistant\"
 turn_timeout_secs = 42
+turn_idle_timeout_secs = 30
 permission_default = \"allow\"
 
 [http]
@@ -1427,6 +1476,7 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$keep$hash\"
     let loaded = config::load(Some(&cfg_path), &|_| None).unwrap();
     assert_eq!(loaded.database, dir.path().join("custom/scomp.db"));
     assert_eq!(loaded.assistant.turn_timeout_secs, 42);
+    assert_eq!(loaded.assistant.turn_idle_timeout_secs, 30);
     assert_eq!(loaded.http.allowed_hosts, ["custom.local"]);
     assert_eq!(loaded.http.allowed_origins, ["https://ui.local"]);
     assert_eq!(
@@ -1558,7 +1608,7 @@ async fn admin_api_end_to_end_with_mcp() {
             .trim()
             .to_owned();
 
-        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let env = TestEnv::with_options(60, 60, "reject", &[], &[], Some(&hash));
         let running = start_serve(env.config()).await.unwrap();
         let admin_base = format!("http://{}", running.admin_addr);
         let mcp_url = format!("http://{}/mcp", running.mcp_addr);
@@ -1788,6 +1838,7 @@ async fn harness_model_is_read_from_sqlite() {
                     enabled: record.enabled,
                     workdir: record.workdir,
                     turn_timeout_secs: record.turn_timeout_secs,
+                    turn_idle_timeout_secs: record.turn_idle_timeout_secs,
                     permission_default: record.permission_default,
                     capabilities: record.capabilities,
                     health_check: record.health_check,
@@ -1820,7 +1871,8 @@ async fn acp_load_session_replays_turns_and_rejects_no_load() {
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 env: std::collections::BTreeMap::new(),
                 workdir: dir.path().to_path_buf(),
-                turn_timeout: Duration::from_secs(30),
+                turn_idle_timeout: Duration::from_secs(30),
+                turn_cap_timeout: Duration::from_secs(30),
                 permission_default: PermissionDefault::Reject,
                 mcp_servers: Vec::new(),
                 model: None,
@@ -1919,7 +1971,8 @@ async fn acp_load_session_rejects_concurrent_cold_ask() {
             ],
             env: std::collections::BTreeMap::new(),
             workdir: dir.path().to_path_buf(),
-            turn_timeout: Duration::from_secs(5),
+            turn_idle_timeout: Duration::from_secs(5),
+            turn_cap_timeout: Duration::from_secs(5),
             permission_default: PermissionDefault::Reject,
             mcp_servers: Vec::new(),
             model: None,
@@ -1950,7 +2003,7 @@ async fn acp_load_session_rejects_concurrent_cold_ask() {
 #[tokio::test(flavor = "multi_thread")]
 async fn acp_load_timeout_resets_connection_without_cancelling() {
     use scomp_acp_bridge::{
-        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault,
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault, TimeoutCause,
     };
 
     within(async {
@@ -1965,14 +2018,76 @@ async fn acp_load_timeout_resets_connection_without_cancelling() {
             ],
             env: std::collections::BTreeMap::new(),
             workdir: dir.path().to_path_buf(),
-            turn_timeout: Duration::from_secs(1),
+            turn_idle_timeout: Duration::from_secs(1),
+            turn_cap_timeout: Duration::from_secs(30),
             permission_default: PermissionDefault::Reject,
             mcp_servers: Vec::new(),
             model: None,
         });
 
         let error = harness.load_session("hang".to_owned()).await.unwrap_err();
-        assert!(matches!(error, HarnessError::LoadTimedOut(1)));
+        assert!(
+            matches!(
+                error,
+                HarnessError::LoadTimedOut {
+                    cause: TimeoutCause::Idle,
+                    secs: 1
+                }
+            ),
+            "expected idle load timeout, got {error:?}"
+        );
+        assert!(!cancel_log.exists());
+
+        let loaded = harness.load_session("other".to_owned()).await.unwrap();
+        assert_eq!(loaded.session_id, "other");
+        assert!(loaded.items.is_empty());
+        harness.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_load_cap_timeout_resets_connection_while_replaying() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault, TimeoutCause,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let cancel_log = dir.path().join("cancel.log");
+        let harness = AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: vec![
+                "--load-stream-hang".to_owned(),
+                "--cancel-log".to_owned(),
+                cancel_log.to_string_lossy().into_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_idle_timeout: Duration::from_secs(1),
+            turn_cap_timeout: Duration::from_secs(2),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        });
+
+        let started = std::time::Instant::now();
+        let error = harness.load_session("hang".to_owned()).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "replay chunks must rearm the 1s idle deadline until the 2s cap, elapsed={elapsed:?}"
+        );
+        assert!(
+            matches!(
+                error,
+                HarnessError::LoadTimedOut {
+                    cause: TimeoutCause::Cap,
+                    secs: 2
+                }
+            ),
+            "expected cap load timeout, got {error:?}"
+        );
         assert!(!cancel_log.exists());
 
         let loaded = harness.load_session("other".to_owned()).await.unwrap();
@@ -1998,7 +2113,8 @@ async fn acp_harness_exposes_wait_free_runtime_status() {
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
             workdir: dir.path().to_path_buf(),
-            turn_timeout: Duration::from_secs(30),
+            turn_idle_timeout: Duration::from_secs(30),
+            turn_cap_timeout: Duration::from_secs(30),
             permission_default: PermissionDefault::Reject,
             mcp_servers: Vec::new(),
             model: None,
@@ -2108,7 +2224,7 @@ async fn admin_conversation_history_replays_and_returns_501_when_unsupported() {
         let http = reqwest::Client::new();
 
         // Default fake-acp-agent supports session/load replay.
-        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let env = TestEnv::with_options(60, 60, "reject", &[], &[], Some(&hash));
         let running = start_serve(env.config()).await.unwrap();
         let admin_base = format!("http://{}", running.admin_addr);
         let (_, secret) = env.store().token_create("e2e-history").unwrap();
@@ -2162,7 +2278,7 @@ async fn admin_conversation_history_replays_and_returns_501_when_unsupported() {
         running.shutdown().await;
 
         // --no-load advertises loadSession: false and must return 501 Not Implemented.
-        let env = TestEnv::with_options(60, "reject", &["--no-load"], &[], Some(&hash));
+        let env = TestEnv::with_options(60, 60, "reject", &["--no-load"], &[], Some(&hash));
         let running = start_serve(env.config()).await.unwrap();
         let admin_base = format!("http://{}", running.admin_addr);
         let (_, secret) = env.store().token_create("e2e-no-load").unwrap();
@@ -2222,7 +2338,7 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
         let http = reqwest::Client::new();
 
         // Default fake-acp-agent supports session/load replay.
-        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let env = TestEnv::with_options(60, 60, "reject", &[], &[], Some(&hash));
         let running = start_serve(env.config()).await.unwrap();
         let mcp_base = format!("http://{}", running.mcp_addr);
         let admin_base = format!("http://{}", running.admin_addr);
@@ -2356,7 +2472,7 @@ async fn mcp_conversation_history_requires_bearer_token_and_replays_or_501() {
         running.shutdown().await;
 
         // --no-load advertises loadSession: false and must return 501 Not Implemented.
-        let env = TestEnv::with_options(60, "reject", &["--no-load"], &[], Some(&hash));
+        let env = TestEnv::with_options(60, 60, "reject", &["--no-load"], &[], Some(&hash));
         let running = start_serve(env.config()).await.unwrap();
         let mcp_base = format!("http://{}", running.mcp_addr);
         let (_, secret_valid) = env.store().token_create("e2e-mcp-no-load").unwrap();
@@ -2403,7 +2519,7 @@ async fn hot_task_type_lifecycle_updates_guide_and_tools_list() {
             .trim()
             .to_owned();
 
-        let env = TestEnv::with_options(60, "reject", &[], &[], Some(&hash));
+        let env = TestEnv::with_options(60, 60, "reject", &[], &[], Some(&hash));
         let running = start_serve(env.config()).await.unwrap();
         let admin_base = format!("http://{}", running.admin_addr);
         let http = reqwest::Client::new();

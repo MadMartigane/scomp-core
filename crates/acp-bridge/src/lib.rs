@@ -130,6 +130,40 @@ impl FromStr for PermissionDefault {
     }
 }
 
+/// Why a turn or session load hit its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutCause {
+    /// No sign of life (routed session update or replayed item) for the whole
+    /// idle window.
+    Idle,
+    /// The absolute total-duration cap was reached, regardless of activity.
+    Cap,
+}
+
+impl TimeoutCause {
+    /// Message for a timed-out `ask` turn.
+    fn turn_message(self, secs: u64) -> String {
+        match self {
+            Self::Idle => {
+                format!("turn timed out after {secs}s of inactivity and was cancelled")
+            }
+            Self::Cap => format!("turn exceeded its total cap of {secs}s and was cancelled"),
+        }
+    }
+
+    /// Message for a timed-out `session/load`.
+    fn load_message(self, secs: u64) -> String {
+        match self {
+            Self::Idle => format!(
+                "session load timed out after {secs}s of inactivity and the harness connection was reset"
+            ),
+            Self::Cap => format!(
+                "session load exceeded its total cap of {secs}s and the harness connection was reset"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
     #[error("failed to start harness \"{command}\": {reason}")]
@@ -142,10 +176,10 @@ pub enum HarnessError {
     ResumeUnsupported,
     #[error("the harness does not support session/load")]
     LoadUnsupported,
-    #[error("turn timed out after {0}s and was cancelled")]
-    TimedOut(u64),
-    #[error("session load timed out after {0}s and the harness connection was reset")]
-    LoadTimedOut(u64),
+    #[error("{message}", message = cause.turn_message(*secs))]
+    TimedOut { secs: u64, cause: TimeoutCause },
+    #[error("{message}", message = cause.load_message(*secs))]
+    LoadTimedOut { secs: u64, cause: TimeoutCause },
     #[error("session history exceeds the replay item or byte limit")]
     ReplayTooLarge,
     #[error("the turn was cancelled by the harness")]
@@ -215,5 +249,53 @@ mod tests {
     #[test]
     fn harness_is_object_safe() {
         fn _accepts(_: std::sync::Arc<dyn Harness>) {}
+    }
+
+    #[test]
+    fn timeout_messages_are_distinct_and_pinned() {
+        let idle_turn = HarnessError::TimedOut {
+            secs: 5,
+            cause: TimeoutCause::Idle,
+        }
+        .to_string();
+        let cap_turn = HarnessError::TimedOut {
+            secs: 5,
+            cause: TimeoutCause::Cap,
+        }
+        .to_string();
+        let idle_load = HarnessError::LoadTimedOut {
+            secs: 5,
+            cause: TimeoutCause::Idle,
+        }
+        .to_string();
+        let cap_load = HarnessError::LoadTimedOut {
+            secs: 5,
+            cause: TimeoutCause::Cap,
+        }
+        .to_string();
+
+        assert_eq!(
+            idle_turn,
+            "turn timed out after 5s of inactivity and was cancelled"
+        );
+        assert_eq!(
+            cap_turn,
+            "turn exceeded its total cap of 5s and was cancelled"
+        );
+        assert_eq!(
+            idle_load,
+            "session load timed out after 5s of inactivity and the harness connection was reset"
+        );
+        assert_eq!(
+            cap_load,
+            "session load exceeded its total cap of 5s and the harness connection was reset"
+        );
+
+        let messages = [idle_turn, cap_turn, idle_load, cap_load];
+        for (index, message) in messages.iter().enumerate() {
+            for other in messages.iter().skip(index + 1) {
+                assert_ne!(message, other, "timeout messages must be pairwise distinct");
+            }
+        }
     }
 }

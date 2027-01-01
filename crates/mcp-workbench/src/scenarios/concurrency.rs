@@ -164,7 +164,9 @@ pub(super) async fn run_timeout_cancel(ctx: &ScenarioContext) -> ScenarioOutcome
             ctx.broadcaster.clone(),
         )
         .await?;
-        let expected_err = "turn timed out after 1s and was cancelled";
+        // idle == cap == 1s here (render_sandbox_toml emits idle = cap); with the
+        // acp-bridge cap-dominance rule, simultaneous expiry reports the Cap cause.
+        let expected_err = "turn exceeded its total cap of 1s and was cancelled";
         let timeout_ok = !sleep_resp.ok && sleep_resp.error.as_deref() == Some(expected_err);
         steps.push(step(
             "Server times out and cancels sleep turn",

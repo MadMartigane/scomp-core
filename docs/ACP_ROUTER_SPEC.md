@@ -228,7 +228,7 @@ The proposed `crates/acp-router` crate (`package.name = "scomp-acp-router"`) is 
 - **Backward-Compatible Extensions**:
   - Derive `serde::Serialize` on `PermissionDefault` (`crates/acp-bridge/src/lib.rs:59`, which currently only derives `Deserialize`) so `ExecutionConstraints` and `RoutingDecision` can serialize `Option<PermissionDefault>`.
   - Expose negotiated `AgentCapabilities` (`crates/acp-bridge/src/acp.rs:54`) via a non-breaking default method on `Harness` (`fn capabilities(&self) -> Option<AgentCapabilities> { None }`) and `AcpHarness::capabilities(&self)` backed by an `Arc<std::sync::Mutex<Option<AgentCapabilities>>>` updated on `AcpHarness::start()` after `initialize`, so `CapabilityRegistry` can inspect `load_session`, `session_capabilities.resume`, and `mcp_capabilities.http` via `Arc<dyn Harness>` without locking `live`.
-  - Extend `Turn` (`crates/acp-bridge/src/lib.rs:22-27`) with optional `turn_timeout: Option<Duration>` (overriding `AcpHarnessConfig.turn_timeout` per rule), optional `permission_override: Option<PermissionDefault>`, and optional `meta: Option<serde_json::Map<String, serde_json::Value>>` for W3C `traceparent` and `correlation_id` propagation into `PromptRequest._meta`.
+  - Extend `Turn` (`crates/acp-bridge/src/lib.rs:22-27`) with optional `turn_timeout: Option<Duration>` (overriding `AcpHarnessConfig.turn_cap_timeout` / `turn_idle_timeout` per rule), optional `permission_override: Option<PermissionDefault>`, and optional `meta: Option<serde_json::Map<String, serde_json::Value>>` for W3C `traceparent` and `correlation_id` propagation into `PromptRequest._meta`.
   - **Per-Session `PermissionDefault` Tracking in `Sinks`/`TurnGuard` (`crates/acp-bridge/src/acp.rs:29,106-117,363-384`)**: Expand `Sinks` from `HashMap<SessionId, UnboundedSender<SessionUpdate>>` to `HashMap<SessionId, SessionTurnState>` storing both `updates: UnboundedSender<SessionUpdate>` and `permission_default: PermissionDefault`. `TurnGuard::register()` records `turn.permission_override.unwrap_or(self.config.permission_default)` under `session_id`, and `AcpHarness::start()`'s `on_receive_request` closure looks up `&request.session_id` in `sinks` (falling back to `self.config.permission_default`) rather than capturing one connection-wide `permission_default`.
   - **Extend `TurnOutcome` (`crates/acp-bridge/src/lib.rs:31-34`) with `stop_reason: CompletionStopReason`**: Define `CompletionStopReason` (`EndTurn`, `MaxTokens`, `MaxTurnRequests`) in `scomp-acp-bridge` (re-exported by `scomp-acp-router`), and update `AcpHarness::ask_inner()` (`crates/acp-bridge/src/acp.rs:312-319`) to populate `stop_reason` from `StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests` instead of discarding it (while `StopReason::Refusal` and `StopReason::Cancelled` return `HarnessError::Refused` and `HarnessError::Cancelled`, and any unrecognized future `#[non_exhaustive]` `StopReason` returns `HarnessError::Protocol`).
   - **Add `HarnessError::Disconnected(String)` (`crates/acp-bridge/src/lib.rs:99-114`)**: Returned by `AcpHarness::ask_inner()` when `open_session()` or `session/prompt` fails and `connection.termination().is_some()` is `true`, rather than collapsing mid-turn transport drops into `HarnessError::Protocol(String)`.
@@ -284,7 +284,8 @@ Existing fields (`command`, `args`, `env` in `crates/server-core/src/config.rs:3
 | `env` | `BTreeMap<String, String>` | `{}` | Environment variables injected into the child process. |
 | `enabled` | `bool` | `true` | Allows disabling a harness without deleting its block. |
 | `workdir` | `Option<PathBuf>` | `assistant.workdir` | Optional per-harness working directory override (canonicalized on load). |
-| `turn_timeout_secs` | `Option<u64>` | `assistant.turn_timeout_secs` | Per-harness turn timeout override (`>= 1`). |
+| `turn_timeout_secs` | `Option<u64>` | `assistant.turn_timeout_secs` | Per-harness global cap override on total turn/session-load duration (`>= 1`). |
+| `turn_idle_timeout_secs` | `Option<u64>` | `assistant.turn_idle_timeout_secs` | Per-harness idle timeout override (`>= 1`); the resolved value is clamped to the effective cap with a warning when it exceeds it. |
 | `permission_default` | `Option<PermissionDefault>` | `assistant.permission_default` | Per-harness `session/request_permission` default (`"reject"` or `"allow"`). |
 | `capabilities.domains` | `Vec<String>` | `[]` | Declarative task domains (e.g., `["security_audit", "code_review"]`). |
 | `capabilities.tags` | `Vec<String>` | `[]` | Fine-grained capability tags (e.g., `["patch_proposal", "rust"]`). |
@@ -330,7 +331,10 @@ default_harness = "omp"
 
 [assistant]
 workdir = "assistant"
-turn_timeout_secs = 600
+# Global cap on total turn/session-load duration (absolute, never reset).
+turn_timeout_secs = 3600
+# Idle timeout: rearmed on every sign of life; must be <= the cap.
+turn_idle_timeout_secs = 600
 permission_default = "reject"
 
 [http]
@@ -565,7 +569,7 @@ stateDiagram-v2
     SessionOpening --> Failed : "ResumeUnsupported or protocol error"
     PromptRunning --> Draining : "PromptResponse received"
     PromptRunning --> Cancelling : "Client cancel or TurnGuard::drop"
-    PromptRunning --> TimedOut : "turn_timeout expired -> session/cancel"
+    PromptRunning --> TimedOut : "idle or cap deadline expired -> session/cancel"
     PromptRunning --> Failed : "Transport EOF or StopReason::Refusal"
     Cancelling --> Failed : "StopReason::Cancelled or CANCEL_GRACE (10s)"
     TimedOut --> Failed : "CANCEL_GRACE (10s) elapsed"
@@ -597,19 +601,28 @@ stateDiagram-v2
 
 - **Trigger**: The child agent process crashes (`SIGSEGV`/`SIGKILL`) or closes stdout/stdin mid-turn while `session/prompt` is in flight.
 - **Router & Bridge Behavior**:
-  1. `connection.send_request(PromptRequest).block_task()` (or `open_session()`) fails while `connection.termination().is_some()` is `true`; `ask_inner()` detects the terminated connection and returns `HarnessError::Disconnected(reason)`.
+  1. `connection.send_request(PromptRequest).block_task()` (or `open_session()`) fails while `connection.termination().is_some()` is `true`; `ask_inner()` detects the terminated connection and returns `HarnessError::Protocol(reason)` — transport failures are collapsed into `Protocol`; a dedicated `HarnessError::Disconnected` variant is **roadmap** (see §2.4).
   2. `TurnGuard::drop()` runs automatically on unwind/return, removes `session_id` from `Sinks`, and attempts `session/cancel` (ignoring send errors on a dead pipe).
   3. `HarnessRegistry` records a health failure on the harness and drops the dead `Live` handle (`dead.task.abort()` on next `connection_for()`).
-  4. **No Silent Retry**: Because the agent may have executed non-idempotent tool calls or `note` writes prior to crashing, `AcpRouter` **never** silently retries a mid-turn process drop. It maps `HarnessError::Disconnected` to `RouterError::UpstreamDisconnected`, emits `AuditEvent::RequestFailed` (`ROUTER_UPSTREAM_DISCONNECTED`), and returns HTTP `502` / JSON-RPC `-32008` (`Retryability::SafeWithBackoff` for the caller).
+  4. **No Silent Retry**: Because the agent may have executed non-idempotent tool calls or `note` writes prior to crashing, `AcpRouter` **never** silently retries a mid-turn process drop. It maps the disconnected-harness error — roadmap `HarnessError::Disconnected`, today surfaced as `HarnessError::Protocol` — to `RouterError::UpstreamDisconnected`, emits `AuditEvent::RequestFailed` (`ROUTER_UPSTREAM_DISCONNECTED`), and returns HTTP `502` / JSON-RPC `-32008` (`Retryability::SafeWithBackoff` for the caller).
 
 ### 5.3 Execution Timeout
 
-- **Trigger**: `tokio::time::sleep(turn_timeout)` (`deadline` in `acp.rs:290-307`) fires before `session/prompt` completes.
-- **Router & Bridge Behavior**:
-  1. `ask_inner()` calls `turn_guard.cancel()`, which sends ACP `session/cancel` (`CancelNotification`) exactly once (`std::mem::take(&mut self.needs_cancel)`).
-  2. The bridge awaits `tokio::time::timeout(CANCEL_GRACE, &mut prompt)` (`CANCEL_GRACE = 10s`, `acp.rs:26,305`) to give the agent a bounded window to clean up and acknowledge cancellation.
-  3. Regardless of whether the agent responds within `CANCEL_GRACE`, `ask_inner()` returns `HarnessError::TimedOut(secs)` and `TurnGuard::drop()` removes `session_id` from `Sinks`. If the agent ignored `session/cancel` and remains wedged, `HarnessRegistry` may recycle the harness connection via `shutdown_inner()`.
-  4. `AcpRouter` emits `AuditEvent::TurnTimedOut` (including elapsed `duration_ms` and progress chunk count) and returns `ROUTER_TURN_TIMEOUT` (HTTP `504` / JSON-RPC `-32006`).
+Turns (`ask_inner`) and session loads (`load_session_inner`) in `crates/acp-bridge/src/acp.rs` run under **dual deadlines** held by the crate-private `TurnDeadlines` helper:
+
+- **Idle deadline** — `assistant.turn_idle_timeout_secs` (default `600` s; per-harness override `turn_idle_timeout_secs`): a resettable `tokio::time::Sleep` rearmed via `Sleep::reset` on every **sign of life**. A sign of life is any session update routed to the turn by `route_update`, which records its elapsed timestamp in the per-turn `ActivityMark` (`start` + `AtomicU64` storing `elapsed_nanos + 1`) **before** `try_send` — so updates **dropped on channel saturation** (`TrySendError::Full`) count as life too — or, for `session/load`, any replayed item (`ReplaySink::record` calls `self.activity.mark()`). A flooding harness is therefore never cut for inactivity; it is bounded only by the cap.
+- **Cap deadline** — `assistant.turn_timeout_secs` (default `3600` s; per-harness override `turn_timeout_secs`): an absolute total-duration `Sleep` created once and never reset, regardless of activity.
+
+Per-harness resolution clamps the effective idle to the effective cap (`idle = min(idle, cap)` with a `tracing::warn!`), so the cap deadline is always ≥ the idle deadline; global config pairs are hard-validated at load (`idle ≤ cap`, otherwise `ConfigError::Invalid`).
+
+- **Trigger**: both loops delegate deadline handling to `TurnDeadlines::wait(&activity)`, which polls `ActivityMark` on entry, waits on `idle_sleep` and `cap_sleep`, and rearms `idle_sleep` to `event_at + idle` (never extending past the latest event timestamp). When `idle_sleep` expires, `wait` performs one boundary-race re-check via `poll_activity` and otherwise returns `idle_timeout_cause()`. **Cap dominance (implemented)**: when both deadlines expire at the same instant (only possible when idle == cap — `TurnDeadlines::new` builds both sleeps from a single `start` via `sleep_until`, so the two deadlines are exactly equal), `cap_elapsed()` (clock compared against `cap_sleep.deadline()`) is then true, so `TimeoutCause::Cap` is reported deterministically regardless of which arm the un-biased `tokio::select!` picked; the cap arm itself is unconditional. Pinned by the paused-time tests `simultaneous_idle_and_cap_expiry_always_reports_cap` (100× loop over `TurnDeadlines::wait`) and `idle_only_expiry_still_reports_idle`.
+- **Behavior on expiry** — the same cancel sequence for both causes (`TurnGuard::timeout_error`): detach the update sink, send ACP `session/cancel` (`CancelNotification`) exactly once (`TurnGuard::cancel`, via `std::mem::take(&mut self.needs_cancel)`), await the prompt response up to `CANCEL_GRACE = 10 s`, then return the error; `TurnGuard::drop()` removes `session_id` from `Sinks`. `load_session_inner` instead recycles the connection via `recycle_connection(generation)` and sends **no** `session/cancel`.
+- **Distinct errors per cause** — `HarnessError::TimedOut { secs, cause }` / `HarnessError::LoadTimedOut { secs, cause }` with `TimeoutCause::{Idle, Cap}` (`crates/acp-bridge/src/lib.rs`), with these exact messages:
+  - idle turn: `turn timed out after {secs}s of inactivity and was cancelled`
+  - cap turn: `turn exceeded its total cap of {secs}s and was cancelled`
+  - idle load: `session load timed out after {secs}s of inactivity and the harness connection was reset`
+  - cap load: `session load exceeded its total cap of {secs}s and the harness connection was reset`
+- **Router layer (roadmap)**: the proposed `crates/acp-router` crate is not implemented yet; audit events (e.g. `AuditEvent::TurnTimedOut`) and the HTTP/JSON-RPC mapping (`ROUTER_TURN_TIMEOUT`, HTTP `504` / JSON-RPC `-32006`; see §8.2) are proposed design. Bridge errors propagate generically via their `Display` strings.
 
 ### 5.4 Client-Initiated Cancellation
 
@@ -629,18 +642,19 @@ sequenceDiagram
     participant Agent as "SpecializedAgent"
     participant Audit as "AuditDispatcher"
 
-    Note over Client,Audit: Scenario 5.3: Execution Timeout
-    Router->>Harness: ask_inner(turn_timeout=300s)
+    Note over Client,Audit: Scenario 5.3: Execution Timeout (dual deadlines)
+    Router->>Harness: ask_inner(turn; idle=600s, cap=3600s)
     Harness->>Agent: ACP session/prompt
-    Agent-->>Harness: ACP session/update (partial progress)
-    Note over Harness: deadline (300s) expires
-    Harness->>Harness: turn_guard.cancel() (needs_cancel = false)
+    Agent-->>Harness: ACP session/update (sign of life: rearms idle deadline)
+    Note over Harness: idle deadline rearmed on every sign of life<br/>(incl. updates dropped on channel saturation);<br/>cap deadline is absolute, never reset
+    Note over Harness: idle sleep (silence) or cap sleep (total duration) expires
+    Harness->>Harness: TurnGuard::timeout_error: detach sink, cancel() once
     Harness--)Agent: ACP session/cancel (CancelNotification)
     Harness->>Harness: await prompt up to CANCEL_GRACE (10s)
     Harness->>Harness: TurnGuard::drop() removes session_id from Sinks
-    Harness-->>Router: Err(HarnessError::TimedOut(300))
-    Router-)Audit: try_send(AuditEvent::TurnTimedOut)
-    Router-->>Client: ROUTER_TURN_TIMEOUT (HTTP 504 / -32006)
+    Harness-->>Router: Err(HarnessError::TimedOut { secs, cause: Idle | Cap })
+    Router-)Audit: try_send(AuditEvent::TurnTimedOut) [roadmap]
+    Router-->>Client: ROUTER_TURN_TIMEOUT (HTTP 504 / -32006) [roadmap]
 
     Note over Client,Audit: Scenario 5.4: Client-Initiated Cancellation
     Client-xRouter: Transport stream dropped / notifications/cancelled
@@ -1474,9 +1488,9 @@ pub enum RouterError {
 | `ConversationHarnessMismatch` | `ROUTER_CONVERSATION_HARNESS_MISMATCH` | `-32003` | `409` | `Never` | `allow_conversation_reroute = false` and pinned harness disabled/removed |
 | `SessionBusy` | `ROUTER_SESSION_BUSY` | `-32004` | `409` | `SafeWithBackoff` | `HarnessError::Busy` |
 | `AgentUnavailable` | `ROUTER_AGENT_UNAVAILABLE` | `-32005` | `503` | `SafeWithBackoff` | `HarnessError::Spawn` / circuit breaker open (including pinned enabled harness) |
-| `TurnTimedOut` | `ROUTER_TURN_TIMEOUT` | `-32006` | `504` | `SafeWithBackoff` | `HarnessError::TimedOut(secs)` |
+| `TurnTimedOut` | `ROUTER_TURN_TIMEOUT` | `-32006` | `504` | `SafeWithBackoff` | `HarnessError::TimedOut { secs, cause }` (cause = `Idle` or `Cap`) |
 | `TurnCancelled` | `ROUTER_TURN_CANCELLED` | `-32007` | `499` | `Never` | `HarnessError::Cancelled` / client drop |
-| `UpstreamDisconnected` | `ROUTER_UPSTREAM_DISCONNECTED` | `-32008` | `502` | `SafeWithBackoff` | `HarnessError::Disconnected` (when `connection.termination().is_some()` in `ask_inner`) |
+| `UpstreamDisconnected` | `ROUTER_UPSTREAM_DISCONNECTED` | `-32008` | `502` | `SafeWithBackoff` | roadmap: no `HarnessError::Disconnected` variant exists yet; mid-turn transport drops currently surface as `HarnessError::Protocol` (see `UpstreamProtocol`) |
 | `ResumeUnsupported` | `ROUTER_RESUME_UNSUPPORTED` | `-32009` | `422` | `AfterRebind` | `HarnessError::ResumeUnsupported` |
 | `NoEligibleAgent` | `ROUTER_NO_ELIGIBLE_AGENT` | `-32010` | `422` | `Never` | `RoutingPolicy::select` finds no candidate |
 | `AgentRefused` | `ROUTER_AGENT_REFUSED` | `-32011` | `422` | `Never` | `HarnessError::Refused` (`StopReason::Refusal`) |
