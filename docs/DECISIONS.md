@@ -357,3 +357,17 @@ decision with Context / Decision / Consequences lines, in English.
   `OAuthState::resolve_resource`).
 - **Consequences**: consistent RFC 9207 error responses; MCP clients that
   omit `resource` now receive tokens bound to the configured resource.
+
+## D21: Atomic code exchange and rotation client binding (A2a #5/#6)
+
+- **Context**: Review findings #5/#6 (lot A2a): the code grant checked the
+  binding and PKCE after consuming the code, so a mismatch burned the code;
+  the refresh rotation checked the client after the transaction.
+- **Decision**: `Store::oauth_code_exchange` runs binding + PKCE checks
+  inside one Immediate SQLite transaction before consume + pair insert (a
+  mismatch leaves the code usable; replay remains single-use), and
+  `oauth_refresh_token_rotate` takes the expected `client_id`, checked
+  inside the transaction before any mutation (a mismatch leaves the family
+  untouched; matching-client reuse detection still revokes the family).
+- **Consequences**: mismatches no longer destroy codes or sessions; external
+  OAuth behavior is unchanged for well-formed requests.

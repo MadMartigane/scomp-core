@@ -3,7 +3,10 @@
 //! returned exactly once at issuance and are never stored; only their
 //! `hash_secret` digests persist in SQLite.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 
 use crate::router_config::map_insert_error;
 use crate::{Store, StoreError, hash_secret, random_hex};
@@ -195,6 +198,42 @@ fn revoke_family_tx(tx: &Transaction<'_>, family_id: &str) -> Result<usize, Stor
     )?)
 }
 
+/// RFC 7636 verifier syntax: 43..=128 unreserved characters (ASCII
+/// alphanumeric or `-`, `.`, `_`, `~`).
+fn valid_code_verifier(verifier: &str) -> bool {
+    let bytes = verifier.as_bytes();
+    (43..=128).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// RFC 7636 S256 code challenge: base64url-no-pad of SHA-256(verifier).
+fn s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Constant-time comparison of two byte strings; lengths must be equal.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= *x ^ *y;
+    }
+    diff == 0
+}
+
+/// Verifies a PKCE S256 pair per RFC 7636: the method must be `S256`, the
+/// verifier must satisfy the RFC 7636 syntax and its S256 challenge must
+/// match `challenge` (constant-time comparison).
+fn verify_pkce_s256(method: &str, challenge: &str, verifier: &str) -> bool {
+    method == "S256"
+        && valid_code_verifier(verifier)
+        && constant_time_eq(s256_challenge(verifier).as_bytes(), challenge.as_bytes())
+}
+
 impl Store {
     /// Persists a DCR client, returning `StoreError::Conflict` when
     /// `client_id` is already registered.
@@ -270,6 +309,8 @@ impl Store {
     /// Atomically consumes a single-use authorization code: the row is marked
     /// `consumed_at` only when it is not consumed yet and not expired, so a
     /// second consume returns `None`. Returns the consumed row on success.
+    /// The token endpoint exchanges codes via [`Store::oauth_code_exchange`],
+    /// which additionally verifies the client binding and PKCE S256.
     pub fn oauth_code_consume(
         &self,
         code_hash: &str,
@@ -287,6 +328,75 @@ impl Store {
                     OAuthCode::from_row,
                 )
                 .optional()?)
+        })
+    }
+
+    /// Exchanges an authorization code for a new access + refresh token pair in
+    /// a single transaction: the code row is loaded only when unconsumed and
+    /// unexpired, the client, redirect URI, resource and PKCE S256 verifier are
+    /// verified before any write, and only then is the code consumed and a
+    /// fresh token pair inserted under a new `family_id`. Any check failure
+    /// returns `Ok(None)` without burning the code; a replay after a
+    /// successful exchange returns `Ok(None)`.
+    // The parameter list is fixed by the token-endpoint contract (review
+    // finding #5); keep every exchange parameter explicit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn oauth_code_exchange(
+        &self,
+        code_hash: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        resource: &str,
+        code_verifier: &str,
+        ttl: OAuthTokenTtl,
+        now: i64,
+    ) -> Result<Option<OAuthTokenPair>, StoreError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let code = tx
+                .query_row(
+                    &format!(
+                        "SELECT {OAUTH_CODE_COLUMNS} FROM oauth_codes \
+                         WHERE code_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2"
+                    ),
+                    params![code_hash, now],
+                    OAuthCode::from_row,
+                )
+                .optional()?;
+            let Some(code) = code else {
+                return Ok(None);
+            };
+            if code.client_id != client_id
+                || code.redirect_uri != redirect_uri
+                || code.resource != resource
+                || !verify_pkce_s256(
+                    &code.code_challenge_method,
+                    &code.code_challenge,
+                    code_verifier,
+                )
+            {
+                return Ok(None);
+            }
+            let consumed = tx.execute(
+                "UPDATE oauth_codes SET consumed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+                 WHERE code_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2",
+                params![code_hash, now],
+            )?;
+            if consumed != 1 {
+                return Ok(None);
+            }
+            let family_id = random_hex(OAUTH_FAMILY_ID_RANDOM_BYTES)?;
+            let pair = insert_token_pair_tx(
+                &tx,
+                &family_id,
+                &code.client_id,
+                &code.resource,
+                &code.scope,
+                ttl,
+                now,
+            )?;
+            tx.commit()?;
+            Ok(Some(pair))
         })
     }
 
@@ -342,7 +452,8 @@ impl Store {
     }
 
     /// Rotates a refresh token in a single transaction:
-    /// - unknown, non-refresh or expired token → `Ok(None)` (invalid grant);
+    /// - unknown, non-refresh, expired or client-mismatched token → `Ok(None)`
+    ///   (invalid grant) with no mutation;
     /// - already revoked token → the whole `family_id` is revoked (reuse
     ///   detection) and `Ok(None)` is returned;
     /// - otherwise the old refresh row is revoked and a new access + refresh
@@ -351,6 +462,7 @@ impl Store {
     pub fn oauth_refresh_token_rotate(
         &self,
         refresh_hash: &str,
+        expected_client_id: &str,
         now: i64,
         ttl: OAuthTokenTtl,
     ) -> Result<Option<OAuthTokenPair>, StoreError> {
@@ -376,6 +488,9 @@ impl Store {
             let Some((family_id, client_id, resource, scope, expires_at, revoked_at)) = old else {
                 return Ok(None);
             };
+            if client_id != expected_client_id {
+                return Ok(None);
+            }
             if expires_at <= now {
                 return Ok(None);
             }
@@ -459,6 +574,23 @@ mod tests {
             resource: RESOURCE.to_owned(),
             scope: "mcp".to_owned(),
             code_challenge: "challenge".to_owned(),
+            code_challenge_method: "S256".to_owned(),
+            expires_at,
+        }
+    }
+
+    /// RFC 7636 Appendix B verifier and its S256 challenge.
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const VERIFIER_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    fn exchange_code_input(code: &str, expires_at: i64) -> OAuthCodeInput {
+        OAuthCodeInput {
+            code: code.to_owned(),
+            client_id: "client-1".to_owned(),
+            redirect_uri: "https://client.example/cb".to_owned(),
+            resource: RESOURCE.to_owned(),
+            scope: "mcp".to_owned(),
+            code_challenge: VERIFIER_CHALLENGE.to_owned(),
             code_challenge_method: "S256".to_owned(),
             expires_at,
         }
@@ -593,19 +725,19 @@ mod tests {
         // Unknown hashes and access-token hashes cannot be rotated.
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret("unknown"), NOW, TTL)?
+                .oauth_refresh_token_rotate(&hash_secret("unknown"), "client-1", NOW, TTL)?
                 .is_none()
         );
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret(&pair.access_token), NOW, TTL)?
+                .oauth_refresh_token_rotate(&hash_secret(&pair.access_token), "client-1", NOW, TTL)?
                 .is_none()
         );
 
         // Rotation revokes the old refresh token and issues a new pair in the
         // same family, atomically.
         let rotated = store
-            .oauth_refresh_token_rotate(&old_refresh_hash, NOW + 10, TTL)?
+            .oauth_refresh_token_rotate(&old_refresh_hash, "client-1", NOW + 10, TTL)?
             .ok_or("expected rotated token pair")?;
         assert_eq!(rotated.family_id, pair.family_id);
         assert_eq!(rotated.client_id, "client-1");
@@ -631,12 +763,17 @@ mod tests {
         // new refresh token is rejected as well.
         assert!(
             store
-                .oauth_refresh_token_rotate(&old_refresh_hash, NOW + 20, TTL)?
+                .oauth_refresh_token_rotate(&old_refresh_hash, "client-1", NOW + 20, TTL)?
                 .is_none()
         );
         assert!(
             store
-                .oauth_refresh_token_rotate(&hash_secret(&rotated.refresh_token), NOW + 20, TTL,)?
+                .oauth_refresh_token_rotate(
+                    &hash_secret(&rotated.refresh_token),
+                    "client-1",
+                    NOW + 20,
+                    TTL
+                )?
                 .is_none()
         );
         assert!(
@@ -664,6 +801,7 @@ mod tests {
             store
                 .oauth_refresh_token_rotate(
                     &hash_secret(&pair.refresh_token),
+                    "client-1",
                     NOW + 60,
                     OAuthTokenTtl {
                         access_secs: 3600,
@@ -751,6 +889,121 @@ mod tests {
                 .oauth_access_token_verify(&hash_secret(&live.access_token), RESOURCE, NOW + 100)?
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn code_exchange_verifies_pkce_and_is_single_use() -> TestResult {
+        // The S256 helper matches the RFC 7636 Appendix B vector.
+        assert_eq!(s256_challenge(VERIFIER), VERIFIER_CHALLENGE);
+        let store = Store::open_in_memory()?;
+        store.oauth_code_insert(&exchange_code_input("code-x", NOW + 600))?;
+        let code_hash = hash_secret("code-x");
+
+        // A syntactically valid but wrong verifier is rejected without
+        // burning the code.
+        let wrong_verifier = "a".repeat(43);
+        assert!(
+            store
+                .oauth_code_exchange(
+                    &code_hash,
+                    "client-1",
+                    "https://client.example/cb",
+                    RESOURCE,
+                    &wrong_verifier,
+                    TTL,
+                    NOW,
+                )?
+                .is_none()
+        );
+        // The correct exchange succeeds and returns the bound pair.
+        let pair = store
+            .oauth_code_exchange(
+                &code_hash,
+                "client-1",
+                "https://client.example/cb",
+                RESOURCE,
+                VERIFIER,
+                TTL,
+                NOW,
+            )?
+            .ok_or("expected exchanged token pair")?;
+        assert_eq!(pair.client_id, "client-1");
+        assert_eq!(pair.resource, RESOURCE);
+        assert_eq!(pair.scope, "mcp");
+        assert_eq!(pair.access_expires_at, NOW + TTL.access_secs);
+        assert_eq!(pair.refresh_expires_at, NOW + TTL.refresh_secs);
+        // Replay after a successful exchange is rejected.
+        assert!(
+            store
+                .oauth_code_exchange(
+                    &code_hash,
+                    "client-1",
+                    "https://client.example/cb",
+                    RESOURCE,
+                    VERIFIER,
+                    TTL,
+                    NOW,
+                )?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn code_exchange_rejects_mismatched_binding_without_burning() -> TestResult {
+        let store = Store::open_in_memory()?;
+        store.oauth_code_insert(&exchange_code_input("code-y", NOW + 600))?;
+        let code_hash = hash_secret("code-y");
+        let exchange = |client: &str, redirect: &str, resource: &str| {
+            store.oauth_code_exchange(&code_hash, client, redirect, resource, VERIFIER, TTL, NOW)
+        };
+        // Wrong client, redirect URI and resource are each rejected.
+        assert!(exchange("other-client", "https://client.example/cb", RESOURCE)?.is_none());
+        assert!(exchange("client-1", "https://evil.example/cb", RESOURCE)?.is_none());
+        assert!(
+            exchange(
+                "client-1",
+                "https://client.example/cb",
+                "https://other.example/mcp"
+            )?
+            .is_none()
+        );
+        // No token rows were inserted: no orphan pair.
+        store.with_conn(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM oauth_tokens", [], |row| row.get(0))?;
+            assert_eq!(count, 0);
+            Ok(())
+        })?;
+        // The code is not burned: the correct exchange still succeeds.
+        assert!(exchange("client-1", "https://client.example/cb", RESOURCE)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_rotate_rejects_wrong_expected_client_without_mutation() -> TestResult {
+        let store = Store::open_in_memory()?;
+        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
+        let refresh_hash = hash_secret(&pair.refresh_token);
+
+        // Wrong expected client is rejected without any mutation.
+        assert!(
+            store
+                .oauth_refresh_token_rotate(&refresh_hash, "other-client", NOW, TTL)?
+                .is_none()
+        );
+        store.with_conn(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM oauth_tokens", [], |row| row.get(0))?;
+            assert_eq!(count, 2, "no orphan pair after client mismatch");
+            Ok(())
+        })?;
+        // The old refresh token remains usable with the correct client.
+        let rotated = store
+            .oauth_refresh_token_rotate(&refresh_hash, "client-1", NOW + 10, TTL)?
+            .ok_or("expected rotated pair")?;
+        assert_eq!(rotated.family_id, pair.family_id);
         Ok(())
     }
 }

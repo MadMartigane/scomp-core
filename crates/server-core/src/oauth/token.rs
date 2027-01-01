@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use scomp_storage::{OAuthTokenPair, OAuthTokenTtl, hash_secret};
 
-use super::{OAuthState, pkce};
+use super::OAuthState;
 
 /// Token route (public; public clients are PKCE-bound, no client auth).
 pub fn router() -> Router<OAuthState> {
@@ -82,32 +82,19 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
             let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
                 return error(StatusCode::BAD_REQUEST, "invalid_target");
             };
-            // Atomic single-use consume of the hashed code.
-            let consumed = match state.store.oauth_code_consume(&hash_secret(&code), now) {
-                Ok(Some(consumed)) => consumed,
-                _ => return error(StatusCode::BAD_REQUEST, "invalid_grant"),
-            };
-            if consumed.client_id != client_id
-                || consumed.redirect_uri != redirect_uri
-                || consumed.resource != resource
-            {
-                return error(StatusCode::BAD_REQUEST, "invalid_grant");
-            }
-            if !pkce::verify_s256(
-                &code_verifier,
-                &consumed.code_challenge,
-                &consumed.code_challenge_method,
-            ) {
-                return error(StatusCode::BAD_REQUEST, "invalid_grant");
-            }
-            match state.store.oauth_token_issue(
+            // Atomic code exchange: binding + PKCE checks inside one
+            // Immediate transaction before consume + pair insert (A2a #5).
+            match state.store.oauth_code_exchange(
+                &hash_secret(&code),
                 &client_id,
+                &redirect_uri,
                 &resource,
-                &consumed.scope,
+                &code_verifier,
                 token_ttl(&state),
                 now,
             ) {
-                Ok(pair) => pair_response(&pair, &state),
+                Ok(Some(pair)) => pair_response(&pair, &state),
+                Ok(None) => error(StatusCode::BAD_REQUEST, "invalid_grant"),
                 Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
             }
         }
@@ -116,16 +103,21 @@ async fn token(State(state): State<OAuthState>, body: Bytes) -> Response {
             else {
                 return error(StatusCode::BAD_REQUEST, "invalid_request");
             };
-            let Some(resource) = state.resolve_resource(get("resource").as_deref()) else {
+            // The optional resource indicator is validated against the
+            // configured default; rotation preserves the resource bound at
+            // issuance (A2a #6).
+            if state.resolve_resource(get("resource").as_deref()).is_none() {
                 return error(StatusCode::BAD_REQUEST, "invalid_target");
-            };
-            // Rotation with family reuse detection inside one transaction.
+            }
+            // Rotation with client binding inside the transaction before
+            // mutation; reuse detection unchanged.
             match state.store.oauth_refresh_token_rotate(
                 &hash_secret(&refresh_token),
+                &client_id,
                 now,
                 token_ttl(&state),
             ) {
-                Ok(Some(pair)) if pair.client_id == client_id => pair_response(&pair, &state),
+                Ok(Some(pair)) => pair_response(&pair, &state),
                 _ => error(StatusCode::BAD_REQUEST, "invalid_grant"),
             }
         }
@@ -141,6 +133,7 @@ mod tests {
     use scomp_storage::{OAuthCodeInput, random_hex};
     use tower::ServiceExt;
 
+    use crate::oauth::pkce;
     use crate::oauth::test_state;
 
     /// RFC 7636 Appendix B verifier (43 unreserved chars).
@@ -228,22 +221,33 @@ mod tests {
         let state = test_state();
         let code = issue_code(&state);
         let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let (status, body) = post_token(state, &exchange_body(&code, other, RESOURCE)).await;
+        // Wrong verifier → 400 invalid_grant, and the code is NOT burned.
+        let (status, body) =
+            post_token(state.clone(), &exchange_body(&code, other, RESOURCE)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_grant");
+        // Retrying the SAME code with the correct verifier succeeds.
+        let (status, body) = post_token(state, &exchange_body(&code, VERIFIER, RESOURCE)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["access_token"].is_string());
     }
 
     #[tokio::test]
     async fn wrong_resource_is_rejected() {
         let state = test_state();
         let code = issue_code(&state);
+        // Wrong resource → 400 invalid_target; the code is NOT burned
+        // (rejected before the storage exchange).
         let (status, body) = post_token(
-            state,
+            state.clone(),
             &exchange_body(&code, VERIFIER, "http://other.test/mcp"),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_target");
+        // Correct retry with the same code succeeds.
+        let (status, _) = post_token(state, &exchange_body(&code, VERIFIER, RESOURCE)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -319,5 +323,51 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_target");
+    }
+
+    #[tokio::test]
+    async fn wrong_client_and_redirect_do_not_burn_code() {
+        let state = test_state();
+        let resource = form_urlencoded::byte_serialize(RESOURCE.as_bytes()).collect::<String>();
+        // Wrong client_id → 400 invalid_grant, code intact.
+        let code = issue_code(&state);
+        let body = format!(
+            "grant_type=authorization_code&client_id=client-2&code={code}&redirect_uri=https%3A%2F%2Fa.test%2Fcb&code_verifier={VERIFIER}&resource={resource}"
+        );
+        let (status, body_json) = post_token(state.clone(), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json["error"], "invalid_grant");
+        let (status, _) =
+            post_token(state.clone(), &exchange_body(&code, VERIFIER, RESOURCE)).await;
+        assert_eq!(status, StatusCode::OK);
+        // Wrong redirect_uri → 400 invalid_grant, code intact.
+        let code = issue_code(&state);
+        let body = format!(
+            "grant_type=authorization_code&client_id=client-1&code={code}&redirect_uri=https%3A%2F%2Fevil.test%2Fcb&code_verifier={VERIFIER}&resource={resource}"
+        );
+        let (status, body_json) = post_token(state.clone(), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json["error"], "invalid_grant");
+        let (status, _) = post_token(state, &exchange_body(&code, VERIFIER, RESOURCE)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn refresh_wrong_client_does_not_destroy_session() {
+        let state = test_state();
+        let refresh_token = exchange(&state).await;
+        // Wrong client_id → 400 invalid_grant, family/session untouched.
+        let wrong = format!(
+            "grant_type=refresh_token&client_id=client-2&refresh_token={refresh_token}&resource={}",
+            form_urlencoded::byte_serialize(RESOURCE.as_bytes()).collect::<String>()
+        );
+        let (status, body) = post_token(state.clone(), &wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_grant");
+        // The SAME old refresh token with the correct client still rotates.
+        let (status, body) = post_token(state, &refresh_body(&refresh_token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["access_token"].is_string());
+        assert!(body["refresh_token"].is_string());
     }
 }
