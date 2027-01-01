@@ -6,10 +6,12 @@ mod auth;
 pub mod history;
 mod router_routes;
 mod routes;
+mod runtime_status_routes;
 mod task_types_routes;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -41,6 +43,7 @@ pub struct AdminState {
     sessions: Arc<Mutex<HashMap<String, Instant>>>,
     base_workdir: Arc<PathBuf>,
     harness: Option<(Arc<str>, Arc<dyn scomp_acp_bridge::Harness>)>,
+    active_task_counter: Option<Arc<AtomicU64>>,
 }
 
 impl AdminState {
@@ -68,6 +71,7 @@ impl AdminState {
             sessions: Arc::default(),
             base_workdir: Arc::new(canonical_workdir),
             harness: None,
+            active_task_counter: None,
         })
     }
 
@@ -79,6 +83,14 @@ impl AdminState {
         harness: Arc<dyn scomp_acp_bridge::Harness>,
     ) -> Self {
         self.harness = Some((harness_name, harness));
+        self
+    }
+
+    /// Attaches the active-task counter handle so the runtime status endpoint
+    /// can report in-flight tasks without touching the task registry.
+    #[must_use]
+    pub fn with_active_task_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.active_task_counter = Some(counter);
         self
     }
 }

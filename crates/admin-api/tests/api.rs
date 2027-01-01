@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -2254,6 +2256,13 @@ impl scomp_acp_bridge::Harness for StubHarness {
     fn shutdown(&self) -> scomp_acp_bridge::BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+
+    fn status(&self) -> scomp_acp_bridge::HarnessStatus {
+        scomp_acp_bridge::HarnessStatus {
+            spawned: true,
+            active_turns: 2,
+        }
+    }
 }
 
 fn app_with_harness(
@@ -2261,15 +2270,39 @@ fn app_with_harness(
     harness_name: &str,
     load_result: fn(String) -> StubLoadResult,
 ) -> Result<Router, Box<dyn std::error::Error>> {
+    app_with_harness_and_optional_counter(store, harness_name, load_result, None)
+}
+
+fn app_with_harness_and_counter(
+    store: &Store,
+    harness_name: &str,
+    load_result: fn(String) -> StubLoadResult,
+    counter: Arc<AtomicU64>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    app_with_harness_and_optional_counter(store, harness_name, load_result, Some(counter))
+}
+
+/// Canonical construction path for test apps with a stub harness; the
+/// active-task counter handle is attached only when `counter` is `Some`.
+fn app_with_harness_and_optional_counter(
+    store: &Store,
+    harness_name: &str,
+    load_result: fn(String) -> StubLoadResult,
+    counter: Option<Arc<AtomicU64>>,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let state = AdminState::new(
         store.clone(),
         Some(hash_password(PASSWORD)?),
         std::env::temp_dir(),
     )?
     .with_harness(
-        std::sync::Arc::from(harness_name),
-        std::sync::Arc::new(StubHarness { load_result }),
+        Arc::from(harness_name),
+        Arc::new(StubHarness { load_result }),
     );
+    let state = match counter {
+        Some(counter) => state.with_active_task_counter(counter),
+        None => state,
+    };
     Ok(router(state))
 }
 
@@ -2742,6 +2775,87 @@ async fn task_types_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::e
         assert_eq!(res.status, StatusCode::NOT_FOUND, "{method} {uri}");
         assert_eq!(res.cache_control.as_deref(), Some("no-store"));
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_status_requires_auth() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    let app = app_with_harness_and_counter(
+        &store,
+        "omp",
+        |_| StubLoadResult::Unsupported,
+        Arc::new(AtomicU64::new(0)),
+    )?;
+
+    let reply = call(&app, "GET", "/api/runtime/status", None, None).await?;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_status_unavailable_without_harness_or_counter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    let app = app(&store)?;
+    let cookie = login(&app).await?;
+
+    let reply = call(&app, "GET", "/api/runtime/status", Some(&cookie), None).await?;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(reply.body, json!({ "error": "runtime status unavailable" }));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_status_unavailable_without_counter() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    let app = app_with_harness(&store, "omp", |_| StubLoadResult::Unsupported)?;
+    let cookie = login(&app).await?;
+
+    let reply = call(&app, "GET", "/api/runtime/status", Some(&cookie), None).await?;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(reply.body, json!({ "error": "runtime status unavailable" }));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_status_reports_harness_and_active_tasks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let store = Store::open_in_memory()?;
+    let counter = Arc::new(AtomicU64::new(0));
+    counter.store(3, Ordering::Relaxed);
+    let app =
+        app_with_harness_and_counter(&store, "omp", |_| StubLoadResult::Unsupported, counter)?;
+    let cookie = login(&app).await?;
+
+    let reply = call(&app, "GET", "/api/runtime/status", Some(&cookie), None).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        reply.body,
+        json!({
+            "active_harness": {
+                "name": "omp",
+                "spawned": true,
+                "active_turns": 2,
+            },
+            "active_tasks": 3,
+        })
+    );
+    // Exact-shape equality above already guarantees the absence of env values,
+    // command/args, and error details; assert the sensitive keys explicitly.
+    assert!(reply.body.get("env").is_none());
+    assert!(reply.body.get("command").is_none());
+    assert!(reply.body["active_harness"].get("env").is_none());
+    assert!(reply.body["active_harness"].get("command").is_none());
+    assert!(reply.body["active_harness"].get("args").is_none());
 
     Ok(())
 }

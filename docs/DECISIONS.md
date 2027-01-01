@@ -2,7 +2,7 @@
 
 This document captures the key architectural decisions behind the isolated
 scomp-core workspace, Vibe harness support, and the `just init`
-orchestrator. Decisions D1-D12 come from the original brief; decisions P1-P8
+orchestrator. Decisions D1-D12 come from the original brief; decisions P1-P9
 are plan-level decisions made during implementation. Format: one section per
 decision with Context / Decision / Consequences lines, in English.
 
@@ -238,3 +238,32 @@ decision with Context / Decision / Consequences lines, in English.
   full local rehearsal against existing checkouts without network.
 - **Consequences**: Init can be rehearsed locally; defaults remain the SSH
   URLs for real use.
+
+## P9: Wait-free O(1) runtime status with funnel-pushed config rows
+
+- **Context**: The admin UI needed a live, read-only view of the single
+  instantiated ACP harness (spawned state, active turns) plus the
+  active-task count, refreshed by 6 s client polling. The `Harness` trait
+  exposed no status; `AcpHarness.live` is a private `AsyncMutex` held
+  across process spawn + initialize, so a locking read could block behind
+  a spawn; `TaskRegistry` is `pub(crate)` to server-core and cannot cross
+  to admin-api; and `Store` is `Arc<Mutex<Connection>>` shared with
+  turn-completion writes, so SQLite reads in the poll path would contend.
+- **Decision**: `GET /api/runtime/status` is wait-free and O(1) by
+  construction: one `Arc<str>` clone (harness name), one synchronous
+  `Harness::status()` (atomic loads only), and one `AtomicU64::load` of an
+  active-task counter handle exposed by `TaskRegistry::active_count_handle()`
+  and injected into `AdminState` via `with_active_task_counter`
+  (server-core to admin-api). The poll handler performs no Store access,
+  no mutex, and no await on shared state. Configured (non-instantiated)
+  harness rows are pushed once through the existing
+  `load_harnesses`/`sync_harnesses` funnel on mount and explicit admin CRUD
+  as one shared owned row model: a single config GET, no second Runtime
+  Status config GET, and no SQLite polling. Background poll/reload
+  failures write only a section-local `.alert.alert--error` banner with
+  `role="status"`/`aria-live="polite"`, cleared after a successful
+  recovery, instead of recurring global `report` errors.
+- **Consequences**: Polling never blocks behind a spawn or an in-flight
+  turn and never touches SQLite; the endpoint carries no env values,
+  command args, or `HarnessError` details by construction; all dependent
+  admin views share one config snapshot.

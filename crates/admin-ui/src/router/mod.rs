@@ -1,6 +1,6 @@
 //! Admin UI panels for ACP Harnesses, Router Policy, and MCP -> ACP Routing Rules.
 
-mod harnesses;
+pub(crate) mod harnesses;
 mod policy;
 mod rules;
 
@@ -14,18 +14,27 @@ use crate::forms::dom_cast;
 use crate::{append, append_field_header, element, element_with_class, report, section};
 
 /// Mounts the three router configuration panels onto `parent` and triggers initial data loads.
-pub(crate) fn mount_router_sections(parent: &Element) -> Result<(), JsValue> {
+///
+/// `on_harnesses_changed` receives the parsed configured rows pushed through the
+/// harnesses sync funnel on mount and after explicit admin CRUD (never on
+/// unrelated poll ticks).
+pub(crate) fn mount_router_sections(
+    parent: &Element,
+    on_harnesses_changed: harnesses::HarnessesChangedFn,
+) -> Result<(), JsValue> {
     let harnesses_panel = section(parent, "ACP Harnesses")?;
     let policy_view = policy::mount(parent)?;
     let rules_view = rules::mount(parent)?;
 
     let policy_select = policy_view.default_harness_select();
     let rule_select = rules_view.target_harness_select();
-    let sync_harnesses: harnesses::HarnessSyncFn = Rc::new(move |enabled_names: &[String]| {
-        sync_select_options(&policy_select, enabled_names, true)?;
-        sync_select_options(&rule_select, enabled_names, false)?;
-        Ok(())
-    });
+    let sync_harnesses: harnesses::HarnessSyncFn =
+        Rc::new(move |payload: &harnesses::HarnessSyncPayload| {
+            sync_select_options(&policy_select, &payload.enabled_names, true)?;
+            sync_select_options(&rule_select, &payload.enabled_names, false)?;
+            on_harnesses_changed(&payload.rows);
+            Ok(())
+        });
 
     let harnesses_view = harnesses::mount_into(&harnesses_panel, sync_harnesses)?;
 
