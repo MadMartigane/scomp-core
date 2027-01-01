@@ -212,7 +212,10 @@ issuer = "https://scomp.baudchon.net"
 - **Resource changes**: changing `oauth.resource` makes existing token
   families non-refreshable under the new configuration and requires a new
   authorization; refresh is rejected without mutation (HTTP 400
-  `error="invalid_target"`).
+  `error="invalid_target"`). Because the rejection performs no mutation,
+  restoring the previous `oauth.resource` value makes the existing refresh
+  tokens usable again; a new authorization is needed only while the
+  mismatched configuration persists.
 - **Redirect URIs**: matching is exact. The RFC 8252 loopback port wildcard
   is deferred. The Gemini redirect URI is reported unofficially as
   `https://oauth-redirect.googleusercontent.com/r/...`; prefer dynamic client
