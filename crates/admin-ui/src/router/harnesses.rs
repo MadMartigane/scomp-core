@@ -317,6 +317,7 @@ pub(super) fn mount_into(
     sync_harnesses: HarnessSyncFn,
 ) -> Result<HarnessesView, JsValue> {
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
 

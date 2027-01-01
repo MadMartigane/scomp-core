@@ -161,6 +161,7 @@ pub(crate) fn build_policy_payload(values: &PolicyFormValues) -> Result<Value, S
 pub(super) fn mount(parent: &Element) -> Result<PolicyView, JsValue> {
     let panel = section(parent, "Router Policy")?;
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
 
     let core_grid = element_with_class("div", "form-grid", None)?;

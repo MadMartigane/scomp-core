@@ -113,6 +113,7 @@ pub(crate) fn build_task_type_payload(
 pub(crate) fn mount(parent: &Element) -> Result<(), JsValue> {
     let panel = section(parent, "Task Types")?;
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
 
@@ -168,7 +169,6 @@ pub(crate) fn mount(parent: &Element) -> Result<(), JsValue> {
         "Description",
         "Shown live to MCP clients in guide and task_create to explain when to select this task type (1-512 characters).",
     )?;
-    mark_advanced(&desc_field)?;
     desc_area.set_attribute("required", "")?;
     desc_area.set_attribute("maxlength", "512")?;
     desc_area.set_attribute(

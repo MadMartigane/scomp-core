@@ -118,6 +118,7 @@ pub(crate) fn build_rule_payload(
 pub(super) fn mount(parent: &Element) -> Result<RulesView, JsValue> {
     let panel = section(parent, "MCP Tools & ACP Routing Rules")?;
     let form_el = element_with_class("form", "stack-form", None)?;
+    form_el.set_attribute("novalidate", "")?;
     let status = status_banner()?;
     let table = element_with_class("div", "table-wrap", None)?;
 
