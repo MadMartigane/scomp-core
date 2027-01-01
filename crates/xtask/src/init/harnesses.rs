@@ -11,7 +11,8 @@
 //!    and an existing non-repo directory is warned about and skipped;
 //! 2. when a harness defines an isolated home directory (`agy-home` for `agy`,
 //!    `omp-home` for `omp`), that directory is created under `harnesses/`. If a
-//!    relative `home_symlink` is configured (`.omp -> ../omp` for `omp`), it is
+//!    relative `home_symlink` link name is configured (`.omp` for `omp`, with
+//!    target `../<checkout_dir>` derived from the checkout directory), it is
 //!    safely and idempotently linked. If an `install_script` is configured
 //!    (`install.sh` for `agy`), it is run with a `HOME` override so its symlink
 //!    logic stays versioned in the config repo;
@@ -34,6 +35,7 @@ use crate::{Result, run_checked};
 use super::InitContext;
 use super::checkout::{CheckoutOutcome, ensure_checkout, repo_url_from};
 use super::detect::{Detection, HarnessKind};
+use super::symlink::{SymlinkOutcome, ensure_home_symlink};
 
 /// Default repo URL of the agy config checkout (overridable via
 /// `SCOMP_INIT_AGY_REPO`, P8).
@@ -68,9 +70,12 @@ struct HarnessSpec {
     /// the harness home (`agy-home` for agy, `omp-home` for omp). `None` for
     /// vibe, whose checkout directory *is* `VIBE_HOME`.
     home_dir: Option<&'static str>,
-    /// Relative symlink `(link_name, target)` created inside `home_dir`
-    /// (`(".omp", "../omp")` for omp; `None` for agy and vibe).
-    home_symlink: Option<(&'static str, &'static str)>,
+    /// Link name of the relative symlink created inside `home_dir`
+    /// (`.omp` for omp; `None` for agy and vibe). The symlink target is
+    /// derived from [`HarnessSpec::checkout_dir`] by
+    /// [`HarnessSpec::home_symlink_target`], so the checkout/home layout
+    /// fact is single-sourced.
+    home_symlink: Option<&'static str>,
     /// Script run inside the checkout with a `HOME` override, when the harness
     /// needs one (`install.sh` for agy; omp and vibe need no equivalent step).
     install_script: Option<&'static str>,
@@ -100,7 +105,7 @@ impl HarnessSpec {
                 env_key: "HOME",
                 env_placeholder: None,
                 home_dir: Some("omp-home"),
-                home_symlink: Some((".omp", "../omp")),
+                home_symlink: Some(".omp"),
                 install_script: None,
             },
             HarnessKind::Vibe => HarnessSpec {
@@ -136,125 +141,15 @@ impl HarnessSpec {
             None => harnesses_dir.join(self.checkout_dir),
         }
     }
-}
 
-/// Outcome of ensuring a relative symlink inside an isolated harness home.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SymlinkOutcome {
-    /// Symlink exists and points to the expected target.
-    Ready,
-    /// Symlink creation was skipped with a user-facing reason.
-    Skipped(&'static str),
-}
-
-/// Atomically replace an existing symlink at `link_path` so it points to
-/// `target` without leaving a gap where `link_path` is missing.
-#[cfg(unix)]
-fn replace_symlink_atomic(
-    home: &Path,
-    link_name: &str,
-    link_path: &Path,
-    target: &str,
-) -> Result<()> {
-    use std::io::ErrorKind;
-    use std::os::unix::fs::symlink;
-
-    const MAX_ATTEMPTS: u32 = 16;
-    let pid = std::process::id();
-    let mut tmp_path = None;
-    for attempt in 0..MAX_ATTEMPTS {
-        let candidate = home.join(format!(".{link_name}.tmp.{pid}.{attempt}"));
-        match symlink(target, &candidate) {
-            Ok(()) => {
-                tmp_path = Some(candidate);
-                break;
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let tmp_path = tmp_path.ok_or_else(|| {
-        format!(
-            "failed to allocate temporary symlink for '{}'",
-            link_path.display()
-        )
-    })?;
-    if let Err(err) = fs::rename(&tmp_path, link_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
-/// Safely and idempotently ensure `home/<link_name>` is a symlink to `target`.
-///
-/// - Missing path: create the relative symlink.
-/// - Existing symlink pointing to `target`: keep untouched.
-/// - Existing symlink pointing elsewhere (including dangling): replace it
-///   atomically via a temporary symlink and rename.
-/// - Existing real file or directory: warn clearly, leave user data untouched,
-///   and return [`SymlinkOutcome::Skipped`] with the reason.
-/// - Non-Unix platforms: warn and return [`SymlinkOutcome::Skipped`] with the
-///   reason.
-fn ensure_home_symlink<W: Write>(
-    writer: &mut W,
-    home: &Path,
-    link_name: &str,
-    target: &str,
-) -> Result<SymlinkOutcome> {
-    #[cfg(unix)]
-    {
-        use std::io::ErrorKind;
-        use std::os::unix::fs::symlink;
-
-        let link_path = home.join(link_name);
-        match link_path.symlink_metadata() {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                symlink(target, &link_path)?;
-                writeln!(
-                    writer,
-                    "xtask: created symlink '{}' -> '{target}'.",
-                    link_path.display()
-                )?;
-                Ok(SymlinkOutcome::Ready)
-            }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let current = fs::read_link(&link_path)?;
-                if current == Path::new(target) {
-                    return Ok(SymlinkOutcome::Ready);
-                }
-                replace_symlink_atomic(home, link_name, &link_path, target)?;
-                writeln!(
-                    writer,
-                    "xtask: updated symlink '{}' -> '{target}' (was '{}').",
-                    link_path.display(),
-                    current.display()
-                )?;
-                Ok(SymlinkOutcome::Ready)
-            }
-            Ok(_) => {
-                writeln!(
-                    writer,
-                    "xtask: warning: '{}' exists and is not a symlink; leaving it untouched.",
-                    link_path.display()
-                )?;
-                Ok(SymlinkOutcome::Skipped(
-                    "home symlink path exists and is not a symlink",
-                ))
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (home, link_name, target);
-        writeln!(
-            writer,
-            "xtask: warning: symlinks are not supported on this platform; skipping '{link_name}' symlink."
-        )?;
-        Ok(SymlinkOutcome::Skipped(
-            "symlinks are not supported on this platform",
-        ))
+    /// Relative target of the home symlink: `../<checkout_dir>` — the
+    /// checkout directory is a sibling of `home_dir` under `harnesses/`.
+    /// Derived from [`HarnessSpec::checkout_dir`] so a checkout rename
+    /// cannot leave a dangling link; `None` when no home symlink is
+    /// configured.
+    fn home_symlink_target(&self) -> Option<String> {
+        self.home_symlink
+            .map(|_| format!("../{}", self.checkout_dir))
     }
 }
 
@@ -394,7 +289,8 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
 
 /// Set up one selected, installed harness: verify the SQLite row exists,
 /// checkout the config repo, prepare the isolated home dir (symlink and/or
-/// install script when configured), then merge the isolation env key into
+/// install script when configured — a skipped symlink is warned about but
+/// does not skip the env write), then merge the isolation env key into
 /// SQLite. Returns the env outcome for the summary table.
 fn setup_harness<W: Write>(
     writer: &mut W,
@@ -416,11 +312,20 @@ fn setup_harness<W: Write>(
     if let Some(home_dir) = spec.home_dir {
         let home = harnesses_dir.join(home_dir);
         fs::create_dir_all(&home)?;
-        if let Some((link_name, target)) = spec.home_symlink
-            && let SymlinkOutcome::Skipped(reason) =
-                ensure_home_symlink(writer, &home, link_name, target)?
-        {
-            return Ok(EnvReport::Skipped(reason.to_owned()));
+        if let (Some(link_name), Some(target)) = (spec.home_symlink, spec.home_symlink_target()) {
+            // Warn-and-continue: `ensure_home_symlink` already printed the
+            // warning for a skipped link; the isolated HOME stays a valid
+            // isolated home even without the link (the child's ~/.omp
+            // remains inside it), so the env write below still happens
+            // (D2/D11) instead of skipping it.
+            if let SymlinkOutcome::Skipped(reason) =
+                ensure_home_symlink(writer, &home, link_name, &target)?
+            {
+                writeln!(
+                    writer,
+                    "xtask: note: symlink skipped ({reason}); continuing with the env write."
+                )?;
+            }
         }
         if let Some(script) = spec.install_script {
             match &detection.bash {
@@ -561,6 +466,7 @@ mod tests {
         assert_eq!(agy.env_placeholder, None);
         assert_eq!(agy.home_dir, Some("agy-home"));
         assert_eq!(agy.home_symlink, None);
+        assert_eq!(agy.home_symlink_target(), None);
         assert_eq!(agy.install_script, Some("install.sh"));
 
         let omp = omp_spec();
@@ -572,7 +478,8 @@ mod tests {
         assert_eq!(omp.env_key, "HOME");
         assert_eq!(omp.env_placeholder, None);
         assert_eq!(omp.home_dir, Some("omp-home"));
-        assert_eq!(omp.home_symlink, Some((".omp", "../omp")));
+        assert_eq!(omp.home_symlink, Some(".omp"));
+        assert_eq!(omp.home_symlink_target().as_deref(), Some("../omp"));
         assert_eq!(omp.install_script, None);
 
         let vibe = vibe_spec();
@@ -584,6 +491,7 @@ mod tests {
         assert_eq!(vibe.env_placeholder, Some(VIBE_HOME_PLACEHOLDER));
         assert_eq!(vibe.home_dir, None);
         assert_eq!(vibe.home_symlink, None);
+        assert_eq!(vibe.home_symlink_target(), None);
         assert_eq!(vibe.install_script, None);
     }
 
@@ -1077,94 +985,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ensure_home_symlink_handles_missing_matching_wrong_dangling_and_real_paths() -> Result<()> {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir()?;
-        let home = temp.path().join("omp-home");
-        fs::create_dir_all(&home)?;
-        let link_path = home.join(".omp");
-
-        // Missing -> created.
-        let mut output = Vec::new();
-        assert_eq!(
-            ensure_home_symlink(&mut output, &home, ".omp", "../omp")?,
-            SymlinkOutcome::Ready
-        );
-        assert_eq!(fs::read_link(&link_path)?, PathBuf::from("../omp"));
-
-        // Matching -> untouched (no output).
-        let mut output = Vec::new();
-        assert_eq!(
-            ensure_home_symlink(&mut output, &home, ".omp", "../omp")?,
-            SymlinkOutcome::Ready
-        );
-        assert!(output.is_empty(), "expected no-op output: {output:?}");
-        assert_eq!(fs::read_link(&link_path)?, PathBuf::from("../omp"));
-
-        // Wrong symlink -> replaced atomically (no leftover temp symlink).
-        fs::remove_file(&link_path)?;
-        symlink("../other", &link_path)?;
-        let mut output = Vec::new();
-        assert_eq!(
-            ensure_home_symlink(&mut output, &home, ".omp", "../omp")?,
-            SymlinkOutcome::Ready
-        );
-        assert_eq!(fs::read_link(&link_path)?, PathBuf::from("../omp"));
-        let printed = String::from_utf8(output)?;
-        assert!(printed.contains("updated symlink"), "output: {printed}");
-        let entries: Vec<_> = fs::read_dir(&home)?.collect::<std::io::Result<_>>()?;
-        assert_eq!(entries.len(), 1, "expected no leftover temp symlink");
-
-        // Dangling symlink -> replaced.
-        fs::remove_file(&link_path)?;
-        symlink("/does/not/exist/anywhere", &link_path)?;
-        let mut output = Vec::new();
-        assert_eq!(
-            ensure_home_symlink(&mut output, &home, ".omp", "../omp")?,
-            SymlinkOutcome::Ready
-        );
-        assert_eq!(fs::read_link(&link_path)?, PathBuf::from("../omp"));
-
-        // Real directory -> warned and skipped without deleting user data.
-        fs::remove_file(&link_path)?;
-        fs::create_dir_all(&link_path)?;
-        let sentinel = link_path.join("user.txt");
-        fs::write(&sentinel, "keep")?;
-        let mut output = Vec::new();
-        assert_eq!(
-            ensure_home_symlink(&mut output, &home, ".omp", "../omp")?,
-            SymlinkOutcome::Skipped("home symlink path exists and is not a symlink")
-        );
-        assert_eq!(fs::read_to_string(&sentinel)?, "keep");
-        let printed = String::from_utf8(output)?;
-        assert!(printed.contains("not a symlink"), "output: {printed}");
-
-        // Real file -> warned and skipped without deleting user data.
-        fs::remove_dir_all(&link_path)?;
-        fs::write(&link_path, "real file")?;
-        let mut output = Vec::new();
-        assert_eq!(
-            ensure_home_symlink(&mut output, &home, ".omp", "../omp")?,
-            SymlinkOutcome::Skipped("home symlink path exists and is not a symlink")
-        );
-        assert_eq!(fs::read_to_string(&link_path)?, "real file");
-        let printed = String::from_utf8(output)?;
-        assert!(printed.contains("not a symlink"), "output: {printed}");
-
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn setup_harness_omp_clones_links_sets_home_and_pulls() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let bare = super::super::checkout::tests::init_bare_repo_with_commit(temp.path(), "omp");
         let repo_url = bare.to_str().ok_or("non-utf8 repo url")?;
         let store = Store::open_in_memory()?;
         let harnesses_dir = temp.path().join("harnesses");
-        let checkout = harnesses_dir.join("omp");
-        let omp_home = harnesses_dir.join("omp-home");
+        let spec = omp_spec();
+        let checkout = harnesses_dir.join(spec.checkout_dir);
+        let omp_home = spec.env_path(&harnesses_dir);
         let detection = Detection {
             agy: None,
             omp: Some(PathBuf::from("/bin/omp")),
@@ -1178,7 +1007,7 @@ mod tests {
         let report = setup_harness(
             &mut output,
             &store,
-            &omp_spec(),
+            &spec,
             &detection,
             &harnesses_dir,
             &checkout,
@@ -1206,7 +1035,7 @@ mod tests {
         let report2 = setup_harness(
             &mut output2,
             &store,
-            &omp_spec(),
+            &spec,
             &detection,
             &harnesses_dir,
             &checkout,
@@ -1260,7 +1089,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn setup_harness_omp_skips_env_write_when_symlink_is_real_dir() -> Result<()> {
+    fn setup_harness_omp_writes_env_when_symlink_is_skipped() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let bare =
             super::super::checkout::tests::init_bare_repo_with_commit(temp.path(), "omp-realdir");
@@ -1268,7 +1097,8 @@ mod tests {
         let store = Store::open_in_memory()?;
         let harnesses_dir = temp.path().join("harnesses");
         let checkout = harnesses_dir.join("omp");
-        let real_dot_omp = harnesses_dir.join("omp-home").join(".omp");
+        let omp_home = harnesses_dir.join("omp-home");
+        let real_dot_omp = omp_home.join(".omp");
         fs::create_dir_all(&real_dot_omp)?;
         let sentinel = real_dot_omp.join("keep.txt");
         fs::write(&sentinel, "user data")?;
@@ -1291,13 +1121,25 @@ mod tests {
             &checkout,
             repo_url,
         )?;
+        // Warn-and-continue: the symlink is skipped (the real directory is
+        // left untouched) but the isolated HOME is still written (D2/D11).
         assert_eq!(
             report,
-            EnvReport::Skipped("home symlink path exists and is not a symlink".to_owned())
+            EnvReport::Written {
+                key: "HOME".to_owned(),
+                value: omp_home.to_str().ok_or("non-utf8 omp_home")?.to_owned(),
+            }
         );
+        let printed = String::from_utf8(output)?;
+        assert!(printed.contains("not a symlink"), "output: {printed}");
         assert_eq!(fs::read_to_string(&sentinel)?, "user data");
         let omp = store.harness_get("omp")?.ok_or("omp row must exist")?;
-        assert!(omp.env.is_empty(), "HOME must not be written when skipped");
+        assert!(omp.enabled, "enabled flag is not flipped");
+        assert_eq!(
+            omp.env.get("HOME").map(String::as_str),
+            omp_home.to_str(),
+            "HOME is written even when the symlink is skipped"
+        );
         Ok(())
     }
 

@@ -19,6 +19,7 @@ mod harnesses;
 mod holocron;
 mod prompt;
 mod scaffold;
+mod symlink;
 
 use config::ConfigStatus;
 use detect::{Detection, HarnessKind};

@@ -14,8 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   isolation through `VIBE_HOME`, with a `__VIBE_HOME_PENDING_INIT__`
   placeholder until `just init` runs).
 - `just init`: interactive Rust initializer orchestrating harness
-  detection, config checkouts (agy-config, vibe-config, holocron), SQLite
-  seeding, and Holocron setup.
+  detection, config checkouts (agy-config, omp-config, vibe-config,
+  holocron), SQLite seeding, and Holocron setup.
+- OMP harness support: `just init` clones `omp-config` into
+  `harnesses/omp` (repo URL overridable via `SCOMP_INIT_OMP_REPO`) and
+  isolates it through `HOME=<workspace>/harnesses/omp-home` with a
+  `.omp -> ../omp` symlink; the service `PATH` gains `/home/mad/.bun/bin`
+  so non-interactive service startups find the Bun-installed `omp`.
 - `workspace/` layout: tracked seed content (`AGENTS.md`, `.agents/`) plus the
   runtime directories `projects/`, `harnesses/`, `memory/` created by
   `just init`, with documented directory roles in `workspace/AGENTS.md`.
