@@ -125,10 +125,17 @@ fn login_form(return_to: &str, error: Option<&str>) -> String {
     )
 }
 
-fn consent_form(txn_id: &str, client_name: &str, resource: &str, scope: &str) -> String {
+fn consent_form(
+    txn_id: &str,
+    client_name: &str,
+    redirect_uri: &str,
+    resource: &str,
+    scope: &str,
+) -> String {
     format!(
-        "<!doctype html><html><head><title>Authorize</title></head><body><h1>Authorize {client}</h1><p>Client: {client}</p><p>Resource: {resource}</p><p>Scope: {scope}</p><form method=\"post\" action=\"/oauth/authorize/decision\"><input type=\"hidden\" name=\"txn_id\" value=\"{txn}\"/><button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form></body></html>",
+        "<!doctype html><html><head><title>Authorize</title></head><body><h1>Authorize {client}</h1><p>Client name: <code>{client}</code></p><p>Redirect URI: <code>{redirect}</code></p><p>Resource: {resource}</p><p>Scope: {scope}</p><form method=\"post\" action=\"/oauth/authorize/decision\"><input type=\"hidden\" name=\"txn_id\" value=\"{txn}\"/><button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form></body></html>",
         client = html_escape(client_name),
+        redirect = html_escape(redirect_uri),
         resource = html_escape(resource),
         scope = html_escape(scope),
         txn = html_escape(txn_id),
@@ -177,6 +184,9 @@ async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri
         Ok(id) => id,
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     };
+    // Build the consent HTML from the exact redirect_uri that is validated
+    // and bound into the pending transaction (A2b #3).
+    let consent_html = consent_form(&txn_id, &client.name, &redirect_uri, &resource, &scope);
     let pending = PendingAuth {
         client_id,
         client_name: client.name.clone(),
@@ -194,10 +204,7 @@ async fn authorize(State(state): State<OAuthState>, headers: HeaderMap, uri: Uri
         };
         map.insert(txn_id.clone(), pending);
     }
-    html_response(
-        StatusCode::OK,
-        consent_form(&txn_id, &client.name, &resource, &scope),
-    )
+    html_response(StatusCode::OK, consent_html)
 }
 
 async fn authorize_login(State(state): State<OAuthState>, body: Bytes) -> Response {
@@ -463,7 +470,7 @@ mod tests {
         let response = post_form(
             state.clone(),
             "/oauth/authorize/decision",
-            &format!("txn_id={txn_id}&decision=approve"),
+            &format!("txn_id={txn_id}&decision=approve&client_id=attacker&redirect_uri=https%3A%2F%2Fevil.test%2Fcb"),
             Some(&cookie),
         )
         .await;
@@ -484,8 +491,10 @@ mod tests {
         let consumed = state
             .store
             .oauth_code_consume(&hash_secret(code), now_secs())
+            .unwrap()
             .unwrap();
-        assert!(consumed.is_some());
+        assert_eq!(consumed.client_id, "client-1");
+        assert_eq!(consumed.redirect_uri, "https://a.test/cb");
     }
 
     #[tokio::test]
@@ -502,12 +511,14 @@ mod tests {
         let response = post_form(
             state,
             "/oauth/authorize/decision",
-            &format!("txn_id={txn_id}&decision=deny"),
+            &format!("txn_id={txn_id}&decision=deny&client_id=attacker&redirect_uri=https%3A%2F%2Fevil.test%2Fcb"),
             Some(&cookie),
         )
         .await;
         assert_eq!(response.status(), StatusCode::FOUND);
         let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("https://a.test/cb"));
+        assert!(!location.contains("evil.test"));
         assert!(location.contains("error=access_denied"));
         assert!(location.contains("state=xyz"));
         assert!(location.contains("iss="));
@@ -521,5 +532,35 @@ mod tests {
     #[test]
     fn store_handle_is_usable() {
         let _ = Store::open_in_memory().unwrap();
+    }
+
+    #[tokio::test]
+    async fn consent_form_escapes_client_name_and_redirect_uri() {
+        let state = test_state_with_password(Some("secret"));
+        state
+            .store
+            .oauth_client_insert(&scomp_storage::OAuthClientInput {
+                client_id: "client-1".to_owned(),
+                name: "<b>Client</b> & \"Q\"".to_owned(),
+                redirect_uris: vec!["https://a.test/cb?next=1&x=2".to_owned()],
+                token_endpoint_auth_method: "none".to_owned(),
+            })
+            .unwrap();
+        let cookie = login_cookie(state.clone(), "secret").await;
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.append_pair("response_type", "code");
+        q.append_pair("client_id", "client-1");
+        q.append_pair("redirect_uri", "https://a.test/cb?next=1&x=2");
+        q.append_pair("code_challenge", "abc");
+        q.append_pair("code_challenge_method", "S256");
+        q.append_pair("state", "xyz");
+        let response = get_authorize(state, &q.finish(), Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        assert!(body.contains("Client name: <code>"));
+        assert!(body.contains("Redirect URI: <code>"));
+        assert!(body.contains("&lt;b&gt;Client&lt;/b&gt; &amp; &quot;Q&quot;"));
+        assert!(body.contains("https://a.test/cb?next=1&amp;x=2"));
+        assert!(!body.contains("<b>Client</b>"));
     }
 }

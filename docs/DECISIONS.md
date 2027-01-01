@@ -371,3 +371,18 @@ decision with Context / Decision / Consequences lines, in English.
   untouched; matching-client reuse detection still revokes the family).
 - **Consequences**: mismatches no longer destroy codes or sessions; external
   OAuth behavior is unchanged for well-formed requests.
+
+## D22: Consent screen shows exact transaction-bound client and redirect URI (A2b #3)
+
+- **Context**: Review finding #3 (lot A2b): the consent screen omitted the
+  redirect_uri, and DCR accepts arbitrary HTTPS redirect hosts and free
+  client names.
+- **Decision**: the consent screen displays the escaped client name and the
+  exact redirect_uri bound into the pending transaction before Approve/Deny;
+  approve/deny always use the transaction-bound client_id/redirect_uri and
+  never form-supplied values. No restrictive DCR allowlist is introduced by
+  default: the verdict permits the display alternative and a restrictive
+  default could break native Gemini DCR.
+- **Consequences**: the operator sees exactly what they are approving; the
+  residual open-DCR trust assumption (a DCR client still cannot obtain
+  tokens without operator consent) is accepted explicitly.

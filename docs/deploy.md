@@ -214,6 +214,10 @@ issuer = "https://scomp.baudchon.net"
   `https://oauth-redirect.googleusercontent.com/r/...`; prefer dynamic client
   registration (`POST /oauth/register`) so the client registers its own
   redirect URIs, or preregister Google's exact URI via `[[oauth.clients]]`.
+  The consent screen shows the escaped client name and the exact bound
+  redirect URI before Approve/Deny; DCR remains open by default for Gemini
+  compatibility, and arbitrary DCR clients still cannot obtain tokens
+  without operator consent.
 - **Discovery checks** (on the host, or from any client):
   `just oauth-discovery https://scomp.baudchon.net`, or without `just`:
   `curl -fsS https://scomp.baudchon.net/.well-known/oauth-protected-resource`

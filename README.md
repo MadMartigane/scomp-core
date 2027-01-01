@@ -102,7 +102,10 @@ middleware tries static tokens first).
   `just oauth-discovery https://<host>`.
 - Registration: dynamic client registration `POST /oauth/register`
   (RFC 7591, SQLite-persisted) or preregistered clients via
-  `[[oauth.clients]]`.
+  `[[oauth.clients]]`. DCR remains open by default for Gemini compatibility;
+  the consent screen shows the escaped client name and the exact bound
+  redirect URI before Approve/Deny, and arbitrary DCR clients still cannot
+  obtain tokens without operator consent.
 - PKCE: S256 only (`plain` is refused).
 - Lifetimes: `access_token_ttl_secs` (default 3600), `refresh_token_ttl_secs`
   (default 2592000), `authorization_code_ttl_secs` (default 600).
