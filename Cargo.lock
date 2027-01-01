@@ -1838,12 +1838,14 @@ name = "scomp-e2e"
 version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.23.1",
  "reqwest",
  "rmcp",
  "scomp-acp-bridge",
  "scomp-core",
  "scomp-storage",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

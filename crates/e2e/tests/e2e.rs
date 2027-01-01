@@ -197,10 +197,20 @@ async fn http_client(running: &Running, secret: &str) -> Client {
     #[tokio::test]
     async fn http_oauth_full_flow() {
         within(async {
-            let env = TestEnv::with_oauth(60, "reject", &[], None);
+            let hash_out = run_cli(&["hash-password"], Some("admin-pass\n"));
+            assert!(hash_out.status.success());
+            let password_hash = String::from_utf8(hash_out.stdout).unwrap().trim().to_owned();
+            let env = TestEnv::with_oauth(60, "reject", &[], Some(&password_hash));
             let running = start_serve(env.config()).await.unwrap();
             // D17: issuer derived from the bound loopback address.
             let issuer = format!("http://{}", running.mcp_addr);
+            let verifier = scomp_storage::random_hex(32).unwrap();
+            let challenge = {
+                use base64::Engine as _;
+                use sha2::Digest;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(sha2::Sha256::digest(verifier.as_bytes()))
+            };
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -244,16 +254,134 @@ async fn http_client(running: &Running, secret: &str) -> Client {
             let resource = format!("{issuer}/mcp")
                 .replace(':', "%3A")
                 .replace('/', "%2F");
+            let query = format!(
+                "response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&code_challenge={challenge}&code_challenge_method=S256&state=xyz&resource={resource}"
+            );
             let response = client
-                .get(format!(
-                    "{issuer}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&code_challenge=abc&code_challenge_method=S256&state=xyz&resource={resource}"
-                ))
+                .get(format!("{issuer}/oauth/authorize?{query}"))
                 .send()
                 .await
                 .unwrap();
             assert_eq!(response.status(), 200);
             let body = response.text().await.unwrap();
             assert!(body.contains("/oauth/authorize/login"));
+
+            // (d) admin login → 303 + scomp_admin cookie
+            let return_to = query
+                .replace('%', "%25")
+                .replace('&', "%26")
+                .replace('=', "%3D");
+            let response = client
+                .post(format!("{issuer}/oauth/authorize/login"))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(format!("return_to={return_to}&password=admin-pass"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 303);
+            let cookie = response.headers()[reqwest::header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            assert!(cookie.starts_with("scomp_admin="));
+
+            // (e) authorize with the session cookie → consent form + txn id
+            let response = client
+                .get(format!("{issuer}/oauth/authorize?{query}"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body = response.text().await.unwrap();
+            let txn_id = body
+                .split("name=\"txn_id\" value=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .to_owned();
+
+            // (f) approve → 302 with code, state and iss
+            let response = client
+                .post(format!("{issuer}/oauth/authorize/decision"))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(reqwest::header::COOKIE, &cookie)
+                .body(format!("txn_id={txn_id}&decision=approve"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 302);
+            let location = response.headers()[reqwest::header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(location.contains("code="));
+            assert!(location.contains("state=xyz"));
+            assert!(location.contains("iss="));
+            let code = location
+                .split("code=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .to_owned();
+
+            // (g) PKCE S256 code exchange → token pair
+            let exchange_body = format!(
+                "grant_type=authorization_code&client_id={client_id}&code={code}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&code_verifier={verifier}&resource={resource}"
+            );
+            let response = client
+                .post(format!("{issuer}/oauth/token"))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(exchange_body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["token_type"], "Bearer");
+            let access_token = body["access_token"].as_str().unwrap().to_owned();
+            let refresh_token = body["refresh_token"].as_str().unwrap().to_owned();
+
+            // (h) the access token is accepted by the real MCP endpoint
+            let mcp = http_client(&running, &access_token).await;
+            let tools = mcp.list_tools(None).await.unwrap();
+            assert!(!tools.tools.is_empty());
+
+            // (i) refresh rotation + replay rejections
+            let refresh_body = format!(
+                "grant_type=refresh_token&client_id={client_id}&refresh_token={refresh_token}&resource={resource}"
+            );
+            let response = client
+                .post(format!("{issuer}/oauth/token"))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(refresh_body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let response = client
+                .post(format!("{issuer}/oauth/token"))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(refresh_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            let response = client
+                .post(format!("{issuer}/oauth/token"))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(exchange_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
         })
         .await;
     }
