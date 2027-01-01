@@ -133,6 +133,36 @@ fn resolve_harness_workdir(base_workdir: &Path, raw: Option<&str>) -> Result<Pat
     Ok(resolved)
 }
 
+/// Resolves the effective per-harness turn deadlines: each parameter falls
+/// back to the global `assistant` config when the SQLite harness record does
+/// not override it, and the idle timeout is clamped to the absolute cap (with
+/// a warning) when the resolved idle value exceeds it. Returns
+/// `(idle_timeout, cap_timeout)`.
+fn resolve_turn_timeouts(
+    harness_name: &str,
+    stored_idle_secs: Option<u64>,
+    stored_cap_secs: Option<u64>,
+    assistant: &config::AssistantConfig,
+) -> (Duration, Duration) {
+    let cap_secs = stored_cap_secs.unwrap_or(assistant.turn_timeout_secs);
+    let idle_secs = stored_idle_secs.unwrap_or(assistant.turn_idle_timeout_secs);
+    let idle_secs = if idle_secs > cap_secs {
+        tracing::warn!(
+            %harness_name,
+            idle_secs,
+            cap_secs,
+            "per-harness turn idle timeout exceeds the turn cap; clamping it to the cap"
+        );
+        cap_secs
+    } else {
+        idle_secs
+    };
+    (
+        Duration::from_secs(idle_secs),
+        Duration::from_secs(cap_secs),
+    )
+}
+
 async fn setup(config: &Config) -> Result<Core, RunError> {
     let store = Store::open(&config.database)?;
     let workdir = config
@@ -170,10 +200,11 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         .into());
     }
     let harness_workdir = resolve_harness_workdir(&workdir, harness_record.workdir.as_deref())?;
-    let harness_timeout = Duration::from_secs(
-        harness_record
-            .turn_timeout_secs
-            .unwrap_or(config.assistant.turn_timeout_secs),
+    let (harness_idle_timeout, harness_cap_timeout) = resolve_turn_timeouts(
+        &default_harness_name,
+        harness_record.turn_idle_timeout_secs,
+        harness_record.turn_timeout_secs,
+        &config.assistant,
     );
     let harness_permission = match harness_record.permission_default {
         Some(scomp_storage::PermissionMode::Allow) => scomp_acp_bridge::PermissionDefault::Allow,
@@ -189,7 +220,8 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         env: harness_record.env,
         model: harness_record.model,
         workdir: harness_workdir,
-        turn_timeout: harness_timeout,
+        turn_idle_timeout: harness_idle_timeout,
+        turn_cap_timeout: harness_cap_timeout,
         permission_default: harness_permission,
         mcp_servers: vec![HttpMcpServer {
             name: mcp::MEMORY_SERVER_NAME.to_owned(),
@@ -198,7 +230,7 @@ async fn setup(config: &Config) -> Result<Core, RunError> {
         }],
     }));
     let harness_name: Arc<str> = Arc::from(default_harness_name.as_str());
-    let task_registry = TaskRegistry::new(harness_timeout.as_secs(), &config.tasks);
+    let task_registry = TaskRegistry::new(harness_cap_timeout.as_secs(), &config.tasks);
     let server = AssistantServer::new(
         Arc::clone(&harness),
         Arc::clone(&harness_name),
@@ -726,7 +758,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::http::header::CACHE_CONTROL;
     use axum::response::Response;
-    use scomp_acp_bridge::{HarnessError, HarnessStatus, ReplayedItem};
+    use scomp_acp_bridge::{HarnessError, HarnessStatus, ReplayedItem, TimeoutCause};
 
     fn parse(args: &[&str]) -> Option<Invocation> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -1033,6 +1065,7 @@ has_password=true
             assistant: config::AssistantConfig {
                 workdir,
                 turn_timeout_secs: 60,
+                turn_idle_timeout_secs: 30,
                 permission_default: scomp_acp_bridge::PermissionDefault::Reject,
             },
             http: config::HttpConfig {
@@ -1112,6 +1145,32 @@ has_password=true
         ));
     }
 
+    #[test]
+    fn resolve_turn_timeouts_falls_back_and_clamps_idle_to_cap() {
+        let assistant = config::AssistantConfig {
+            workdir: PathBuf::from("/work"),
+            turn_timeout_secs: 3600,
+            turn_idle_timeout_secs: 600,
+            permission_default: scomp_acp_bridge::PermissionDefault::Reject,
+        };
+        // Both parameters fall back to the global config when unset in SQLite.
+        let (idle, cap) = resolve_turn_timeouts("agy", None, None, &assistant);
+        assert_eq!(idle, Duration::from_secs(600));
+        assert_eq!(cap, Duration::from_secs(3600));
+        // Per-harness overrides apply to both parameters independently.
+        let (idle, cap) = resolve_turn_timeouts("agy", Some(120), Some(900), &assistant);
+        assert_eq!(idle, Duration::from_secs(120));
+        assert_eq!(cap, Duration::from_secs(900));
+        // A stored idle timeout above the cap is clamped to the cap.
+        let (idle, cap) = resolve_turn_timeouts("agy", Some(7200), Some(900), &assistant);
+        assert_eq!(idle, Duration::from_secs(900));
+        assert_eq!(cap, Duration::from_secs(900));
+        // A stored cap below the global idle default clamps the fallback idle.
+        let (idle, cap) = resolve_turn_timeouts("agy", None, Some(300), &assistant);
+        assert_eq!(idle, Duration::from_secs(300));
+        assert_eq!(cap, Duration::from_secs(300));
+    }
+
     enum StubLoadResult {
         Ok(scomp_acp_bridge::LoadedSession),
         LoadUnsupported,
@@ -1150,8 +1209,14 @@ has_password=true
                 StubLoadResult::Ok(session) => Ok(session.clone()),
                 StubLoadResult::LoadUnsupported => Err(HarnessError::LoadUnsupported),
                 StubLoadResult::Busy => Err(HarnessError::Busy),
-                StubLoadResult::TimedOut(secs) => Err(HarnessError::TimedOut(*secs)),
-                StubLoadResult::LoadTimedOut(secs) => Err(HarnessError::LoadTimedOut(*secs)),
+                StubLoadResult::TimedOut(secs) => Err(HarnessError::TimedOut {
+                    secs: *secs,
+                    cause: TimeoutCause::Cap,
+                }),
+                StubLoadResult::LoadTimedOut(secs) => Err(HarnessError::LoadTimedOut {
+                    secs: *secs,
+                    cause: TimeoutCause::Cap,
+                }),
                 StubLoadResult::Protocol(msg) => Err(HarnessError::Protocol(msg.clone())),
                 StubLoadResult::Spawn(reason) => Err(HarnessError::Spawn {
                     command: "fake".to_owned(),
@@ -1465,12 +1530,20 @@ has_password=true
             (
                 StubLoadResult::TimedOut(12),
                 StatusCode::GATEWAY_TIMEOUT,
-                HarnessError::TimedOut(12).to_string(),
+                HarnessError::TimedOut {
+                    secs: 12,
+                    cause: TimeoutCause::Cap,
+                }
+                .to_string(),
             ),
             (
                 StubLoadResult::LoadTimedOut(12),
                 StatusCode::GATEWAY_TIMEOUT,
-                HarnessError::LoadTimedOut(12).to_string(),
+                HarnessError::LoadTimedOut {
+                    secs: 12,
+                    cause: TimeoutCause::Cap,
+                }
+                .to_string(),
             ),
             (
                 StubLoadResult::Protocol("boom".to_owned()),

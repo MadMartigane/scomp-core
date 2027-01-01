@@ -108,6 +108,7 @@ struct HarnessForm {
     enabled: HtmlInputElement,
     workdir: HtmlInputElement,
     timeout: HtmlInputElement,
+    idle_timeout: HtmlInputElement,
     permission: HtmlSelectElement,
     args: HtmlTextAreaElement,
     env: HtmlTextAreaElement,
@@ -131,6 +132,7 @@ impl HarnessForm {
             enabled: self.enabled.checked(),
             workdir: self.workdir.value(),
             turn_timeout: self.timeout.value(),
+            turn_idle_timeout: self.idle_timeout.value(),
             permission_default: self.permission.value(),
             args: self.args.value(),
             env: self.env.value(),
@@ -167,6 +169,7 @@ pub(crate) struct HarnessFormValues {
     pub(crate) enabled: bool,
     pub(crate) workdir: String,
     pub(crate) turn_timeout: String,
+    pub(crate) turn_idle_timeout: String,
     pub(crate) permission_default: String,
     pub(crate) args: String,
     pub(crate) env: String,
@@ -178,6 +181,43 @@ pub(crate) struct HarnessFormValues {
     pub(crate) hc_interval: String,
     pub(crate) hc_threshold: String,
     pub(crate) hc_cooldown: String,
+}
+
+/// Pure mapping of one `GET /api/router/harnesses` item into [`HarnessFormValues`],
+/// shared by `populate_harness_form` (which keeps every DOM side effect) and by unit
+/// tests so the production item-key strings are pinned by native tests. The masked env
+/// key set is returned alongside the values because it is a side channel of the env
+/// mapping; the workdir default fallback stays in `populate_harness_form`.
+pub(crate) fn harness_form_values_from_item(item: &Value) -> (HarnessFormValues, BTreeSet<String>) {
+    let (env_text, masked_keys) = item["env"]
+        .as_object()
+        .map(format_masked_env_lines)
+        .unwrap_or_default();
+    let caps = &item["capabilities"];
+    let hc = &item["health_check"];
+    (
+        HarnessFormValues {
+            name: field(item, "name"),
+            command: field(item, "command"),
+            model: field(item, "model"),
+            enabled: item["enabled"].as_bool().unwrap_or(true),
+            workdir: field(item, "workdir"),
+            turn_timeout: field(item, "turn_timeout_secs"),
+            turn_idle_timeout: field(item, "turn_idle_timeout_secs"),
+            permission_default: field(item, "permission_default"),
+            args: json_string_array(&item["args"]).join("\n"),
+            env: env_text,
+            cap_domains: json_string_array(&caps["domains"]).join(", "),
+            cap_tags: json_string_array(&caps["tags"]).join(", "),
+            cap_languages: json_string_array(&caps["languages"]).join(", "),
+            cap_priority: caps["priority"].as_i64().unwrap_or(0).to_string(),
+            cap_max_sessions: field(caps, "max_concurrent_sessions"),
+            hc_interval: field(hc, "interval_secs"),
+            hc_threshold: field(hc, "failure_threshold"),
+            hc_cooldown: field(hc, "cooldown_secs"),
+        },
+        masked_keys,
+    )
 }
 
 /// Validates form values and builds a JSON body matching `CreateHarnessRequest` (`is_create = true`)
@@ -193,7 +233,17 @@ pub(crate) fn build_harness_payload(
         return Err("Command is required.".to_owned());
     }
     let workdir = opt_trimmed(&values.workdir);
-    let turn_timeout_secs = parse_optional_uint::<u64>(&values.turn_timeout, "Turn timeout")?;
+    let turn_timeout_secs = parse_optional_uint::<u64>(&values.turn_timeout, "Turn cap timeout")?;
+    let turn_idle_timeout_secs =
+        parse_optional_uint::<u64>(&values.turn_idle_timeout, "Idle timeout")?;
+    // Mirrors the admin API write-time cross-validation in build_harness_input
+    // (crates/admin-api/src/router_routes.rs): when both overrides are present in the
+    // form, idle must not exceed the cap (the server stays authoritative).
+    if let (Some(cap), Some(idle)) = (turn_timeout_secs, turn_idle_timeout_secs)
+        && idle > cap
+    {
+        return Err("Idle timeout must be at most the turn cap timeout.".to_owned());
+    }
     let permission_default = opt_trimmed(&values.permission_default);
     let args = parse_lines_list(&values.args);
     let parsed_env = parse_env_lines(&values.env)?;
@@ -233,6 +283,10 @@ pub(crate) fn build_harness_payload(
     payload.insert("enabled".to_owned(), Value::Bool(values.enabled));
     payload.insert("workdir".to_owned(), json!(workdir));
     payload.insert("turn_timeout_secs".to_owned(), json!(turn_timeout_secs));
+    payload.insert(
+        "turn_idle_timeout_secs".to_owned(),
+        json!(turn_idle_timeout_secs),
+    );
     payload.insert("permission_default".to_owned(), json!(permission_default));
     payload.insert(
         "capabilities".to_owned(),
@@ -313,11 +367,19 @@ pub(super) fn mount_into(
     let (timeout_field, timeout_input) = typed_input_field(
         "harness-timeout",
         "number",
-        "Turn timeout (s)",
+        "Turn cap timeout (s)",
         false,
-        "Optional maximum duration in seconds for a single ACP turn before timing out; leave blank to use the server default.",
+        "Optional absolute cap on the total duration in seconds of a single ACP turn; the turn is cancelled once this cap is exceeded; leave blank to use the server default.",
     )?;
     timeout_input.set_attribute("min", "1")?;
+    let (idle_field, idle_input) = typed_input_field(
+        "harness-idle-timeout",
+        "number",
+        "Idle timeout (s)",
+        false,
+        "Optional maximum silence in seconds between progress updates before the turn is cancelled; rearmed on every progress update and must be at most the turn cap timeout; leave blank to use the server default.",
+    )?;
+    idle_input.set_attribute("min", "1")?;
     let (perm_field, perm_select) = permission_select(
         "harness-permission",
         "Permission default",
@@ -330,6 +392,7 @@ pub(super) fn mount_into(
     append(&core_grid, &enabled_wrap)?;
     append(&core_grid, &workdir_field)?;
     append(&core_grid, &timeout_field)?;
+    append(&core_grid, &idle_field)?;
     append(&core_grid, &perm_field)?;
     append(&form_el, &core_grid)?;
 
@@ -443,6 +506,7 @@ pub(super) fn mount_into(
             enabled: enabled_input,
             workdir: workdir_input,
             timeout: timeout_input,
+            idle_timeout: idle_input,
             permission: perm_select,
             args: args_area,
             env: env_area,
@@ -514,6 +578,7 @@ fn reset_harness_form(view: &HarnessesView) {
     view.form.enabled.set_checked(true);
     view.form.workdir.set_value(default_workdir);
     view.form.timeout.set_value("");
+    view.form.idle_timeout.set_value("");
     view.form.permission.set_value("");
     view.form.args.set_value("");
     view.form.env.set_value("");
@@ -530,13 +595,13 @@ fn reset_harness_form(view: &HarnessesView) {
 fn populate_harness_form(view: &HarnessesView, item: &Value) -> Result<(), JsValue> {
     remove_legacy_command_option();
     let options = view.options.borrow();
-    let name = field(item, "name");
-    *view.editing.borrow_mut() = Some(name.clone());
+    let (values, masked_keys) = harness_form_values_from_item(item);
+    *view.editing.borrow_mut() = Some(values.name.clone());
     view.form.submit.set_text_content(Some("Save harness"));
-    view.form.name.set_value(&name);
+    view.form.name.set_value(&values.name);
     view.form.name.set_disabled(true);
 
-    let cmd = field(item, "command");
+    let cmd = values.command.clone();
     if options
         .allowed_commands
         .iter()
@@ -553,56 +618,34 @@ fn populate_harness_form(view: &HarnessesView, item: &Value) -> Result<(), JsVal
         view.form.command.set_disabled(true);
     }
 
-    view.form.model.set_value(&field(item, "model"));
-    view.form
-        .enabled
-        .set_checked(item["enabled"].as_bool().unwrap_or(true));
+    view.form.model.set_value(&values.model);
+    view.form.enabled.set_checked(values.enabled);
 
-    let workdir_raw = field(item, "workdir");
-    let workdir_val = if workdir_raw.is_empty() {
+    let workdir_val = if values.workdir.is_empty() {
         options.default_workdir.as_str()
     } else {
-        workdir_raw.as_str()
+        values.workdir.as_str()
     };
     view.form.workdir.set_value(workdir_val);
-    view.form
-        .timeout
-        .set_value(&field(item, "turn_timeout_secs"));
-    view.form
-        .permission
-        .set_value(&field(item, "permission_default"));
+    view.form.timeout.set_value(&values.turn_timeout);
+    view.form.idle_timeout.set_value(&values.turn_idle_timeout);
+    view.form.permission.set_value(&values.permission_default);
 
-    let args = json_string_array(&item["args"]).join("\n");
-    view.form.args.set_value(&args);
-    let (env_text, masked_keys) = item["env"]
-        .as_object()
-        .map(format_masked_env_lines)
-        .unwrap_or_default();
+    view.form.args.set_value(&values.args);
     *view.masked_env_keys.borrow_mut() = masked_keys;
-    view.form.env.set_value(&env_text);
+    view.form.env.set_value(&values.env);
 
-    let caps = &item["capabilities"];
-    view.form
-        .cap_domains
-        .set_value(&json_string_array(&caps["domains"]).join(", "));
-    view.form
-        .cap_tags
-        .set_value(&json_string_array(&caps["tags"]).join(", "));
-    view.form
-        .cap_languages
-        .set_value(&json_string_array(&caps["languages"]).join(", "));
-    let prio = caps["priority"].as_i64().unwrap_or(0).to_string();
-    view.form.cap_priority.set_value(&prio);
+    view.form.cap_domains.set_value(&values.cap_domains);
+    view.form.cap_tags.set_value(&values.cap_tags);
+    view.form.cap_languages.set_value(&values.cap_languages);
+    view.form.cap_priority.set_value(&values.cap_priority);
     view.form
         .cap_max_sessions
-        .set_value(&field(caps, "max_concurrent_sessions"));
+        .set_value(&values.cap_max_sessions);
 
-    let hc = &item["health_check"];
-    view.form.hc_interval.set_value(&field(hc, "interval_secs"));
-    view.form
-        .hc_threshold
-        .set_value(&field(hc, "failure_threshold"));
-    view.form.hc_cooldown.set_value(&field(hc, "cooldown_secs"));
+    view.form.hc_interval.set_value(&values.hc_interval);
+    view.form.hc_threshold.set_value(&values.hc_threshold);
+    view.form.hc_cooldown.set_value(&values.hc_cooldown);
     clear_status(&view.status);
     Ok(())
 }
@@ -851,6 +894,7 @@ mod tests {
             enabled: true,
             workdir: " agent-a ".to_owned(),
             turn_timeout: "120".to_owned(),
+            turn_idle_timeout: "60".to_owned(),
             permission_default: "reject".to_owned(),
             args: "--stdio\n--verbose".to_owned(),
             env: "API_KEY=sk-secret\nRUST_LOG=info".to_owned(),
@@ -884,6 +928,7 @@ mod tests {
                 "enabled": true,
                 "workdir": "agent-a",
                 "turn_timeout_secs": 120,
+                "turn_idle_timeout_secs": 60,
                 "permission_default": "reject",
                 "capabilities": {
                     "domains": ["code", "review"],
@@ -906,6 +951,7 @@ mod tests {
         let mut values = sample_values();
         values.workdir = "  ".to_owned();
         values.turn_timeout = String::new();
+        values.turn_idle_timeout = String::new();
         values.permission_default = String::new();
         values.cap_priority = String::new();
         values.cap_max_sessions = String::new();
@@ -928,12 +974,67 @@ mod tests {
         );
         assert_eq!(payload["workdir"], Value::Null);
         assert_eq!(payload["turn_timeout_secs"], Value::Null);
+        assert_eq!(payload["turn_idle_timeout_secs"], Value::Null);
         assert_eq!(payload["permission_default"], Value::Null);
         assert_eq!(payload["capabilities"]["priority"], 0);
         assert_eq!(
             payload["capabilities"]["max_concurrent_sessions"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn build_harness_payload_rejects_idle_timeout_above_cap() {
+        let mut idle_above_cap = sample_values();
+        idle_above_cap.turn_timeout = "120".to_owned();
+        idle_above_cap.turn_idle_timeout = "300".to_owned();
+        let err = build_harness_payload(&idle_above_cap, true, &BTreeSet::new())
+            .expect_err("idle above cap must be rejected");
+        assert_eq!(err, "Idle timeout must be at most the turn cap timeout.");
+
+        // idle == cap satisfies the server invariant (idle <= cap).
+        let mut idle_equals_cap = sample_values();
+        idle_equals_cap.turn_timeout = "120".to_owned();
+        idle_equals_cap.turn_idle_timeout = "120".to_owned();
+        let payload = build_harness_payload(&idle_equals_cap, true, &BTreeSet::new())
+            .expect("idle equal to cap is valid");
+        assert_eq!(payload["turn_timeout_secs"], 120);
+        assert_eq!(payload["turn_idle_timeout_secs"], 120);
+
+        // Single-sided overrides are accepted; the blank side serializes as null.
+        let mut idle_only = sample_values();
+        idle_only.turn_timeout = String::new();
+        idle_only.turn_idle_timeout = "60".to_owned();
+        let payload = build_harness_payload(&idle_only, true, &BTreeSet::new())
+            .expect("single-sided idle override is valid");
+        assert_eq!(payload["turn_timeout_secs"], Value::Null);
+        assert_eq!(payload["turn_idle_timeout_secs"], 60);
+    }
+
+    #[test]
+    fn harness_form_values_from_item_maps_both_timeout_keys() {
+        // Pins the production item-key mapping shared with populate_harness_form through
+        // harness_form_values_from_item: both timeout keys map through (120/60), and null
+        // overrides map to blank form values (build_harness_payload serializes those blanks
+        // as null — covered by the update payload test). The DOM set_value wiring inside
+        // populate_harness_form itself remains unpinned by native unit tests (accepted
+        // residual; it runs in the browser).
+        let item = json!({
+            "name": "claude-code",
+            "turn_timeout_secs": 120,
+            "turn_idle_timeout_secs": 60
+        });
+        let (values, _) = harness_form_values_from_item(&item);
+        assert_eq!(values.turn_timeout, "120");
+        assert_eq!(values.turn_idle_timeout, "60");
+
+        let cleared = json!({
+            "turn_timeout_secs": null,
+            "turn_idle_timeout_secs": null
+        });
+        let (values, _) = harness_form_values_from_item(&cleared);
+        assert_eq!(values.turn_timeout, "");
+        assert_eq!(values.turn_idle_timeout, "");
     }
 
     #[test]

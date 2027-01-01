@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn fresh_database_contains_oauth_tables() -> TestResult {
         let store = Store::open_in_memory()?;
-        assert_eq!(store.schema_version()?, 10);
+        assert_eq!(store.schema_version()?, 11);
         store.with_conn(|conn| {
             for table in ["oauth_clients", "oauth_codes", "oauth_tokens"] {
                 let exists: Option<i64> = conn

@@ -360,14 +360,15 @@ impl TaskHandle {
 }
 
 impl TaskRegistry {
-    /// Creates an empty registry using `effective_turn_timeout_secs + tasks_config.retention_margin_secs`
-    /// as the default terminal retention TTL.
-    pub(crate) fn new(effective_turn_timeout_secs: u64, tasks_config: &TasksConfig) -> Self {
+    /// Creates an empty registry using `effective_turn_cap_secs + tasks_config.retention_margin_secs`
+    /// as the default terminal retention TTL. The argument is the effective
+    /// absolute turn cap (never the idle timeout) of the active harness.
+    pub(crate) fn new(effective_turn_cap_secs: u64, tasks_config: &TasksConfig) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             active: Arc::new(AtomicU64::new(0)),
             default_ttl: Duration::from_secs(
-                effective_turn_timeout_secs.saturating_add(tasks_config.retention_margin_secs),
+                effective_turn_cap_secs.saturating_add(tasks_config.retention_margin_secs),
             )
             .min(MAX_TASK_TTL),
             poll_interval_ms: tasks_config.poll_interval_ms,

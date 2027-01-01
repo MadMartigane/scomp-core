@@ -139,9 +139,10 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | ----------------------------- | ------------------------------------ | ----------------------------- |
 | `database`                    | `"data/scomp.db"`                    | `SCOMP_DATABASE`              |
 | `assistant.workdir`           | `"workspace"`                        | `SCOMP_WORKDIR`               |
-| `assistant.turn_timeout_secs` | `600` (at least 1)                   | `SCOMP_TURN_TIMEOUT_SECS`     |
+| `assistant.turn_timeout_secs` | `3600` (at least 1) — global cap on total turn duration | `SCOMP_TURN_TIMEOUT_SECS` |
+| `assistant.turn_idle_timeout_secs` | `600` (at least 1, at most the cap) — idle timeout, rearmed on every sign of life | `SCOMP_TURN_IDLE_TIMEOUT_SECS` |
 | `assistant.permission_default`| `"reject"` (or `"allow"`)            | `SCOMP_PERMISSION_DEFAULT`    |
-| `tasks.retention_margin_secs` | `300`                                | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
+| `tasks.retention_margin_secs` | `300` — added to the effective turn cap for the default terminal task TTL | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
 | `tasks.poll_interval_ms`      | `500` (at least 1)                   | `SCOMP_TASK_POLL_INTERVAL_MS` |
 | `http.bind`                   | `"127.0.0.1:8787"`                   | `SCOMP_HTTP_BIND`             |
 | `http.allowed_hosts`          | `["localhost", "127.0.0.1", "::1"]`  |                               |
@@ -155,6 +156,10 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | `oauth.refresh_token_ttl_secs`| `2592000` (3600-31536000)            |                               |
 | `oauth.authorization_code_ttl_secs` | `600` (60-3600)                 |                               |
 | `oauth.clients`               | `[]`                                 |                               |
+
+`assistant.turn_timeout_secs` is the **global cap** on the total duration of a turn or session load: an absolute deadline, never reset by progress (default `3600` s). `assistant.turn_idle_timeout_secs` (default `600` s) is the **idle timeout**: the deadline is rearmed on every sign of life from the harness — every routed session update, **including updates dropped on channel saturation** (counted via an activity marker incremented before `try_send`), and every replayed item for `session/load` — so a turn is cut only after `turn_idle_timeout_secs` of silence and is always bounded by the cap. The idle value must be `<=` the cap: global config pairs are rejected at load when violated (`invalid value for assistant.turn_idle_timeout_secs: must be at most assistant.turn_timeout_secs (<cap>)`), while per-harness SQLite overrides are clamped to the effective cap with a warning at resolution. The default terminal retention TTL of async tasks is the effective cap + `tasks.retention_margin_secs` (default `300` s).
+
+**Migration note:** legacy configs with an explicit `turn_timeout_secs` below `600` and no `turn_idle_timeout_secs` key are now **rejected at load** (the idle default `600` would exceed the cap): add `turn_idle_timeout_secs <= turn_timeout_secs` or raise the cap. Per-harness SQLite overrides are instead clamped to the cap with a warning.
 
 `[oauth]` enables the OAuth 2.1 authorization server (section above): `issuer` is the public base URL (absolute `https`, or `http` for loopback hosts only) — when `enabled` is set without an issuer it is derived at startup from a loopback `http.bind` address, and a non-loopback bind requires an explicit issuer; `resource` is the RFC 8707 audience, the `*_ttl_secs` keys bound token/code lifetimes, and `[[oauth.clients]]` preregisters clients (`client_id`, `name`, `redirect_uris`). The complete commented example is in `scomp.example.toml` and `deploy/scomp.toml.example`.
 

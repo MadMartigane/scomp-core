@@ -12,7 +12,13 @@ use serde::Deserialize;
 const DEFAULT_CONFIG_FILE: &str = "scomp.toml";
 const DEFAULT_DATABASE: &str = "data/scomp.db";
 const DEFAULT_WORKDIR: &str = "workspace";
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+/// Global absolute cap for a turn or a session load, in seconds. Also the
+/// basis of the default async-task retention TTL (cap + retention margin).
+const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
+/// Global idle timeout: maximum silence between signs of life from the
+/// harness (routed session updates or replayed items) before a turn or a
+/// session load is cancelled. Must not exceed the turn cap.
+const DEFAULT_TURN_IDLE_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_TASK_RETENTION_MARGIN_SECS: u64 = 300;
 const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 500;
 const DEFAULT_HTTP_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
@@ -45,7 +51,11 @@ pub struct TasksConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssistantConfig {
     pub workdir: PathBuf,
+    /// Absolute turn/session-load cap in seconds (global default 3600).
     pub turn_timeout_secs: u64,
+    /// Idle timeout in seconds (global default 600); rearmed on every sign of
+    /// life and always clamped to `turn_timeout_secs`.
+    pub turn_idle_timeout_secs: u64,
     pub permission_default: PermissionDefault,
 }
 
@@ -163,6 +173,7 @@ struct RawTasks {
 struct RawAssistant {
     workdir: Option<PathBuf>,
     turn_timeout_secs: Option<u64>,
+    turn_idle_timeout_secs: Option<u64>,
     permission_default: Option<PermissionDefault>,
 }
 
@@ -509,13 +520,25 @@ fn parse_raw(
     let turn_timeout_secs = parse_env(env, "SCOMP_TURN_TIMEOUT_SECS")?
         .or(raw.assistant.turn_timeout_secs)
         .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
-    if turn_timeout_secs < 1 {
-        return Err(invalid("assistant.turn_timeout_secs", "must be at least 1"));
-    }
-    if turn_timeout_secs > scomp_storage::MAX_TTL_SECS {
+    let turn_timeout_secs = bounded_u64(
+        "assistant.turn_timeout_secs",
+        turn_timeout_secs,
+        1,
+        scomp_storage::MAX_TTL_SECS,
+    )?;
+    let turn_idle_timeout_secs = parse_env(env, "SCOMP_TURN_IDLE_TIMEOUT_SECS")?
+        .or(raw.assistant.turn_idle_timeout_secs)
+        .unwrap_or(DEFAULT_TURN_IDLE_TIMEOUT_SECS);
+    let turn_idle_timeout_secs = bounded_u64(
+        "assistant.turn_idle_timeout_secs",
+        turn_idle_timeout_secs,
+        1,
+        scomp_storage::MAX_TTL_SECS,
+    )?;
+    if turn_idle_timeout_secs > turn_timeout_secs {
         return Err(invalid(
-            "assistant.turn_timeout_secs",
-            format!("must be at most {}", scomp_storage::MAX_TTL_SECS),
+            "assistant.turn_idle_timeout_secs",
+            format!("must be at most assistant.turn_timeout_secs ({turn_timeout_secs})"),
         ));
     }
     let permission_default = parse_env(env, "SCOMP_PERMISSION_DEFAULT")?
@@ -525,12 +548,12 @@ fn parse_raw(
     let retention_margin_secs = parse_env(env, "SCOMP_TASK_RETENTION_MARGIN_SECS")?
         .or(raw.tasks.retention_margin_secs)
         .unwrap_or(DEFAULT_TASK_RETENTION_MARGIN_SECS);
-    if retention_margin_secs > scomp_storage::MAX_TTL_SECS {
-        return Err(invalid(
-            "tasks.retention_margin_secs",
-            format!("must be at most {}", scomp_storage::MAX_TTL_SECS),
-        ));
-    }
+    let retention_margin_secs = bounded_u64(
+        "tasks.retention_margin_secs",
+        retention_margin_secs,
+        0,
+        scomp_storage::MAX_TTL_SECS,
+    )?;
     let poll_interval_ms = parse_env(env, "SCOMP_TASK_POLL_INTERVAL_MS")?
         .or(raw.tasks.poll_interval_ms)
         .unwrap_or(DEFAULT_TASK_POLL_INTERVAL_MS);
@@ -578,6 +601,7 @@ fn parse_raw(
         assistant: AssistantConfig {
             workdir,
             turn_timeout_secs,
+            turn_idle_timeout_secs,
             permission_default,
         },
         tasks,
@@ -772,7 +796,8 @@ mod tests {
         let config = parse_with("", &no_env)?;
         assert_eq!(config.database, Path::new("/base/data/scomp.db"));
         assert_eq!(config.assistant.workdir, Path::new("/base/workspace"));
-        assert_eq!(config.assistant.turn_timeout_secs, 600);
+        assert_eq!(config.assistant.turn_timeout_secs, 3600);
+        assert_eq!(config.assistant.turn_idle_timeout_secs, 600);
         assert_eq!(
             config.assistant.permission_default,
             PermissionDefault::Reject
@@ -803,17 +828,19 @@ mod tests {
         let env = |name: &str| match name {
             "SCOMP_HTTP_BIND" => Some("127.0.0.1:9000".to_owned()),
             "SCOMP_TURN_TIMEOUT_SECS" => Some("5".to_owned()),
+            "SCOMP_TURN_IDLE_TIMEOUT_SECS" => Some("4".to_owned()),
             "SCOMP_PERMISSION_DEFAULT" => Some("allow".to_owned()),
             "SCOMP_DATABASE" => Some("rel.db".to_owned()),
             "SCOMP_HTTP_ALLOWED_ORIGINS" => Some("http://a.test, ,http://b.test".to_owned()),
             _ => None,
         };
         let config = parse_with(
-            "database = \"file.db\"\n[http]\nbind = \"127.0.0.1:1\"\n[assistant]\nturn_timeout_secs = 9\n",
+            "database = \"file.db\"\n[http]\nbind = \"127.0.0.1:1\"\n[assistant]\nturn_timeout_secs = 9\nturn_idle_timeout_secs = 8\n",
             &env,
         )?;
         assert_eq!(config.http.bind, SocketAddr::from(([127, 0, 0, 1], 9000)));
         assert_eq!(config.assistant.turn_timeout_secs, 5);
+        assert_eq!(config.assistant.turn_idle_timeout_secs, 4);
         assert_eq!(
             config.assistant.permission_default,
             PermissionDefault::Allow
@@ -848,6 +875,8 @@ mod tests {
             config.assistant.permission_default,
             PermissionDefault::Reject
         );
+        assert_eq!(config.assistant.turn_timeout_secs, 3600);
+        assert_eq!(config.assistant.turn_idle_timeout_secs, 600);
         assert_eq!(config.tasks.retention_margin_secs, 300);
         assert_eq!(config.tasks.poll_interval_ms, 500);
         assert!(!config.oauth.enabled);
@@ -856,6 +885,8 @@ mod tests {
         let deploy = parse_with(DEPLOY_EXAMPLE_CONFIG, &no_env)?;
         assert!(!deploy.oauth.enabled);
         assert_eq!(deploy.oauth.refresh_token_ttl_secs, 2_592_000);
+        assert_eq!(deploy.assistant.turn_timeout_secs, 3600);
+        assert_eq!(deploy.assistant.turn_idle_timeout_secs, 600);
         Ok(())
     }
 
@@ -905,6 +936,83 @@ mod tests {
         assert!(matches!(
             result,
             Err(ConfigError::Invalid { ref name, .. }) if name == "assistant.turn_timeout_secs"
+        ));
+    }
+
+    #[test]
+    fn turn_idle_timeout_toml_and_env_overrides() -> TestResult {
+        let from_toml = parse_with("[assistant]\nturn_idle_timeout_secs = 120\n", &no_env)?;
+        assert_eq!(from_toml.assistant.turn_idle_timeout_secs, 120);
+
+        let env = |name: &str| match name {
+            "SCOMP_TURN_IDLE_TIMEOUT_SECS" => Some("45".to_owned()),
+            _ => None,
+        };
+        let overridden = parse_with("[assistant]\nturn_idle_timeout_secs = 120\n", &env)?;
+        assert_eq!(overridden.assistant.turn_idle_timeout_secs, 45);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_idle_timeout_validation() -> TestResult {
+        // Zero and values above the storage TTL ceiling are rejected by the
+        // range bounds with the exact pinned messages; the upper bound fires
+        // before cross-validation, so the message proves which rule fired.
+        for (value, expected) in [
+            (0, "must be at least 1".to_owned()),
+            (
+                scomp_storage::MAX_TTL_SECS + 1,
+                format!("must be at most {}", scomp_storage::MAX_TTL_SECS),
+            ),
+        ] {
+            let result = parse_with(
+                &format!("[assistant]\nturn_idle_timeout_secs = {value}\n"),
+                &no_env,
+            );
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { ref name, ref message })
+                    if name == "assistant.turn_idle_timeout_secs" && message == &expected),
+                "turn_idle_timeout_secs = {value} must be rejected with message {expected:?}"
+            );
+        }
+        // The idle timeout must not exceed the turn cap, whatever its source.
+        let result = parse_with(
+            "[assistant]\nturn_timeout_secs = 10\nturn_idle_timeout_secs = 20\n",
+            &no_env,
+        );
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "assistant.turn_idle_timeout_secs"
+        ));
+        let env = |name: &str| match name {
+            "SCOMP_TURN_TIMEOUT_SECS" => Some("5".to_owned()),
+            _ => None,
+        };
+        let result = parse_with("[assistant]\nturn_idle_timeout_secs = 9\n", &env);
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, .. }) if name == "assistant.turn_idle_timeout_secs"
+        ));
+        // Boundary: an idle timeout equal to the cap is accepted.
+        let config = parse_with(
+            "[assistant]\nturn_timeout_secs = 10\nturn_idle_timeout_secs = 10\n",
+            &no_env,
+        )?;
+        assert_eq!(config.assistant.turn_idle_timeout_secs, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_cap_only_config_is_rejected_with_pinned_message() {
+        // A legacy config that sets only the cap (no idle key, no env override)
+        // resolves the idle default 600 > cap 300 and is rejected at the global
+        // level with the exact cross-validation message.
+        let result = parse_with("[assistant]\nturn_timeout_secs = 300\n", &no_env);
+        assert!(matches!(
+            result,
+            Err(ConfigError::Invalid { ref name, ref message })
+                if name == "assistant.turn_idle_timeout_secs"
+                    && message == "must be at most assistant.turn_timeout_secs (300)"
         ));
     }
 
@@ -963,6 +1071,7 @@ database = \"custom/scomp.db\"
 [assistant]
 workdir = \"custom-assistant\"
 turn_timeout_secs = 120
+turn_idle_timeout_secs = 60
 permission_default = \"allow\"
 
 [http]
@@ -1000,6 +1109,7 @@ password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$existing$hash\"
             Path::new("/base/custom-assistant")
         );
         assert_eq!(reparsed.assistant.turn_timeout_secs, 120);
+        assert_eq!(reparsed.assistant.turn_idle_timeout_secs, 60);
         assert_eq!(
             reparsed.assistant.permission_default,
             PermissionDefault::Reject

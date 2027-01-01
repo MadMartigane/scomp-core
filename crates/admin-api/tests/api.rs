@@ -374,6 +374,7 @@ fn full_harness_put(command: &str, enabled: bool, env: Value) -> Value {
         "enabled": enabled,
         "workdir": null,
         "turn_timeout_secs": null,
+        "turn_idle_timeout_secs": null,
         "permission_default": null,
         "capabilities": {
             "domains": [],
@@ -677,6 +678,197 @@ async fn harness_crud_and_validation_lifecycle() -> Result<(), Box<dyn std::erro
         let res = call(&app, method, uri, cookie, None).await?;
         assert_eq!(res.status, StatusCode::NOT_FOUND);
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_idle_timeout_round_trip_and_cross_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = app(&Store::open_in_memory()?)?;
+    let cookie = login(&app).await?;
+    let cookie = Some(cookie.as_str());
+
+    // Create with both overrides (idle <= cap) is accepted and round-trips.
+    let created = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "idle-round-trip",
+            "command": "agy",
+            "turn_timeout_secs": 120,
+            "turn_idle_timeout_secs": 45
+        })),
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.body["turn_timeout_secs"], 120);
+    assert_eq!(created.body["turn_idle_timeout_secs"], 45);
+
+    // Read-back exposes both parameters.
+    let fetched = call(
+        &app,
+        "GET",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.body["turn_timeout_secs"], 120);
+    assert_eq!(fetched.body["turn_idle_timeout_secs"], 45);
+
+    // List responses expose both parameters; unset values serialize as null.
+    let listed = call(&app, "GET", "/api/router/harnesses", cookie, None).await?;
+    assert_eq!(listed.status, StatusCode::OK);
+    let items = listed.body.as_array().ok_or("expected array")?;
+    let round_trip = items
+        .iter()
+        .find(|item| item["name"] == "idle-round-trip")
+        .ok_or("missing harness")?;
+    assert_eq!(round_trip["turn_idle_timeout_secs"], 45);
+    let seeded = items
+        .iter()
+        .find(|item| item["name"] == "agy")
+        .ok_or("missing seeded harness")?;
+    assert_eq!(seeded["turn_timeout_secs"], Value::Null);
+    assert_eq!(seeded["turn_idle_timeout_secs"], Value::Null);
+
+    // Single-sided overrides are accepted (resolved/clamped at runtime).
+    for body in [
+        json!({ "name": "idle-only", "command": "agy", "turn_idle_timeout_secs": 30 }),
+        json!({ "name": "cap-only", "command": "agy", "turn_timeout_secs": 30 }),
+        // Boundary: idle == cap is allowed.
+        json!({
+            "name": "idle-equal-cap",
+            "command": "agy",
+            "turn_timeout_secs": 60,
+            "turn_idle_timeout_secs": 60
+        }),
+    ] {
+        let res = call(&app, "POST", "/api/router/harnesses", cookie, Some(body)).await?;
+        assert_eq!(res.status, StatusCode::CREATED);
+    }
+    let idle_only = call(&app, "GET", "/api/router/harnesses/idle-only", cookie, None).await?;
+    assert_eq!(idle_only.body["turn_timeout_secs"], Value::Null);
+    assert_eq!(idle_only.body["turn_idle_timeout_secs"], 30);
+
+    // Both overrides with idle > cap -> 400 with the pinned message.
+    let rejected_create = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "idle-too-big",
+            "command": "agy",
+            "turn_timeout_secs": 60,
+            "turn_idle_timeout_secs": 120
+        })),
+    )
+    .await?;
+    assert_eq!(rejected_create.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected_create.body["error"],
+        "turn_idle_timeout_secs must be at most turn_timeout_secs"
+    );
+
+    // idle = 0 -> 400.
+    let rejected_zero = call(
+        &app,
+        "POST",
+        "/api/router/harnesses",
+        cookie,
+        Some(json!({
+            "name": "idle-zero",
+            "command": "agy",
+            "turn_idle_timeout_secs": 0
+        })),
+    )
+    .await?;
+    assert_eq!(rejected_zero.status, StatusCode::BAD_REQUEST);
+
+    // Update: set both overrides, then clear the idle override.
+    let full_put = |cap: Value, idle: Value| {
+        let mut body = full_harness_put("agy", true, json!({}));
+        body["turn_timeout_secs"] = cap;
+        body["turn_idle_timeout_secs"] = idle;
+        body
+    };
+    let updated = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(json!(90), json!(30))),
+    )
+    .await?;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(updated.body["turn_timeout_secs"], 90);
+    assert_eq!(updated.body["turn_idle_timeout_secs"], 30);
+
+    let cleared_idle = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(json!(90), Value::Null)),
+    )
+    .await?;
+    assert_eq!(cleared_idle.status, StatusCode::OK);
+    assert_eq!(cleared_idle.body["turn_timeout_secs"], 90);
+    assert_eq!(cleared_idle.body["turn_idle_timeout_secs"], Value::Null);
+
+    // Update with idle > cap pair -> 400 and the stored record is unchanged.
+    let rejected_update = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(json!(60), json!(120))),
+    )
+    .await?;
+    assert_eq!(rejected_update.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected_update.body["error"],
+        "turn_idle_timeout_secs must be at most turn_timeout_secs"
+    );
+    let unchanged = call(
+        &app,
+        "GET",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(unchanged.body["turn_timeout_secs"], 90);
+    assert_eq!(unchanged.body["turn_idle_timeout_secs"], Value::Null);
+
+    // Update with idle = 0 -> 400.
+    let rejected_update_zero = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(json!(90), json!(0))),
+    )
+    .await?;
+    assert_eq!(rejected_update_zero.status, StatusCode::BAD_REQUEST);
+
+    // Unknown-field rejection stays active around the new field.
+    let mut unknown_body = full_put(json!(90), json!(30));
+    unknown_body["turn_idle_timeout"] = json!(30);
+    let unknown_field = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(unknown_body),
+    )
+    .await?;
+    assert_eq!(unknown_field.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     Ok(())
 }
@@ -2129,6 +2321,7 @@ async fn harness_model_round_trip_and_legacy_command_preservation()
             enabled: true,
             workdir: None,
             turn_timeout_secs: None,
+            turn_idle_timeout_secs: None,
             permission_default: None,
             capabilities: Default::default(),
             health_check: Default::default(),
@@ -2235,10 +2428,14 @@ impl scomp_acp_bridge::Harness for StubHarness {
                 StubLoadResult::Loaded(loaded) => Ok(loaded),
                 StubLoadResult::Unsupported => Err(scomp_acp_bridge::HarnessError::LoadUnsupported),
                 StubLoadResult::Busy => Err(scomp_acp_bridge::HarnessError::Busy),
-                StubLoadResult::TimedOut => Err(scomp_acp_bridge::HarnessError::TimedOut(12)),
-                StubLoadResult::LoadTimedOut => {
-                    Err(scomp_acp_bridge::HarnessError::LoadTimedOut(12))
-                }
+                StubLoadResult::TimedOut => Err(scomp_acp_bridge::HarnessError::TimedOut {
+                    secs: 12,
+                    cause: scomp_acp_bridge::TimeoutCause::Idle,
+                }),
+                StubLoadResult::LoadTimedOut => Err(scomp_acp_bridge::HarnessError::LoadTimedOut {
+                    secs: 12,
+                    cause: scomp_acp_bridge::TimeoutCause::Cap,
+                }),
                 StubLoadResult::Protocol => Err(scomp_acp_bridge::HarnessError::Protocol(
                     "secret protocol detail".to_owned(),
                 )),
@@ -2425,7 +2622,11 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     assert_eq!(timeout.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         timeout.body["error"],
-        scomp_acp_bridge::HarnessError::TimedOut(12).to_string()
+        scomp_acp_bridge::HarnessError::TimedOut {
+            secs: 12,
+            cause: scomp_acp_bridge::TimeoutCause::Idle,
+        }
+        .to_string()
     );
 
     let load_timeout_app = app_with_harness(&store, "omp", |_| StubLoadResult::LoadTimedOut)?;
@@ -2442,7 +2643,11 @@ async fn conversation_history_maps_harness_errors_and_replays_items()
     assert_eq!(load_timeout.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         load_timeout.body["error"],
-        scomp_acp_bridge::HarnessError::LoadTimedOut(12).to_string()
+        scomp_acp_bridge::HarnessError::LoadTimedOut {
+            secs: 12,
+            cause: scomp_acp_bridge::TimeoutCause::Cap,
+        }
+        .to_string()
     );
 
     for result in [StubLoadResult::Protocol, StubLoadResult::Spawn] {

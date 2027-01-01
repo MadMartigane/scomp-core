@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::{Store, StoreError};
 
 const HARNESS_COLUMNS: &str = "name, command, args_json, env_json, enabled, workdir, \
-    turn_timeout_secs, permission_default, cap_domains_json, cap_tags_json, \
+    turn_timeout_secs, turn_idle_timeout_secs, permission_default, cap_domains_json, cap_tags_json, \
     cap_languages_json, cap_priority, cap_max_concurrent_sessions, \
     hc_interval_secs, hc_failure_threshold, hc_cooldown_secs, created_at, updated_at, model";
 
@@ -274,6 +274,7 @@ pub struct HarnessInput {
     pub enabled: bool,
     pub workdir: Option<String>,
     pub turn_timeout_secs: Option<u64>,
+    pub turn_idle_timeout_secs: Option<u64>,
     pub permission_default: Option<PermissionMode>,
     pub capabilities: HarnessCapabilities,
     pub health_check: HarnessHealthCheck,
@@ -294,6 +295,7 @@ pub struct HarnessRecord {
     pub enabled: bool,
     pub workdir: Option<String>,
     pub turn_timeout_secs: Option<u64>,
+    pub turn_idle_timeout_secs: Option<u64>,
     pub permission_default: Option<PermissionMode>,
     pub capabilities: HarnessCapabilities,
     pub health_check: HarnessHealthCheck,
@@ -473,18 +475,19 @@ impl HarnessRecord {
         let enabled_raw: i64 = row.get(4)?;
         let workdir: Option<String> = row.get(5)?;
         let turn_timeout_raw: Option<i64> = row.get(6)?;
-        let permission_raw: Option<String> = row.get(7)?;
-        let cap_domains_json: String = row.get(8)?;
-        let cap_tags_json: String = row.get(9)?;
-        let cap_languages_json: String = row.get(10)?;
-        let cap_priority_raw: i64 = row.get(11)?;
-        let cap_max_sessions_raw: Option<i64> = row.get(12)?;
-        let hc_interval_raw: i64 = row.get(13)?;
-        let hc_threshold_raw: i64 = row.get(14)?;
-        let hc_cooldown_raw: i64 = row.get(15)?;
-        let created_at: String = row.get(16)?;
-        let updated_at: String = row.get(17)?;
-        let model: Option<String> = row.get(18)?;
+        let turn_idle_timeout_raw: Option<i64> = row.get(7)?;
+        let permission_raw: Option<String> = row.get(8)?;
+        let cap_domains_json: String = row.get(9)?;
+        let cap_tags_json: String = row.get(10)?;
+        let cap_languages_json: String = row.get(11)?;
+        let cap_priority_raw: i64 = row.get(12)?;
+        let cap_max_sessions_raw: Option<i64> = row.get(13)?;
+        let hc_interval_raw: i64 = row.get(14)?;
+        let hc_threshold_raw: i64 = row.get(15)?;
+        let hc_cooldown_raw: i64 = row.get(16)?;
+        let created_at: String = row.get(17)?;
+        let updated_at: String = row.get(18)?;
+        let model: Option<String> = row.get(19)?;
 
         Ok((|| {
             let args: Vec<String> = serde_json::from_str(&args_json)?;
@@ -492,6 +495,9 @@ impl HarnessRecord {
             let enabled = from_sqlite_bool(enabled_raw, "enabled")?;
             let turn_timeout_secs = turn_timeout_raw
                 .map(|v| from_sqlite_u64(v, "turn_timeout_secs"))
+                .transpose()?;
+            let turn_idle_timeout_secs = turn_idle_timeout_raw
+                .map(|v| from_sqlite_u64(v, "turn_idle_timeout_secs"))
                 .transpose()?;
             let permission_default = permission_raw
                 .as_deref()
@@ -517,6 +523,7 @@ impl HarnessRecord {
                 enabled,
                 workdir,
                 turn_timeout_secs,
+                turn_idle_timeout_secs,
                 permission_default,
                 capabilities: HarnessCapabilities {
                     domains,
@@ -646,6 +653,7 @@ struct SerializedHarness {
     env_json: String,
     enabled: i64,
     turn_timeout_secs: Option<i64>,
+    turn_idle_timeout_secs: Option<i64>,
     permission_default: Option<&'static str>,
     cap_domains_json: String,
     cap_tags_json: String,
@@ -668,6 +676,10 @@ fn serialize_harness(
         turn_timeout_secs: input
             .turn_timeout_secs
             .map(|v| to_sqlite_i64(v, "turn_timeout_secs"))
+            .transpose()?,
+        turn_idle_timeout_secs: input
+            .turn_idle_timeout_secs
+            .map(|v| to_sqlite_i64(v, "turn_idle_timeout_secs"))
             .transpose()?,
         permission_default: input
             .permission_default
@@ -700,17 +712,18 @@ fn update_harness_row(
                      enabled = ?5,
                      workdir = ?6,
                      turn_timeout_secs = ?7,
-                     permission_default = ?8,
-                     cap_domains_json = ?9,
-                     cap_tags_json = ?10,
-                     cap_languages_json = ?11,
-                     cap_priority = ?12,
-                     cap_max_concurrent_sessions = ?13,
-                     hc_interval_secs = ?14,
-                     hc_failure_threshold = ?15,
-                     hc_cooldown_secs = ?16,
+                     turn_idle_timeout_secs = ?8,
+                     permission_default = ?9,
+                     cap_domains_json = ?10,
+                     cap_tags_json = ?11,
+                     cap_languages_json = ?12,
+                     cap_priority = ?13,
+                     cap_max_concurrent_sessions = ?14,
+                     hc_interval_secs = ?15,
+                     hc_failure_threshold = ?16,
+                     hc_cooldown_secs = ?17,
                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                     model = ?17
+                     model = ?18
                  WHERE name = ?1
                  RETURNING {HARNESS_COLUMNS}"
             ),
@@ -722,6 +735,7 @@ fn update_harness_row(
                 serialized.enabled,
                 input.workdir,
                 serialized.turn_timeout_secs,
+                serialized.turn_idle_timeout_secs,
                 serialized.permission_default,
                 serialized.cap_domains_json,
                 serialized.cap_tags_json,
@@ -985,14 +999,14 @@ impl Store {
                 &format!(
                     "INSERT INTO acp_harnesses (
                          name, command, args_json, env_json, enabled, workdir,
-                         turn_timeout_secs, permission_default, cap_domains_json,
+                         turn_timeout_secs, turn_idle_timeout_secs, permission_default, cap_domains_json,
                          cap_tags_json, cap_languages_json, cap_priority,
                          cap_max_concurrent_sessions, hc_interval_secs,
                          hc_failure_threshold, hc_cooldown_secs, created_at, updated_at, model
                      ) VALUES (
-                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                          strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                         strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?17
+                         strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?18
                      ) RETURNING {HARNESS_COLUMNS}"
                 ),
                 params![
@@ -1003,6 +1017,7 @@ impl Store {
                     s.enabled,
                     input.workdir,
                     s.turn_timeout_secs,
+                    s.turn_idle_timeout_secs,
                     s.permission_default,
                     s.cap_domains_json,
                     s.cap_tags_json,
@@ -1430,6 +1445,7 @@ mod tests {
             enabled: true,
             workdir: Some("/workspace".to_string()),
             turn_timeout_secs: Some(120),
+            turn_idle_timeout_secs: Some(60),
             permission_default: Some(PermissionMode::Reject),
             capabilities: HarnessCapabilities {
                 domains: vec!["code".to_string()],
@@ -1527,6 +1543,7 @@ mod tests {
         assert!(created.enabled);
         assert_eq!(created.workdir.as_deref(), Some("/workspace"));
         assert_eq!(created.turn_timeout_secs, Some(120));
+        assert_eq!(created.turn_idle_timeout_secs, Some(60));
         assert_eq!(created.permission_default, Some(PermissionMode::Reject));
         assert_eq!(created.capabilities, input.capabilities);
         assert_eq!(created.health_check, input.health_check);
@@ -1575,6 +1592,38 @@ mod tests {
             Err(StoreError::NotFound(_))
         ));
         assert_eq!(store.harness_get("codex")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn harness_turn_timeout_overrides_round_trip() -> TestResult {
+        let store = Store::open_in_memory()?;
+
+        // Create with both overrides set -> read back equal.
+        let mut input = sample_harness();
+        input.turn_timeout_secs = Some(120);
+        input.turn_idle_timeout_secs = Some(60);
+        let created = store.harness_create("idle-rt", &input)?;
+        assert_eq!(created.turn_timeout_secs, Some(120));
+        assert_eq!(created.turn_idle_timeout_secs, Some(60));
+        let fetched = store.harness_get("idle-rt")?.ok_or("expected harness")?;
+        assert_eq!(fetched, created);
+
+        // Update clearing the idle override keeps the cap override.
+        input.turn_idle_timeout_secs = None;
+        let updated = store.harness_update("idle-rt", &input)?;
+        assert_eq!(updated.turn_timeout_secs, Some(120));
+        assert_eq!(updated.turn_idle_timeout_secs, None);
+        let fetched = store.harness_get("idle-rt")?.ok_or("expected harness")?;
+        assert_eq!(fetched.turn_idle_timeout_secs, None);
+
+        // Update setting the idle override alone.
+        input.turn_idle_timeout_secs = Some(30);
+        let updated = store.harness_update("idle-rt", &input)?;
+        assert_eq!(updated.turn_timeout_secs, Some(120));
+        assert_eq!(updated.turn_idle_timeout_secs, Some(30));
+        let fetched = store.harness_get("idle-rt")?.ok_or("expected harness")?;
+        assert_eq!(fetched.turn_idle_timeout_secs, Some(30));
         Ok(())
     }
 

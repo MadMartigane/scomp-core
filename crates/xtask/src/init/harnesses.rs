@@ -381,6 +381,7 @@ mod tests {
             enabled: record.enabled,
             workdir: record.workdir.clone(),
             turn_timeout_secs: record.turn_timeout_secs,
+            turn_idle_timeout_secs: record.turn_idle_timeout_secs,
             permission_default: record.permission_default,
             capabilities: record.capabilities.clone(),
             health_check: record.health_check.clone(),

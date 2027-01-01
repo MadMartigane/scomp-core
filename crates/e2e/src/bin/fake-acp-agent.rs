@@ -266,6 +266,23 @@ async fn run_prompt(
             }
             return Ok(StopReason::Cancelled);
         }
+        "progress-loop" => {
+            // Emits a sign-of-life chunk every ~200 ms (rearming the harness
+            // idle deadline) until session/cancel arrives, then mirrors
+            // "sleep": count the cancel and report StopReason::Cancelled.
+            loop {
+                tokio::select! {
+                    _ = cancel.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                        send_chunk(&connection, &session_id, "progress")?;
+                    }
+                }
+            }
+            if let Some(session) = lock(&sessions)?.get_mut(&key) {
+                session.cancelled += 1;
+            }
+            return Ok(StopReason::Cancelled);
+        }
         other => {
             send_chunk(&connection, &session_id, "echo: ")?;
             send_chunk(&connection, &session_id, other)?;

@@ -584,6 +584,7 @@ pub fn render_sandbox_toml(options: &SandboxOptions) -> Result<String, Workbench
          [assistant]\n\
          workdir = \"{SANDBOX_WORKDIR_NAME}\"\n\
          turn_timeout_secs = {timeout}\n\
+         turn_idle_timeout_secs = {timeout}\n\
          permission_default = \"{permission}\"\n\n\
          [http]\n\
          bind = \"127.0.0.1:0\"\n\n\
@@ -613,6 +614,7 @@ pub fn seed_sandbox_harness(
         enabled: true,
         workdir: None,
         turn_timeout_secs: None,
+        turn_idle_timeout_secs: None,
         permission_default: None,
         capabilities: scomp_storage::HarnessCapabilities::default(),
         health_check: scomp_storage::HarnessHealthCheck::default(),
@@ -957,12 +959,14 @@ mod tests {
         let toml = render_sandbox_toml(&opts)?;
         assert!(toml.contains("database = \"scomp.db\""));
         assert!(toml.contains("turn_timeout_secs = 15"));
+        assert!(toml.contains("turn_idle_timeout_secs = 15"));
         assert!(toml.contains("permission_default = \"allow\""));
         assert!(!toml.contains("default_harness"));
         assert!(!toml.contains("[harnesses"));
 
         let default_toml = render_sandbox_toml(&SandboxOptions::default())?;
         assert!(default_toml.contains("permission_default = \"reject\""));
+        assert!(default_toml.contains("turn_idle_timeout_secs = 30"));
         Ok(())
     }
 

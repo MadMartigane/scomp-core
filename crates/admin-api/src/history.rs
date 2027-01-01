@@ -50,14 +50,19 @@ fn harness_history_error(error: HarnessError) -> ApiError {
     let status = match &error {
         HarnessError::LoadUnsupported => StatusCode::NOT_IMPLEMENTED,
         HarnessError::Busy => StatusCode::CONFLICT,
-        HarnessError::TimedOut(_) | HarnessError::LoadTimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
+        // Both timeout causes (idle window vs total cap) map to 504; the
+        // cause-specific pinned Display message is surfaced via
+        // `error.to_string()` in the response body below.
+        HarnessError::TimedOut { .. } | HarnessError::LoadTimedOut { .. } => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         _ => StatusCode::BAD_GATEWAY,
     };
     match &error {
         HarnessError::LoadUnsupported
         | HarnessError::Busy
-        | HarnessError::TimedOut(_)
-        | HarnessError::LoadTimedOut(_)
+        | HarnessError::TimedOut { .. }
+        | HarnessError::LoadTimedOut { .. }
         | HarnessError::ReplayTooLarge => ApiError::new(status, error.to_string()),
         _ => {
             tracing::error!(%error, "harness session loading failed");

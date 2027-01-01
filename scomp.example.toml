@@ -11,8 +11,14 @@ database = "data/scomp.db"
 # runtime directories projects/, harnesses/, and memory/ created by
 # `just init`.
 workdir = "workspace"
-# Turn timeout in seconds (at least 1); the turn is cancelled after it.
-turn_timeout_secs = 600
+# Absolute turn cap in seconds (at least 1): the turn or session load is
+# cancelled once this total duration is exceeded, regardless of activity.
+# Also the basis of the default async-task retention TTL (see [tasks]).
+turn_timeout_secs = 3600
+# Idle timeout in seconds (at least 1, at most turn_timeout_secs): the idle
+# deadline is rearmed on every sign of life from the harness (routed session
+# updates or replayed items); the turn is cancelled after this much silence.
+turn_idle_timeout_secs = 600
 # Default answer to session/request_permission: "reject" or "allow".
 permission_default = "reject"
 
@@ -31,8 +37,8 @@ bind = "127.0.0.1:8788"
 # password_hash = ""
 
 # [tasks]
-# Extra seconds to retain finished async tasks after the effective turn timeout
-# (default: 300; total default TTL is turn_timeout_secs + retention_margin_secs).
+# Extra seconds to retain finished async tasks after the effective turn cap
+# (default: 300; total default TTL is the effective turn cap + retention_margin_secs).
 # Per-task-type ttl_secs overrides configured in SQLite take precedence.
 # retention_margin_secs = 300
 # Suggested polling interval in milliseconds returned by task_create.
