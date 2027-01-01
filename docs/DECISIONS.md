@@ -20,25 +20,28 @@ decision with Context / Decision / Consequences lines, in English.
 - **Consequences**: Deployed instances have a self-contained workspace at a
   stable absolute path; runtime state is not mixed with source.
 
-## D2: Env isolation via HOME (AGY) and VIBE_HOME (Vibe) — empirically validated
+## D2: Env isolation via HOME (AGY, OMP) and VIBE_HOME (Vibe) — empirically validated
 
-- **Context**: AGY and Vibe must run isolated from each other and from the
-  user's real home directory. Empirical validation showed that a `HOME`
-  override isolates AGY's config location and `VIBE_HOME` isolates Vibe's.
+- **Context**: AGY, OMP, and Vibe must run isolated from each other and from
+  the user's real home directory. Empirical validation showed that a `HOME`
+  override isolates AGY's and OMP's config locations and `VIBE_HOME` isolates
+  Vibe's.
 - **Decision**: Per-harness environment isolation is achieved through the
   existing `AcpHarnessConfig.env` map, which is passed to the ACP child process
-  via `.envs()` — with `HOME` for AGY and `VIBE_HOME` for Vibe. No acp-bridge
-  logic changes are needed beyond the T1 allowlist constant.
-- **Consequences**: Zero acp-bridge changes for env isolation; both harnesses
-  get isolated homes; the mechanism is empirically validated.
+  via `.envs()` — with `HOME` for AGY (`harnesses/agy-home`) and OMP
+  (`harnesses/omp-home`, with a `.omp -> ../omp` symlink into `harnesses/omp`),
+  and `VIBE_HOME` for Vibe (`harnesses/vibe`). No acp-bridge logic changes are
+  needed beyond the allowlist constant.
+- **Consequences**: Zero acp-bridge changes for env isolation; all three
+  harnesses get isolated homes; the mechanism is empirically validated.
 
 ## D3: Cold = Git, hot = SQLite
 
 - **Context**: Harness configuration needs both versioned checkouts (cold
   state) and runtime-editable state (hot state).
-- **Decision**: Config checkouts (agy-config, vibe-config, holocron) are plain
-  `git clone` / `git pull --ff-only`; runtime harness config (including env)
-  lives in SQLite and remains editable via the Admin UI.
+- **Decision**: Config checkouts (agy-config, omp-config, vibe-config,
+  holocron) are plain `git clone` / `git pull --ff-only`; runtime harness
+  config (including env) lives in SQLite and remains editable via the Admin UI.
 - **Consequences**: Versioned config is traceable in Git; runtime tweaks are
   possible without Git; the two stores serve different purposes.
 
@@ -74,12 +77,15 @@ decision with Context / Decision / Consequences lines, in English.
 - **Consequences**: Users install harnesses manually; init degrades gracefully
   when a harness is missing.
 
-## D7: AGY/Vibe iso treatment
+## D7: Unified parameterized HarnessSpec treatment (AGY, OMP, Vibe)
 
-- **Context**: AGY and Vibe need isolated, equivalent treatment.
-- **Decision**: Both harnesses go through the same init code path, parameterized
-  per harness (command name, env key, checkout layout): `agy` gets `HOME` ->
-  `harnesses/agy-home`, `vibe` gets `VIBE_HOME` -> `harnesses/vibe`.
+- **Context**: AGY, OMP, and Vibe need isolated, equivalent treatment.
+- **Decision**: All three harnesses go through the same `HarnessSpec` init code
+  path, parameterized per harness (command name, env key, checkout layout,
+  optional home symlink, and optional install script): `agy` gets
+  `HOME=harnesses/agy-home` + `install.sh`, `omp` gets
+  `HOME=harnesses/omp-home` + `.omp -> ../omp` symlink, and `vibe` gets
+  `VIBE_HOME=harnesses/vibe`.
 - **Consequences**: Consistent isolation semantics; no per-harness special
   cases in the init logic.
 
@@ -111,18 +117,25 @@ decision with Context / Decision / Consequences lines, in English.
   `bun install --frozen-lockfile`, and creates `memory/data` for the markdown
   memory store. Per-harness plugin registration stays versioned in the harness
   config repos (vibe-config tracks `plugins/holocron`; agy-config links
-  `config/plugins/` via its `install.sh`).
+  `config/plugins/` via its `install.sh`; omp-config exposes `agent/extensions/`
+  via the `omp-home/.omp` symlink — no Holocron plugin is currently tracked in
+  `omp-config`).
 - **Consequences**: Holocron memory tooling is available to all supported
   harnesses; init does not modify harness plugin config (scope boundary).
 
-## D11: OMP set aside
+## D11: OMP set aside (superseded)
 
-- **Context**: `omp` is a supported harness but receives no specific work in
-  this plan.
-- **Decision**: OMP is left untouched everywhere in this plan — no init
-  checkout, no env seeding, no Holocron-specific wiring.
-- **Consequences**: OMP keeps its existing behavior; future work can add it to
-  init if needed.
+- **Context**: `omp` was originally set aside during the initial `just init`
+  rollout to keep scope focused on `agy` and `vibe`.
+- **Decision**: Superseded. `omp` is now integrated into `just init` through
+  the same parameterized `HarnessSpec` path as `agy` and `vibe` (D7):
+  `omp-config` is cloned/pulled into `harnesses/omp` (overridable via
+  `SCOMP_INIT_OMP_REPO`), isolated with `HOME=<workspace>/harnesses/omp-home`
+  and a `.omp -> ../omp` symlink, with no SQLite migration changes (`omp`
+  stays `enabled = 1` from migration `0004_seed_default_router.sql`) and native
+  `omp acp` only (no `--mode rpc` fallback).
+- **Consequences**: `omp` has parity with `agy` and `vibe` in `just init` and
+  stays isolated from the user's real `~/.omp` directory.
 
 ## D12: Deployment out of scope
 
@@ -201,6 +214,8 @@ decision with Context / Decision / Consequences lines, in English.
   ├── harnesses/
   │   ├── agy/               # git checkout of agy-config
   │   ├── agy-home/          # HOME override for agy; .gemini/ lives here
+  │   ├── omp/               # git checkout of omp-config
+  │   ├── omp-home/          # HOME override for omp; .omp -> ../omp symlink
   │   └── vibe/              # git checkout of vibe-config == VIBE_HOME
   └── memory/
       ├── holocron/          # git checkout of holocron + bun install
@@ -233,9 +248,10 @@ decision with Context / Decision / Consequences lines, in English.
 ## P8: Repo-URL env overrides for testability
 
 - **Context**: Init needs to be testable without network access.
-- **Decision**: `SCOMP_INIT_AGY_REPO`, `SCOMP_INIT_VIBE_REPO`, and
-  `SCOMP_INIT_HOLOCRON_REPO` env vars override the default SSH URLs, enabling
-  full local rehearsal against existing checkouts without network.
+- **Decision**: `SCOMP_INIT_AGY_REPO`, `SCOMP_INIT_OMP_REPO`,
+  `SCOMP_INIT_VIBE_REPO`, and `SCOMP_INIT_HOLOCRON_REPO` env vars override the
+  default SSH URLs, enabling full local rehearsal against existing checkouts
+  without network.
 - **Consequences**: Init can be rehearsed locally; defaults remain the SSH
   URLs for real use.
 
