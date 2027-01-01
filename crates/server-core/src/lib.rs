@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod harness_check;
 mod http_security;
 mod mcp;
 
@@ -47,6 +48,7 @@ Commands:
   stdio          Serve MCP over stdio
   hash-password  Read a password on stdin and print its Argon2 hash
   init           Inspect, create or update the configuration file
+  check-harness  Ping an ACP harness (and run interactive login if auth is required)
 
 Init options:
   --show                         Print current configuration summary and exit
@@ -55,6 +57,9 @@ Init options:
   --http-bind <addr>             Set http.bind
   --admin-bind <addr>            Set admin.bind
   --password-hash-stdin          Read admin.password_hash from stdin
+
+Check-harness options:
+  --no-login                     Do not launch interactive login on auth error
 ";
 
 /// Errors that stop the server.
@@ -70,6 +75,8 @@ pub enum RunError {
     Io(#[from] std::io::Error),
     #[error("MCP server error: {0}")]
     Mcp(String),
+    #[error("{0}")]
+    HarnessCheck(String),
 }
 
 type ServerTask = JoinHandle<std::io::Result<()>>;
@@ -318,6 +325,7 @@ enum Command {
     Stdio,
     HashPassword,
     Init(Option<InitMode>),
+    CheckHarness { name: String, no_login: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -375,6 +383,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
             "stdio" if command.is_none() => command = Some(Command::Stdio),
             "hash-password" if command.is_none() => command = Some(Command::HashPassword),
             "init" if command.is_none() => command = Some(Command::Init(None)),
+            "check-harness" if command.is_none() => {
+                command = Some(Command::CheckHarness {
+                    name: String::new(),
+                    no_login: false,
+                });
+            }
+            "--no-login" => match &mut command {
+                Some(Command::CheckHarness { no_login, .. }) if !*no_login => *no_login = true,
+                _ => return None,
+            },
             "--show" => match &mut command {
                 Some(Command::Init(mode @ None)) => *mode = Some(InitMode::Show),
                 _ => return None,
@@ -387,10 +405,22 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Invocation> {
                 update.password_hash_stdin = true;
             }
             flag => {
-                let slot = init_flag_slot(init_update(&mut command)?, flag)?;
-                set_unique(slot, args.next())?;
+                if let Some(Command::CheckHarness { name, .. }) = &mut command {
+                    if flag.starts_with('-') || flag.is_empty() || !name.is_empty() {
+                        return None;
+                    }
+                    *name = flag.to_owned();
+                } else {
+                    let slot = init_flag_slot(init_update(&mut command)?, flag)?;
+                    set_unique(slot, args.next())?;
+                }
             }
         }
+    }
+    if let Some(Command::CheckHarness { ref name, .. }) = command
+        && name.is_empty()
+    {
+        return None;
     }
     command.map(|command| Invocation::Run { config, command })
 }
@@ -523,9 +553,12 @@ fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunErro
             return Ok(());
         }
         Command::Init(init) => return execute_init(config_path.as_ref(), init, &env),
-        Command::Serve | Command::Stdio => {}
+        Command::Serve | Command::Stdio | Command::CheckHarness { .. } => {}
     }
     let config = config::load(config_path.as_deref(), &env)?;
+    if let Command::CheckHarness { name, no_login } = command {
+        return harness_check::run(&config, &name, no_login);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -540,7 +573,7 @@ fn execute(config_path: Option<PathBuf>, command: Command) -> Result<(), RunErro
                 Ok(())
             }
             Command::Stdio => run_stdio(config).await,
-            Command::HashPassword | Command::Init(_) => Ok(()),
+            Command::HashPassword | Command::Init(_) | Command::CheckHarness { .. } => Ok(()),
         }
     })
 }
@@ -696,6 +729,59 @@ mod tests {
         assert_eq!(
             parse(&["init", "--http-bind", "a", "--http-bind", "b"]),
             None
+        );
+        assert_eq!(parse(&["check-harness"]), None);
+        assert_eq!(parse(&["check-harness", "agy", "extra"]), None);
+        assert_eq!(
+            parse(&["check-harness", "agy", "--no-login", "--no-login"]),
+            None
+        );
+        assert_eq!(parse(&["serve", "--no-login"]), None);
+        assert_eq!(parse(&["init", "--no-login"]), None);
+        assert_eq!(parse(&["check-harness", "--unknown"]), None);
+    }
+
+    #[test]
+    fn parse_args_accepts_check_harness_combinations() {
+        assert_eq!(
+            parse(&["check-harness", "agy"]),
+            Some(Invocation::Run {
+                config: None,
+                command: Command::CheckHarness {
+                    name: "agy".to_owned(),
+                    no_login: false,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["check-harness", "agy", "--no-login"]),
+            Some(Invocation::Run {
+                config: None,
+                command: Command::CheckHarness {
+                    name: "agy".to_owned(),
+                    no_login: true,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["--config", "c.toml", "check-harness", "vibe"]),
+            Some(Invocation::Run {
+                config: Some(PathBuf::from("c.toml")),
+                command: Command::CheckHarness {
+                    name: "vibe".to_owned(),
+                    no_login: false,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&["check-harness", "vibe", "--config", "c.toml", "--no-login"]),
+            Some(Invocation::Run {
+                config: Some(PathBuf::from("c.toml")),
+                command: Command::CheckHarness {
+                    name: "vibe".to_owned(),
+                    no_login: true,
+                },
+            })
         );
     }
 

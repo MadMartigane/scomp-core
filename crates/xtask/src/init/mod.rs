@@ -319,7 +319,17 @@ pub fn run(args: &InitArgs) -> Result<()> {
     };
 
     step("harness checkouts and SQLite env seeding");
-    harnesses::run(&mut writer, &context)?;
+    let ready_rows = harnesses::run(&mut writer, &context)?;
+
+    step("harness connectivity and auth check");
+    let just_path = detect::find_on_path("just");
+    harnesses::check_connections(
+        &mut writer,
+        &context,
+        &ready_rows,
+        config_status == ConfigStatus::Parsed,
+        just_path.as_deref(),
+    )?;
 
     step("Holocron initialization");
     holocron::run(&mut writer, &context)?;

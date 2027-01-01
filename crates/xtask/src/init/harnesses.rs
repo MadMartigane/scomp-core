@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use scomp_storage::{HarnessEnvEntry, HarnessEnvUpdate, HarnessInput, HarnessRecord, Store};
 
@@ -246,8 +246,8 @@ struct HarnessReport {
 /// Opens the database (applying migration 0008, the vibe seed), then sets up
 /// every selected, installed harness. Prints the per-harness summary table:
 /// harness, command, installed status, checkout path, and env key/value
-/// written.
-pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
+/// written. Returns the SQLite row names for harnesses whose env was written.
+pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<Vec<&'static str>> {
     // Open the DB first: Store::open applies migration 0008 (the vibe seed).
     let store = Store::open(&context.database)?;
 
@@ -255,6 +255,7 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
     let harnesses_dir = workspace.join("harnesses");
 
     let mut reports = Vec::new();
+    let mut ready_rows = Vec::new();
     for kind in HarnessKind::ALL {
         let spec = HarnessSpec::for_kind(kind);
         let installed = context.detection.harness_path(kind).is_some();
@@ -275,6 +276,9 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
                 &spec.repo_url(),
             )?
         };
+        if matches!(env, EnvReport::Written { .. }) {
+            ready_rows.push(spec.row);
+        }
         reports.push(HarnessReport {
             row: spec.row.to_owned(),
             command: spec.kind.command().to_owned(),
@@ -284,6 +288,114 @@ pub fn run<W: Write>(writer: &mut W, context: &InitContext) -> Result<()> {
         });
     }
     print_summary_table(writer, &reports)?;
+    Ok(ready_rows)
+}
+
+/// Build the `just check-harness` command for one configured harness row.
+fn build_check_command(
+    just: &Path,
+    row: &str,
+    config_path: &Path,
+    database_path: &Path,
+) -> Command {
+    let mut command = Command::new(just);
+    command
+        .args(["check-harness", row, "--config"])
+        .arg(config_path)
+        .env("SCOMP_DATABASE", database_path)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    command
+}
+
+/// Run `just check-harness` for every harness row whose env was written during
+/// init. Failures warn with the exact manual retry command and continue so one
+/// harness cannot block the remaining harnesses or Holocron setup.
+pub(super) fn check_connections<W: Write>(
+    writer: &mut W,
+    context: &InitContext,
+    ready_rows: &[&'static str],
+    config_ready: bool,
+    just: Option<&Path>,
+) -> Result<()> {
+    if ready_rows.is_empty() {
+        return Ok(());
+    }
+    let abs_config = absolute_path(&context.config_path)?;
+    let abs_db = absolute_path(&context.database)?;
+
+    if !config_ready {
+        writeln!(
+            writer,
+            "xtask: skipping harness connectivity check because '{}' is not ready.",
+            abs_config.display()
+        )?;
+        writeln!(
+            writer,
+            "  Create or fix it with: just config-init --config {}",
+            abs_config.display()
+        )?;
+        for row in ready_rows {
+            writeln!(
+                writer,
+                "  Then check harness '{row}': just check-harness {row} --config {}",
+                abs_config.display()
+            )?;
+        }
+        return Ok(());
+    }
+
+    let Some(just) = just else {
+        writeln!(
+            writer,
+            "xtask: warning: just not found on PATH; skipping harness connectivity check."
+        )?;
+        for row in ready_rows {
+            writeln!(
+                writer,
+                "  Run manually: just check-harness {row} --config {}",
+                abs_config.display()
+            )?;
+        }
+        return Ok(());
+    };
+
+    let mut summary = Vec::with_capacity(ready_rows.len());
+    for row in ready_rows {
+        writeln!(
+            writer,
+            "xtask: checking harness '{row}' via just check-harness"
+        )?;
+        writer.flush()?;
+        let outcome = build_check_command(just, row, &abs_config, &abs_db).status();
+        match outcome {
+            Ok(status) if status.success() => {
+                summary.push((*row, "ok"));
+            }
+            Ok(status) => {
+                writeln!(
+                    writer,
+                    "xtask: warning: harness check for '{row}' failed (exit {status}); retry manually: just check-harness {row} --config {}",
+                    abs_config.display()
+                )?;
+                summary.push((*row, "failed"));
+            }
+            Err(error) => {
+                writeln!(
+                    writer,
+                    "xtask: warning: failed to run just check-harness for '{row}': {error}; retry manually: just check-harness {row} --config {}",
+                    abs_config.display()
+                )?;
+                summary.push((*row, "failed"));
+            }
+        }
+    }
+
+    writeln!(writer, "xtask: harness check summary:")?;
+    for (row, status) in summary {
+        writeln!(writer, "  {row}: {status}")?;
+    }
     Ok(())
 }
 
@@ -653,11 +765,187 @@ mod tests {
             selected_harnesses: Vec::new(),
         };
         let mut output = Vec::new();
-        run(&mut output, &context)?;
+        let ready_rows = run(&mut output, &context)?;
+        assert!(ready_rows.is_empty(), "skipped harnesses are not ready");
         let printed = String::from_utf8(output)?;
         assert!(printed.contains("harness summary:"), "output: {printed}");
         assert!(printed.contains("not selected"), "output: {printed}");
         assert!(printed.contains("not found on PATH"), "output: {printed}");
+        Ok(())
+    }
+
+    fn test_context(temp: &Path) -> InitContext {
+        InitContext {
+            workspace_dir: temp.join("workspace"),
+            database: temp.join("scomp.db"),
+            config_path: temp.join("scomp.toml"),
+            detection: Detection {
+                agy: Some(PathBuf::from("/bin/agy")),
+                vibe_acp: Some(PathBuf::from("/bin/vibe-acp")),
+                git: PathBuf::from("git"),
+                bun: None,
+                bash: None,
+            },
+            selected_harnesses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_check_command_sets_args_and_database_env() {
+        let cmd = build_check_command(
+            Path::new("/usr/bin/just"),
+            "agy",
+            Path::new("/abs/scomp.toml"),
+            Path::new("/abs/scomp.db"),
+        );
+        assert_eq!(cmd.get_program(), "/usr/bin/just");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("check-harness"),
+                std::ffi::OsStr::new("agy"),
+                std::ffi::OsStr::new("--config"),
+                std::ffi::OsStr::new("/abs/scomp.toml"),
+            ]
+        );
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(
+                std::ffi::OsStr::new("SCOMP_DATABASE"),
+                Some(std::ffi::OsStr::new("/abs/scomp.db")),
+            )),
+            "envs: {envs:?}"
+        );
+    }
+
+    #[test]
+    fn check_connections_empty_rows_writes_nothing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let context = test_context(temp.path());
+        let mut output = Vec::new();
+        check_connections(
+            &mut output,
+            &context,
+            &[],
+            true,
+            Some(Path::new("/usr/bin/just")),
+        )?;
+        assert!(output.is_empty(), "expected no output: {output:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn check_connections_skips_when_config_not_ready() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let context = test_context(temp.path());
+        let abs_config = absolute_path(&context.config_path)?;
+        let mut output = Vec::new();
+        check_connections(
+            &mut output,
+            &context,
+            &["agy", "vibe"],
+            false,
+            Some(Path::new("/usr/bin/just")),
+        )?;
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains(&format!(
+                "just config-init --config {}",
+                abs_config.display()
+            )),
+            "output: {printed}"
+        );
+        assert!(
+            printed.contains(&format!(
+                "just check-harness agy --config {}",
+                abs_config.display()
+            )),
+            "output: {printed}"
+        );
+        assert!(
+            printed.contains(&format!(
+                "just check-harness vibe --config {}",
+                abs_config.display()
+            )),
+            "output: {printed}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_connections_warns_when_just_missing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let context = test_context(temp.path());
+        let abs_config = absolute_path(&context.config_path)?;
+        let mut output = Vec::new();
+        check_connections(&mut output, &context, &["agy"], true, None)?;
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains("just not found on PATH"),
+            "output: {printed}"
+        );
+        assert!(
+            printed.contains(&format!(
+                "just check-harness agy --config {}",
+                abs_config.display()
+            )),
+            "output: {printed}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_connections_runs_fake_just_ok() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let context = test_context(temp.path());
+        let fake_just = temp.path().join("fake-just-ok");
+        fs::write(&fake_just, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&fake_just, fs::Permissions::from_mode(0o755))?;
+        let mut output = Vec::new();
+        check_connections(&mut output, &context, &["agy"], true, Some(&fake_just))?;
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains("harness check summary:"),
+            "output: {printed}"
+        );
+        assert!(printed.contains("agy: ok"), "output: {printed}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_connections_warns_on_failure_and_continues() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let context = test_context(temp.path());
+        let abs_config = absolute_path(&context.config_path)?;
+        let fake_just = temp.path().join("fake-just-partial");
+        fs::write(
+            &fake_just,
+            "#!/bin/sh\nif [ \"$2\" = \"agy\" ]; then exit 3; fi\nexit 0\n",
+        )?;
+        fs::set_permissions(&fake_just, fs::Permissions::from_mode(0o755))?;
+        let mut output = Vec::new();
+        check_connections(
+            &mut output,
+            &context,
+            &["agy", "vibe"],
+            true,
+            Some(&fake_just),
+        )?;
+        let printed = String::from_utf8(output)?;
+        assert!(
+            printed.contains(&format!(
+                "just check-harness agy --config {}",
+                abs_config.display()
+            )),
+            "output: {printed}"
+        );
+        assert!(printed.contains("agy: failed"), "output: {printed}");
+        assert!(printed.contains("vibe: ok"), "output: {printed}");
         Ok(())
     }
 
