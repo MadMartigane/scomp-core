@@ -45,24 +45,23 @@ async fn register(
     {
         return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri"));
     }
-    if let Some(grants) = &body.grant_types {
-        if grants
+    if let Some(grants) = &body.grant_types
+        && grants
             .iter()
             .any(|grant| grant != "authorization_code" && grant != "refresh_token")
-        {
-            return Err(oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_client_metadata",
-            ));
-        }
+    {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+        ));
     }
-    if let Some(method) = &body.token_endpoint_auth_method {
-        if method != "none" {
-            return Err(oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_client_metadata",
-            ));
-        }
+    if let Some(method) = &body.token_endpoint_auth_method
+        && method != "none"
+    {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+        ));
     }
     let client_id = random_hex(CLIENT_ID_RANDOM_BYTES)
         .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"))?;
