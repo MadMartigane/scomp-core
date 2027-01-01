@@ -22,6 +22,7 @@ const DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECS: u64 = 3600;
 const DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECS: u64 = 2_592_000;
 const DEFAULT_OAUTH_AUTHORIZATION_CODE_TTL_SECS: u64 = 600;
 const EXAMPLE_CONFIG: &str = include_str!("../../../scomp.example.toml");
+#[cfg(test)]
 const DEPLOY_EXAMPLE_CONFIG: &str = include_str!("../../../deploy/scomp.toml.example");
 
 /// Resolved cold-bootstrap server configuration.
@@ -303,7 +304,7 @@ fn split_absolute_url(value: &str) -> Option<(&str, &str)> {
 
 /// Validates an OAuth URL (issuer or redirect URI): an absolute URL with
 /// scheme `https`, or `http` restricted to loopback hosts.
-fn validate_oauth_url(value: &str, name: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_oauth_url(value: &str, name: &str) -> Result<(), ConfigError> {
     let Some((scheme, host)) = split_absolute_url(value) else {
         return Err(invalid(name, "must be an absolute URL"));
     };

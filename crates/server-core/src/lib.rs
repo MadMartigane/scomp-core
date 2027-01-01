@@ -4,6 +4,7 @@
 pub mod config;
 mod http_security;
 mod mcp;
+pub mod oauth;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
