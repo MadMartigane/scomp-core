@@ -22,7 +22,7 @@
 - **Rust toolchain**: The version pinned in `rust-toolchain.toml` (`1.100.1`), including the `clippy` and `rustfmt` components and the `wasm32-unknown-unknown` target. Check with `rustup component list --installed` and `rustup target list --installed`.
 - **Build & deploy tools**: `just` and `git`. `rsync` is optional (`scripts/deploy.sh` falls back to a staged copy when `rsync` is absent). On hosts where `cargo` or `just` live outside `~/.cargo/bin` (for example under a repo-local toolchain directory), ensure `PATH` includes them before running `just prod`.
 - **Web server & TLS**: `nginx` and `certbot` (`python3-certbot-nginx`).
-- **ACP harness**: At least one supported harness authenticated as user `mad` (for example `agy acp --login` or `omp`). `scomp-core.service` sets `PATH=/home/mad/.local/bin:/usr/local/bin:/usr/bin:/bin` so non-interactive service startups find them.
+- **ACP harness**: At least one supported harness authenticated as user `mad` (for example `agy acp --login` or `omp`, which typically lives at `/home/mad/.bun/bin/omp` when installed via Bun). `scomp-core.service` sets `PATH=/home/mad/.local/bin:/home/mad/.bun/bin:/usr/local/bin:/usr/bin:/bin` so non-interactive service startups find them.
 - **DNS**: `A`/`AAAA` records for both `scomp.baudchon.net` and `scomp.baudchon.me` pointing to this server before running Certbot.
 
 ## First-time host setup

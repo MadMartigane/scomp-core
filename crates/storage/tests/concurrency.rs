@@ -57,6 +57,7 @@ fn test_harness_input() -> HarnessInput {
         enabled: true,
         workdir: None,
         turn_timeout_secs: None,
+        turn_idle_timeout_secs: None,
         permission_default: None,
         capabilities: HarnessCapabilities::default(),
         health_check: HarnessHealthCheck::default(),

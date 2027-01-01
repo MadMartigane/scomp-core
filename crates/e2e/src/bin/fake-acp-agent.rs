@@ -266,6 +266,23 @@ async fn run_prompt(
             }
             return Ok(StopReason::Cancelled);
         }
+        "progress-loop" => {
+            // Emits a sign-of-life chunk every ~200 ms (rearming the harness
+            // idle deadline) until session/cancel arrives, then mirrors
+            // "sleep": count the cancel and report StopReason::Cancelled.
+            loop {
+                tokio::select! {
+                    _ = cancel.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                        send_chunk(&connection, &session_id, "progress")?;
+                    }
+                }
+            }
+            if let Some(session) = lock(&sessions)?.get_mut(&key) {
+                session.cancelled += 1;
+            }
+            return Ok(StopReason::Cancelled);
+        }
         other => {
             send_chunk(&connection, &session_id, "echo: ")?;
             send_chunk(&connection, &session_id, other)?;
@@ -294,6 +311,7 @@ async fn main() -> Result<()> {
     let load_only = args.iter().any(|arg| arg == "--load-only");
     let no_load = args.iter().any(|arg| arg == "--no-load");
     let load_hang = args.iter().any(|arg| arg == "--load-hang");
+    let load_stream_hang = args.iter().any(|arg| arg == "--load-stream-hang");
     let load_delay_ms = args
         .windows(2)
         .find(|pair| pair[0] == "--load-delay-ms")
@@ -377,6 +395,18 @@ async fn main() -> Result<()> {
                 }
                 if load_hang && request.session_id.0.as_ref() == "hang" {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+                if load_stream_hang && request.session_id.0.as_ref() == "hang" {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while tokio::time::Instant::now() < deadline {
+                        connection.send_notification(SessionNotification::new(
+                            request.session_id.clone(),
+                            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(
+                                "replaying",
+                            ))),
+                        ))?;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
                 }
                 let (turns_to_replay, options) = {
                     let mut guard = lock(&load_sessions)?;

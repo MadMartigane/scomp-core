@@ -13,8 +13,9 @@
 //!    checkout; when absent, print the exact manual command and continue —
 //!    detect-don't-install, a missing `bun` never fails init (D6 spirit);
 //! 4. print the wiring note: per-harness plugin registration is versioned in
-//!    the harness config repos, and `just init` does not modify harness
-//!    plugin config (scope boundary, D10/D11).
+//!    the harness config repos (omp-config currently registers no Holocron
+//!    plugin), and `just init` does not modify harness plugin config (scope
+//!    boundary, D10).
 
 use std::fs;
 use std::io::Write;
@@ -71,7 +72,8 @@ fn install_dependencies<W: Write>(
 }
 
 /// Print the plugin wiring note (spec item 4): per-harness plugin registration
-/// is versioned in the harness config repos; init does not touch it.
+/// is versioned in the harness config repos; init does not touch it. The note
+/// also states that omp-config currently registers no Holocron plugin (D10).
 fn print_wiring_note<W: Write>(writer: &mut W) -> Result<()> {
     writeln!(
         writer,
@@ -79,7 +81,7 @@ fn print_wiring_note<W: Write>(writer: &mut W) -> Result<()> {
     )?;
     writeln!(
         writer,
-        "  (vibe-config tracks plugins/holocron; agy-config links config/plugins/ via its install.sh)."
+        "  (vibe-config tracks plugins/holocron; agy-config links config/plugins/ via its install.sh; omp-config exposes agent/extensions/ via the omp-home/.omp symlink but currently registers no Holocron plugin)."
     )?;
     writeln!(
         writer,
@@ -153,6 +155,7 @@ mod tests {
             config_path: workspace.join("scomp.toml"),
             detection: Detection {
                 agy: None,
+                omp: None,
                 vibe_acp: None,
                 git: PathBuf::from("git"),
                 bun,
@@ -272,6 +275,12 @@ mod tests {
         );
         assert!(
             printed.contains("does not modify harness plugin config"),
+            "output: {printed}"
+        );
+        assert!(
+            printed.contains(
+                "omp-config exposes agent/extensions/ via the omp-home/.omp symlink but currently registers no Holocron plugin"
+            ),
             "output: {printed}"
         );
         Ok(())

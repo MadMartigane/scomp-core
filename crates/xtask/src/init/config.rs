@@ -478,7 +478,10 @@ mod tests {
     #[test]
     fn process_config_auto_fixes_obsolete_config_without_touching_workdir_when_none() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let original = "default_harness = \"agy\"\ndatabase = \"data/scomp.db\"\n\n[harnesses.vibe]\ncommand = \"vibe-acp\"\n\n[assistant]\nworkdir = \"assistant\"\nturn_timeout_secs = 600\n";
+        // Fixture carries both timeout keys (cap 3600 >= idle default 600, so the pair passes
+        // server-core load validation; a legacy cap < 600 with no idle key is rejected — pinned in
+        // server-core config::tests::legacy_cap_only_config_is_rejected_with_pinned_message).
+        let original = "default_harness = \"agy\"\ndatabase = \"data/scomp.db\"\n\n[harnesses.vibe]\ncommand = \"vibe-acp\"\n\n[assistant]\nworkdir = \"assistant\"\nturn_timeout_secs = 3600\nturn_idle_timeout_secs = 600\n";
         let config = write_config(temp.path(), "scomp.toml", original);
 
         let mut reader = &b"y\n"[..];
@@ -523,7 +526,14 @@ mod tests {
             assistant
                 .get("turn_timeout_secs")
                 .and_then(Value::as_integer),
-            Some(600)
+            Some(3600)
+        );
+        assert_eq!(
+            assistant
+                .get("turn_idle_timeout_secs")
+                .and_then(Value::as_integer),
+            Some(600),
+            "turn_idle_timeout_secs preserved through the auto-fix rewrite: {text}"
         );
 
         let printed = String::from_utf8(output).expect("utf8");
@@ -552,7 +562,11 @@ mod tests {
     #[test]
     fn process_config_auto_fix_declined_keeps_file_and_prints_instructions() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let original = "default_harness = \"agy\"\n\n[harnesses.vibe]\ncommand = \"vibe-acp\"\n\n[assistant]\nworkdir = \"assistant\"\n";
+        // The fixture carries both timeout keys (cap 3600 >= idle default
+        // 600, so the pair passes server-core load validation); when the
+        // fix is declined the file stays byte-identical, so
+        // turn_idle_timeout_secs is preserved verbatim.
+        let original = "default_harness = \"agy\"\n\n[harnesses.vibe]\ncommand = \"vibe-acp\"\n\n[assistant]\nworkdir = \"assistant\"\nturn_timeout_secs = 3600\nturn_idle_timeout_secs = 600\n";
         let config = write_config(temp.path(), "scomp.toml", original);
 
         // "n", an empty line, and EOF all decline the fix (default: no).
@@ -586,21 +600,39 @@ mod tests {
 
     #[test]
     fn process_config_clean_config_is_untouched_and_silent() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let original = "database = \"data/scomp.db\"\n\n[assistant]\nworkdir = \"workspace\"\n\n[http]\nbind = \"127.0.0.1:8787\"\n";
-        let config = write_config(temp.path(), "scomp.toml", original);
+        // Variant (b) (explicit cap, NO `turn_idle_timeout_secs` key) satisfies the server-core
+        // global idle<=cap constraint (3600 >= idle default 600); load-time idle-default/rejection
+        // is pinned in server-core config::tests::legacy_cap_only_config_is_rejected_with_pinned_message.
+        // process_config never reads the timeout keys, so this test cannot exercise server-core load behavior.
+        let fixtures = [
+            (
+                "no timeout keys",
+                "database = \"data/scomp.db\"\n\n[assistant]\nworkdir = \"workspace\"\n\n[http]\nbind = \"127.0.0.1:8787\"\n",
+            ),
+            (
+                "cap 3600 without idle key",
+                "database = \"data/scomp.db\"\n\n[assistant]\nworkdir = \"workspace\"\nturn_timeout_secs = 3600\n\n[http]\nbind = \"127.0.0.1:8787\"\n",
+            ),
+        ];
+        for (name, original) in fixtures {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let config = write_config(temp.path(), "scomp.toml", original);
 
-        let mut reader = &b""[..];
-        let mut output = Vec::new();
-        let status = process_config(&mut reader, &mut output, &config, None).expect("inspect");
-        assert_eq!(status, ConfigStatus::Parsed);
-        assert!(output.is_empty(), "clean config: no prompt, no output");
-        let text = fs::read_to_string(&config).expect("read config");
-        assert_eq!(text, original, "clean config unchanged");
-        assert!(
-            backup_files(temp.path()).is_empty(),
-            "no backup for a clean config"
-        );
+            let mut reader = &b""[..];
+            let mut output = Vec::new();
+            let status = process_config(&mut reader, &mut output, &config, None).expect("inspect");
+            assert_eq!(status, ConfigStatus::Parsed, "fixture: {name}");
+            assert!(
+                output.is_empty(),
+                "clean config: no prompt, no output; fixture: {name}"
+            );
+            let text = fs::read_to_string(&config).expect("read config");
+            assert_eq!(text, original, "clean config unchanged; fixture: {name}");
+            assert!(
+                backup_files(temp.path()).is_empty(),
+                "no backup for a clean config; fixture: {name}"
+            );
+        }
     }
 
     #[test]

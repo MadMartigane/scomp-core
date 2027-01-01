@@ -139,9 +139,10 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | ----------------------------- | ------------------------------------ | ----------------------------- |
 | `database`                    | `"data/scomp.db"`                    | `SCOMP_DATABASE`              |
 | `assistant.workdir`           | `"workspace"`                        | `SCOMP_WORKDIR`               |
-| `assistant.turn_timeout_secs` | `600` (at least 1)                   | `SCOMP_TURN_TIMEOUT_SECS`     |
+| `assistant.turn_timeout_secs` | `3600` (at least 1) — global cap on total turn duration | `SCOMP_TURN_TIMEOUT_SECS` |
+| `assistant.turn_idle_timeout_secs` | `600` (at least 1, at most the cap) — idle timeout, rearmed on every sign of life | `SCOMP_TURN_IDLE_TIMEOUT_SECS` |
 | `assistant.permission_default`| `"reject"` (or `"allow"`)            | `SCOMP_PERMISSION_DEFAULT`    |
-| `tasks.retention_margin_secs` | `300`                                | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
+| `tasks.retention_margin_secs` | `300` — added to the effective turn cap for the default terminal task TTL | `SCOMP_TASK_RETENTION_MARGIN_SECS` |
 | `tasks.poll_interval_ms`      | `500` (at least 1)                   | `SCOMP_TASK_POLL_INTERVAL_MS` |
 | `http.bind`                   | `"127.0.0.1:8787"`                   | `SCOMP_HTTP_BIND`             |
 | `http.allowed_hosts`          | `["localhost", "127.0.0.1", "::1"]`  |                               |
@@ -156,6 +157,10 @@ Every table and key is optional. Unknown keys are rejected. Relative paths in th
 | `oauth.authorization_code_ttl_secs` | `600` (60-3600)                 |                               |
 | `oauth.clients`               | `[]`                                 |                               |
 
+`assistant.turn_timeout_secs` is the **global cap** on the total duration of a turn or session load: an absolute deadline, never reset by progress (default `3600` s). `assistant.turn_idle_timeout_secs` (default `600` s) is the **idle timeout**: the deadline is rearmed on every sign of life from the harness — every routed session update, **including updates dropped on channel saturation** (counted via an activity marker incremented before `try_send`), and every replayed item for `session/load` — so a turn is cut only after `turn_idle_timeout_secs` of silence and is always bounded by the cap. The idle value must be `<=` the cap: global config pairs are rejected at load when violated (`invalid value for assistant.turn_idle_timeout_secs: must be at most assistant.turn_timeout_secs (<cap>)`), while per-harness SQLite overrides are clamped to the effective cap with a warning at resolution. The default terminal retention TTL of async tasks is the effective cap + `tasks.retention_margin_secs` (default `300` s).
+
+**Migration note:** legacy configs with an explicit `turn_timeout_secs` below `600` and no `turn_idle_timeout_secs` key are now **rejected at load** (the idle default `600` would exceed the cap): add `turn_idle_timeout_secs <= turn_timeout_secs` or raise the cap. Per-harness SQLite overrides are instead clamped to the cap with a warning.
+
 `[oauth]` enables the OAuth 2.1 authorization server (section above): `issuer` is the public base URL (absolute `https`, or `http` for loopback hosts only) — when `enabled` is set without an issuer it is derived at startup from a loopback `http.bind` address, and a non-loopback bind requires an explicit issuer; `resource` is the RFC 8707 audience, the `*_ttl_secs` keys bound token/code lifetimes, and `[[oauth.clients]]` preregisters clients (`client_id`, `name`, `redirect_uris`). The complete commented example is in `scomp.example.toml` and `deploy/scomp.toml.example`.
 
 Hot runtime configuration (task types, ACP harnesses, default harness, router policy, and routing rules) is stored in SQLite and managed via the Admin UI — including the **Task Types** panel, where task types can be created, edited, enabled, disabled, or deleted without rebuild or restart.
@@ -167,10 +172,10 @@ Other variables: `SCOMP_CONFIG` names the config file when `--config` is absent;
 ## Harnesses
 
 - Antigravity (default): `agy acp`; log in once with `agy acp --login`. Set `model` in the harness record in the admin UI (e.g., `"gemini-4-neon-medium"`, `"gemini-4-hydrogen-medium"`, or `"claude-sonnet-5-5-medium"`) to apply an exact model via ACP `session/set_config_option` when a session is created or resumed.
-- omp: `omp acp`.
+- omp: `omp acp` (binary typically installed in `~/.bun/bin`). Isolated via `HOME=<workspace>/harnesses/omp-home` with symlink `.omp -> ../omp` pointing to the `omp-config` checkout at `<workspace>/harnesses/omp`, managed by `just init` (no migration placeholder; `enabled = 1` from migration `0004_seed_default_router.sql`).
 - Vibe: `vibe-acp`. Isolated via `VIBE_HOME`, which `just init` sets to `<workspace>/harnesses/vibe` (the vibe-config checkout); the harness record is seeded by migration `0008_seed_vibe_harness.sql` (disabled) with a `__VIBE_HOME_PENDING_INIT__` placeholder until init runs.
 
-The session workdir `workspace/` is self-contained and holds the tracked seed content `AGENTS.md` and `.agents/skills/scomp-memory/SKILL.md`, plus the runtime directories `projects/` (user project checkouts), `harnesses/` (per-harness config checkouts and isolated homes: `agy/`, `agy-home/`, `vibe/`), and `memory/` (Holocron: `holocron/` tooling checkout, `data/` markdown memory store). These runtime directories are created by `just init`, the workspace initializer, which also checks out the harness configs and seeds SQLite; the harness binaries themselves (`agy`, `vibe-acp`, `omp`) are a manual prerequisite — they must be installed and available on `PATH`, because init detects them but never installs them. If a harness ignores these paths, pass its own options through the harness `args` field in the Admin UI (stored in SQLite).
+The session workdir `workspace/` is self-contained and holds the tracked seed content `AGENTS.md` and `.agents/skills/scomp-memory/SKILL.md`, plus the runtime directories `projects/` (user project checkouts), `harnesses/` (per-harness config checkouts and isolated homes: `agy/`, `agy-home/`, `omp/`, `omp-home/`, `vibe/`), and `memory/` (Holocron: `holocron/` tooling checkout, `data/` markdown memory store). These runtime directories are created by `just init`, the workspace initializer, which also checks out the harness configs and seeds SQLite; the harness binaries themselves (`agy`, `vibe-acp`, `omp`) are a manual prerequisite — they must be installed and available on `PATH`, because init detects them but never installs them. If a harness ignores these paths, pass its own options through the harness `args` field in the Admin UI (stored in SQLite).
 
 ## Shared memory
 
