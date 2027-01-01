@@ -149,6 +149,28 @@ bind = "127.0.0.1:0"
         Self { dir }
     }
 
+    /// TestEnv with OAuth enabled (`[oauth] enabled = true`, issuer left
+    /// unset so D17 derives it from the bound loopback address).
+    fn with_oauth(
+        turn_timeout_secs: u64,
+        permission_default: &str,
+        fake_args: &[&str],
+        admin_password_hash: Option<&str>,
+    ) -> Self {
+        let env = Self::with_options(
+            turn_timeout_secs,
+            permission_default,
+            fake_args,
+            &[],
+            admin_password_hash,
+        );
+        let path = env.dir.path().join("scomp.toml");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n[oauth]\nenabled = true\n");
+        std::fs::write(path, text).unwrap();
+        env
+    }
+
     fn config_path(&self) -> PathBuf {
         self.dir.path().join("scomp.toml")
     }
@@ -171,6 +193,70 @@ async fn http_client(running: &Running, secret: &str) -> Client {
     );
     ().serve(transport).await.unwrap()
 }
+
+    #[tokio::test]
+    async fn http_oauth_full_flow() {
+        within(async {
+            let env = TestEnv::with_oauth(60, "reject", &[], None);
+            let running = start_serve(env.config()).await.unwrap();
+            // D17: issuer derived from the bound loopback address.
+            let issuer = format!("http://{}", running.mcp_addr);
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+
+            // (a) discovery documents
+            let response = client
+                .get(format!("{issuer}/.well-known/oauth-protected-resource"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["resource"], format!("{issuer}/mcp"));
+            assert_eq!(body["authorization_servers"][0], issuer);
+
+            let response = client
+                .get(format!("{issuer}/.well-known/oauth-authorization-server"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["issuer"], issuer);
+
+            // (b) dynamic client registration
+            let response = client
+                .post(format!("{issuer}/oauth/register"))
+                .json(&serde_json::json!({
+                    "client_name": "test",
+                    "redirect_uris": ["http://127.0.0.1:9/callback"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 201);
+            let body: serde_json::Value = response.json().await.unwrap();
+            let client_id = body["client_id"].as_str().unwrap().to_owned();
+
+            // (c) authorize without a session → 200 login form
+            let resource = format!("{issuer}/mcp")
+                .replace(':', "%3A")
+                .replace('/', "%2F");
+            let response = client
+                .get(format!(
+                    "{issuer}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&code_challenge=abc&code_challenge_method=S256&state=xyz&resource={resource}"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("/oauth/authorize/login"));
+        })
+        .await;
+    }
 
 fn task_create_params(
     kind: &str,
