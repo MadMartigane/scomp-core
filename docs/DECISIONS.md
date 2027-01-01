@@ -386,3 +386,18 @@ decision with Context / Decision / Consequences lines, in English.
 - **Consequences**: the operator sees exactly what they are approving; the
   residual open-DCR trust assumption (a DCR client still cannot obtain
   tokens without operator consent) is accepted explicitly.
+
+## D23: Same-transaction purge on issuance, exchange and rotation (A4b #14)
+
+- **Context**: Review finding #14 (lot A4b): `oauth_purge_expired` had no
+  production caller although its documentation claimed issuance callers, and
+  manual purging was not atomic with token issuance.
+- **Decision**: a shared private `purge_expired_tx` helper runs the two
+  DELETE statements (consumed/expired `oauth_codes`; revoked `oauth_tokens`
+  with `expires_at <= now`) inside the SAME Immediate transaction as token
+  issuance, code exchange and refresh rotation via `insert_token_pair_tx`;
+  public `oauth_purge_expired` uses the same helper in its own transaction.
+  Errors propagate and roll back all work, preserving A2a atomicity.
+- **Consequences**: purge and issuance/rotation commit or roll back together;
+  consumed/expired codes and revoked expired tokens are removed without
+  deleting live rows.

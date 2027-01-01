@@ -1217,18 +1217,7 @@ has_password=true
         assert_eq!(response.status(), StatusCode::OK);
         assert_no_store(&response);
         // OAuth access token bound to the resource is accepted.
-        let pair = store
-            .oauth_token_issue(
-                "client-1",
-                OAUTH_RESOURCE,
-                "mcp",
-                scomp_storage::OAuthTokenTtl {
-                    access_secs: 3600,
-                    refresh_secs: 2_592_000,
-                },
-                now_secs(),
-            )
-            .unwrap();
+        let pair = issue_oauth_pair(&store, OAUTH_RESOURCE, now_secs());
         let response = send_history_get(
             &app,
             "conv-1",
@@ -1562,6 +1551,25 @@ has_password=true
         SocketAddr::from(([127, 0, 0, 1], 8787))
     }
 
+    fn issue_oauth_pair(
+        store: &Store,
+        resource: &str,
+        issued_at: i64,
+    ) -> scomp_storage::OAuthTokenPair {
+        store
+            .oauth_token_issue(
+                "client-1",
+                resource,
+                "mcp",
+                scomp_storage::OAuthTokenTtl {
+                    access_secs: 3600,
+                    refresh_secs: 2_592_000,
+                },
+                issued_at,
+            )
+            .unwrap()
+    }
+
     /// Builds the app through the same `oauth_parts` assembly `start_serve`
     /// uses (D17 included), with a stub `/mcp` route behind the real auth
     /// middleware.
@@ -1637,18 +1645,7 @@ has_password=true
     async fn oauth_enabled_accepts_static_and_oauth_tokens() {
         let store = Store::open_in_memory().unwrap();
         let (_, static_token) = store.token_create("static").unwrap();
-        let pair = store
-            .oauth_token_issue(
-                "client-1",
-                OAUTH_RESOURCE,
-                "mcp",
-                scomp_storage::OAuthTokenTtl {
-                    access_secs: 3600,
-                    refresh_secs: 2_592_000,
-                },
-                now_secs(),
-            )
-            .unwrap();
+        let pair = issue_oauth_pair(&store, OAUTH_RESOURCE, now_secs());
         let app = test_mcp_app(&store, &oauth_enabled_config());
         let auth = format!("Bearer {static_token}");
         let response = request(
@@ -1695,18 +1692,7 @@ has_password=true
     #[tokio::test]
     async fn oauth_enabled_rejects_wrong_resource_and_garbage_tokens() {
         let store = Store::open_in_memory().unwrap();
-        let pair = store
-            .oauth_token_issue(
-                "client-1",
-                "http://other.test/mcp",
-                "mcp",
-                scomp_storage::OAuthTokenTtl {
-                    access_secs: 3600,
-                    refresh_secs: 2_592_000,
-                },
-                now_secs(),
-            )
-            .unwrap();
+        let pair = issue_oauth_pair(&store, "http://other.test/mcp", now_secs());
         let app = test_mcp_app(&store, &oauth_enabled_config());
         for token in [pair.access_token, "garbage".to_owned()] {
             let auth = format!("Bearer {token}");
@@ -1871,18 +1857,7 @@ has_password=true
     async fn oauth_enabled_rejects_expired_token() {
         let store = Store::open_in_memory().unwrap();
         // Issued in the past with a 1 h TTL: already expired at verify time.
-        let pair = store
-            .oauth_token_issue(
-                "client-1",
-                OAUTH_RESOURCE,
-                "mcp",
-                scomp_storage::OAuthTokenTtl {
-                    access_secs: 3600,
-                    refresh_secs: 2_592_000,
-                },
-                now_secs() - 7200,
-            )
-            .unwrap();
+        let pair = issue_oauth_pair(&store, OAUTH_RESOURCE, now_secs() - 7200);
         let app = test_mcp_app(&store, &oauth_enabled_config());
         let auth = format!("Bearer {}", pair.access_token);
         let response = request(
@@ -1899,18 +1874,7 @@ has_password=true
     #[tokio::test]
     async fn oauth_enabled_rejects_revoked_token() {
         let store = Store::open_in_memory().unwrap();
-        let pair = store
-            .oauth_token_issue(
-                "client-1",
-                OAUTH_RESOURCE,
-                "mcp",
-                scomp_storage::OAuthTokenTtl {
-                    access_secs: 3600,
-                    refresh_secs: 2_592_000,
-                },
-                now_secs(),
-            )
-            .unwrap();
+        let pair = issue_oauth_pair(&store, OAUTH_RESOURCE, now_secs());
         store.oauth_family_revoke(&pair.family_id).unwrap();
         let app = test_mcp_app(&store, &oauth_enabled_config());
         let auth = format!("Bearer {}", pair.access_token);

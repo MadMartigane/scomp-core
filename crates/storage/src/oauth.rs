@@ -149,7 +149,8 @@ fn generate_secret() -> Result<String, StoreError> {
 }
 
 /// Inserts the access + refresh rows of one token pair inside `tx`, sharing
-/// `family_id`, and returns the pair with its plaintext secrets.
+/// `family_id`, and returns the pair with its plaintext secrets. Also purges
+/// consumed/expired rows inside `tx`; any error rolls back all of `tx`.
 fn insert_token_pair_tx(
     tx: &Transaction<'_>,
     family_id: &str,
@@ -159,6 +160,7 @@ fn insert_token_pair_tx(
     ttl: OAuthTokenTtl,
     now: i64,
 ) -> Result<OAuthTokenPair, StoreError> {
+    let _ = purge_expired_tx(tx, now)?;
     let access_token = generate_secret()?;
     let refresh_token = generate_secret()?;
     let access_expires_at = now + ttl.access_secs;
@@ -196,6 +198,20 @@ fn revoke_family_tx(tx: &Transaction<'_>, family_id: &str) -> Result<usize, Stor
          WHERE family_id = ?1 AND revoked_at IS NULL",
         params![family_id],
     )?)
+}
+
+/// Deletes consumed/expired authorization codes and long-expired revoked
+/// tokens inside `tx`, returning the number of deleted rows.
+fn purge_expired_tx(tx: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
+    let codes = tx.execute(
+        "DELETE FROM oauth_codes WHERE consumed_at IS NOT NULL OR expires_at <= ?1",
+        params![now],
+    )?;
+    let tokens = tx.execute(
+        "DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND expires_at <= ?1",
+        params![now],
+    )?;
+    Ok(codes + tokens)
 }
 
 /// RFC 7636 verifier syntax: 43..=128 unreserved characters (ASCII
@@ -525,20 +541,17 @@ impl Store {
         })
     }
 
-    /// Opportunistically deletes consumed/expired authorization codes and
-    /// long-expired revoked tokens; returns the number of deleted rows.
-    /// Callers invoke this on issuance; it is best-effort housekeeping.
+    /// Deletes consumed/expired authorization codes and long-expired revoked
+    /// tokens in a single transaction; returns the number of deleted rows.
+    /// Token issuance, code exchange and refresh rotation also purge inside
+    /// their own transaction (via `insert_token_pair_tx`); any error before
+    /// commit rolls back all work of that transaction.
     pub fn oauth_purge_expired(&self, now: i64) -> Result<usize, StoreError> {
         self.with_conn(|conn| {
-            let codes = conn.execute(
-                "DELETE FROM oauth_codes WHERE consumed_at IS NOT NULL OR expires_at <= ?1",
-                params![now],
-            )?;
-            let tokens = conn.execute(
-                "DELETE FROM oauth_tokens WHERE revoked_at IS NOT NULL AND expires_at <= ?1",
-                params![now],
-            )?;
-            Ok(codes + tokens)
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let purged = purge_expired_tx(&tx, now)?;
+            tx.commit()?;
+            Ok(purged)
         })
     }
 }
@@ -855,12 +868,10 @@ mod tests {
     #[test]
     fn purge_expired_removes_consumed_codes_and_expired_revoked_tokens() -> TestResult {
         let store = Store::open_in_memory()?;
-        // Consumed code, expired unconsumed code and a live code.
-        store.oauth_code_insert(&code_input("code-consumed", NOW + 600))?;
-        store.oauth_code_consume(&hash_secret("code-consumed"), NOW)?;
-        store.oauth_code_insert(&code_input("code-expired", NOW - 1))?;
-        store.oauth_code_insert(&code_input("code-live", NOW + 600))?;
         // A revoked family whose tokens are already expired, plus a live family.
+        // Issued first so the automatic purge at issuance cannot delete the
+        // codes set up below (short_lived expires at NOW+10 > NOW and survives
+        // the purge at the live issuance).
         let short_lived = store.oauth_token_issue(
             "client-1",
             RESOURCE,
@@ -873,6 +884,12 @@ mod tests {
         )?;
         store.oauth_family_revoke(&short_lived.family_id)?;
         let live = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
+        // Consumed code, expired unconsumed code and a live code. Code inserts
+        // do not purge, so these rows survive until the explicit purge below.
+        store.oauth_code_insert(&code_input("code-consumed", NOW + 600))?;
+        store.oauth_code_consume(&hash_secret("code-consumed"), NOW)?;
+        store.oauth_code_insert(&code_input("code-expired", NOW - 1))?;
+        store.oauth_code_insert(&code_input("code-live", NOW + 600))?;
 
         let purged = store.oauth_purge_expired(NOW + 100)?;
         // consumed code + expired code + 2 revoked expired tokens.
@@ -1004,6 +1021,47 @@ mod tests {
             .oauth_refresh_token_rotate(&refresh_hash, "client-1", NOW + 10, TTL)?
             .ok_or("expected rotated pair")?;
         assert_eq!(rotated.family_id, pair.family_id);
+        Ok(())
+    }
+
+    #[test]
+    fn token_issue_purges_expired_rows() -> TestResult {
+        let store = Store::open_in_memory()?;
+        // Consumed code, expired unconsumed code and a live code.
+        store.oauth_code_insert(&code_input("code-consumed", NOW + 600))?;
+        store.oauth_code_consume(&hash_secret("code-consumed"), NOW)?;
+        store.oauth_code_insert(&code_input("code-expired", NOW - 1))?;
+        store.oauth_code_insert(&code_input("code-live", NOW + 600))?;
+
+        // Issuance purges consumed/expired rows inside its own transaction.
+        let pair = store.oauth_token_issue("client-1", RESOURCE, "mcp", TTL, NOW)?;
+        store.with_conn(|conn| {
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM oauth_codes WHERE code_hash IN (?1, ?2, ?3)",
+                params![
+                    hash_secret("code-consumed"),
+                    hash_secret("code-expired"),
+                    hash_secret("code-live"),
+                ],
+                |row| row.get(0),
+            )?;
+            assert_eq!(remaining, 1, "only the live code should remain");
+            let live: Option<String> = conn
+                .query_row(
+                    "SELECT code_hash FROM oauth_codes WHERE code_hash = ?1",
+                    params![hash_secret("code-live")],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            assert!(live.is_some(), "live code must survive the purge");
+            Ok(())
+        })?;
+        // The newly issued access token verifies.
+        assert!(
+            store
+                .oauth_access_token_verify(&hash_secret(&pair.access_token), RESOURCE, NOW)?
+                .is_some()
+        );
         Ok(())
     }
 }
