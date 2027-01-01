@@ -1,7 +1,9 @@
 //! Embedded OAuth 2.1 authorization server (AS) protocol module (D13-D19).
 //!
-//! All endpoints are merged into the MCP router after the auth layer so
-//! they stay reachable without a Bearer token (D19).
+//! All endpoints are merged unconditionally after the protected routes have
+//! received route-scoped auth, so they stay reachable without a Bearer token
+//! (D19). When OAuth is disabled the public router is empty and the legacy
+//! fallback auth behavior is retained.
 
 pub mod authorize;
 pub mod metadata;
@@ -43,18 +45,10 @@ pub(crate) struct OAuthAuthInfo {
 }
 
 /// The public OAuth surfaces: middleware auth info + the public router to
-/// merge after the auth layer (A3a #9). The single explicit mounting API.
+/// merge unconditionally after route-scoped protection (A3a #9, finding #8).
 pub(crate) struct OAuthSurfaces {
     pub(crate) auth_info: OAuthAuthInfo,
     pub(crate) public_router: Router,
-}
-
-impl OAuthSurfaces {
-    /// Merges the public OAuth router after the protected router's auth
-    /// layer so the OAuth endpoints stay public (D19).
-    pub(crate) fn mount_public(self, protected: Router) -> Router {
-        protected.merge(self.public_router)
-    }
 }
 
 /// Shared authorization-server state, built once at startup. T5 wires it
@@ -113,8 +107,8 @@ impl OAuthState {
     }
 }
 
-/// OAuth endpoints router. Merge after the auth layer so the endpoints
-/// stay public (D19).
+/// OAuth endpoints router. Merged unconditionally after the protected
+/// routes receive route-scoped auth, so the endpoints stay public (D19).
 pub fn router(state: OAuthState) -> Router {
     metadata::router()
         .merge(register::router())

@@ -224,6 +224,24 @@ fn history_router(state: HistoryState, security: HttpSecurity) -> Router {
         ))
 }
 
+/// Applies authentication only to the protected routes, then mounts the
+/// public OAuth surfaces unconditionally. When OAuth is disabled, merge the
+/// empty public router first and retain the legacy `.layer()` afterward so
+/// the router fallback keeps its byte-identical bare `Bearer` 401 behavior
+/// (finding #8).
+fn protect_and_mount(protected: Router, auth_state: McpAuthState, public_router: Router) -> Router {
+    let oauth_enabled = auth_state.oauth.is_some();
+    if oauth_enabled {
+        protected
+            .route_layer(middleware::from_fn_with_state(auth_state, require_mcp_auth))
+            .merge(public_router)
+    } else {
+        protected
+            .merge(public_router)
+            .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth))
+    }
+}
+
 /// Protected MCP assembly: history routes behind the dual auth middleware.
 /// Shared by `start_serve` and the history tests (A4a #17).
 fn protected_router(
@@ -231,10 +249,13 @@ fn protected_router(
     history_state: HistoryState,
     history_security: HttpSecurity,
     auth_state: McpAuthState,
+    public_router: Router,
 ) -> Router {
-    mcp_router
-        .merge(history_router(history_state, history_security))
-        .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth))
+    protect_and_mount(
+        mcp_router.merge(history_router(history_state, history_security)),
+        auth_state,
+        public_router,
+    )
 }
 
 fn spawn_server(listener: TcpListener, router: Router, cancel: CancellationToken) -> ServerTask {
@@ -351,8 +372,12 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         &allowed_hosts,
         &allowed_origins,
     )?;
-    // The auth layer applies only to the routes added before it; the OAuth
-    // router is merged afterwards so its endpoints stay public (D19).
+    // Route-scoped auth protects only the MCP/history routes; public OAuth
+    // surfaces are merged unconditionally (an empty router when disabled).
+    let public_router = oauth_parts
+        .as_ref()
+        .map(|surfaces| surfaces.public_router.clone())
+        .unwrap_or_default();
     let auth_state = McpAuthState {
         store: mcp_store,
         oauth: oauth_parts
@@ -364,11 +389,8 @@ pub async fn start_serve(config: Config) -> Result<Running, RunError> {
         history_state,
         history_security,
         auth_state,
+        public_router,
     );
-    let mcp_router = match oauth_parts {
-        Some(surfaces) => surfaces.mount_public(mcp_router),
-        None => mcp_router,
-    };
     let admin_listener = TcpListener::bind(admin.bind).await?;
     let admin_addr = admin_listener.local_addr()?;
 
@@ -1174,20 +1196,21 @@ has_password=true
             &allowed_origins,
         )
         .unwrap();
+        let public_router = parts
+            .as_ref()
+            .map(|surfaces| surfaces.public_router.clone())
+            .unwrap_or_default();
         let auth_state = McpAuthState {
             store: store.clone(),
             oauth: parts.as_ref().map(|surfaces| surfaces.auth_info.clone()),
         };
-        let app = protected_router(
+        protected_router(
             Router::new(),
             HistoryState::new(store.clone(), Arc::from(harness_name), harness),
             HttpSecurity::new(allowed_hosts.clone(), allowed_origins.clone()),
             auth_state,
-        );
-        match parts {
-            Some(surfaces) => surfaces.mount_public(app),
-            None => app,
-        }
+            public_router,
+        )
     }
 
     #[tokio::test]
@@ -1585,17 +1608,19 @@ has_password=true
             &[],
         )
         .unwrap();
+        let public_router = parts
+            .as_ref()
+            .map(|surfaces| surfaces.public_router.clone())
+            .unwrap_or_default();
         let auth_state = McpAuthState {
             store: store.clone(),
             oauth: parts.as_ref().map(|surfaces| surfaces.auth_info.clone()),
         };
-        let app = Router::new()
-            .route("/mcp", axum::routing::post(|| async { StatusCode::OK }))
-            .layer(middleware::from_fn_with_state(auth_state, require_mcp_auth));
-        match parts {
-            Some(surfaces) => surfaces.mount_public(app),
-            None => app,
-        }
+        protect_and_mount(
+            Router::new().route("/mcp", axum::routing::post(|| async { StatusCode::OK })),
+            auth_state,
+            public_router,
+        )
     }
 
     use axum::body::Body;

@@ -336,11 +336,14 @@ decision with Context / Decision / Consequences lines, in English.
 
 - **Context**: the OAuth endpoints must be public while `/mcp` stays
   protected, on the same listener behind nginx.
-- **Decision**: OAuth routes are merged into the MCP router AFTER the auth
-  layer (axum layers apply only to earlier routes) with their own
-  Host/Origin security augmented with the issuer host/origin; nginx gains
-  `/.well-known/` and `/oauth/` location blocks. Dependencies are edges only
-  to already-locked crates (`base64`, `sha2`, `form_urlencoded`).
+- **Decision**: protected MCP/history routes receive explicit route-scoped
+  auth with `route_layer`; OAuth routes are then merged UNCONDITIONALLY with
+  their own Host/Origin security augmented with the issuer host/origin (an
+  empty router when OAuth is disabled). The disabled branch deliberately
+  retains the legacy `.layer()` so unknown-route fallback keeps its
+  byte-identical bare `Bearer` 401. nginx gains `/.well-known/` and `/oauth/`
+  location blocks. Dependencies are edges only to already-locked crates
+  (`base64`, `sha2`, `form_urlencoded`).
 - **Consequences**: no new `[[package]]` entries in Cargo.lock; discovery and
   DCR are reachable without a Bearer token.
 
