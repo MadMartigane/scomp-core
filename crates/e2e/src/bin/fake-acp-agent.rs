@@ -311,6 +311,7 @@ async fn main() -> Result<()> {
     let load_only = args.iter().any(|arg| arg == "--load-only");
     let no_load = args.iter().any(|arg| arg == "--no-load");
     let load_hang = args.iter().any(|arg| arg == "--load-hang");
+    let load_stream_hang = args.iter().any(|arg| arg == "--load-stream-hang");
     let load_delay_ms = args
         .windows(2)
         .find(|pair| pair[0] == "--load-delay-ms")
@@ -394,6 +395,18 @@ async fn main() -> Result<()> {
                 }
                 if load_hang && request.session_id.0.as_ref() == "hang" {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+                if load_stream_hang && request.session_id.0.as_ref() == "hang" {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while tokio::time::Instant::now() < deadline {
+                        connection.send_notification(SessionNotification::new(
+                            request.session_id.clone(),
+                            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(
+                                "replaying",
+                            ))),
+                        ))?;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
                 }
                 let (turns_to_replay, options) = {
                     let mut guard = lock(&load_sessions)?;

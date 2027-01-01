@@ -857,6 +857,49 @@ async fn harness_idle_timeout_round_trip_and_cross_validation()
     .await?;
     assert_eq!(rejected_update_zero.status, StatusCode::BAD_REQUEST);
 
+    // Upper bound: MAX_TTL_SECS succeeds for both fields.
+    let max_ttl = scomp_storage::MAX_TTL_SECS;
+    let at_max = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(json!(max_ttl), json!(max_ttl))),
+    )
+    .await?;
+    assert_eq!(at_max.status, StatusCode::OK);
+    assert_eq!(at_max.body["turn_timeout_secs"], max_ttl);
+    assert_eq!(at_max.body["turn_idle_timeout_secs"], max_ttl);
+
+    // Above MAX_TTL_SECS -> 400 for both turn_timeout_secs and turn_idle_timeout_secs.
+    let cap_too_large = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(json!(max_ttl + 1), Value::Null)),
+    )
+    .await?;
+    assert_eq!(cap_too_large.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        cap_too_large.body["error"],
+        format!("turn_timeout_secs must be at most {max_ttl}")
+    );
+
+    let idle_too_large = call(
+        &app,
+        "PUT",
+        "/api/router/harnesses/idle-round-trip",
+        cookie,
+        Some(full_put(Value::Null, json!(max_ttl + 1))),
+    )
+    .await?;
+    assert_eq!(idle_too_large.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        idle_too_large.body["error"],
+        format!("turn_idle_timeout_secs must be at most {max_ttl}")
+    );
+
     // Unknown-field rejection stays active around the new field.
     let mut unknown_body = full_put(json!(90), json!(30));
     unknown_body["turn_idle_timeout"] = json!(30);

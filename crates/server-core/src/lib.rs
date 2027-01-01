@@ -144,8 +144,31 @@ fn resolve_turn_timeouts(
     stored_cap_secs: Option<u64>,
     assistant: &config::AssistantConfig,
 ) -> (Duration, Duration) {
-    let cap_secs = stored_cap_secs.unwrap_or(assistant.turn_timeout_secs);
-    let idle_secs = stored_idle_secs.unwrap_or(assistant.turn_idle_timeout_secs);
+    let max_secs = scomp_storage::MAX_TTL_SECS;
+    let raw_cap_secs = stored_cap_secs.unwrap_or(assistant.turn_timeout_secs);
+    let cap_secs = if raw_cap_secs > max_secs {
+        tracing::warn!(
+            %harness_name,
+            cap_secs = raw_cap_secs,
+            max_secs,
+            "per-harness turn cap timeout exceeds maximum; clamping it"
+        );
+        max_secs
+    } else {
+        raw_cap_secs
+    };
+    let raw_idle_secs = stored_idle_secs.unwrap_or(assistant.turn_idle_timeout_secs);
+    let idle_secs = if raw_idle_secs > max_secs {
+        tracing::warn!(
+            %harness_name,
+            idle_secs = raw_idle_secs,
+            max_secs,
+            "per-harness turn idle timeout exceeds maximum; clamping it"
+        );
+        max_secs
+    } else {
+        raw_idle_secs
+    };
     let idle_secs = if idle_secs > cap_secs {
         tracing::warn!(
             %harness_name,
@@ -1169,6 +1192,19 @@ has_password=true
         let (idle, cap) = resolve_turn_timeouts("agy", None, Some(300), &assistant);
         assert_eq!(idle, Duration::from_secs(300));
         assert_eq!(cap, Duration::from_secs(300));
+        // Values above MAX_TTL_SECS (e.g. legacy SQLite rows) are clamped.
+        let max_secs = scomp_storage::MAX_TTL_SECS;
+        let (idle, cap) = resolve_turn_timeouts(
+            "agy",
+            Some(max_secs + 100),
+            Some(max_secs + 500),
+            &assistant,
+        );
+        assert_eq!(idle, Duration::from_secs(max_secs));
+        assert_eq!(cap, Duration::from_secs(max_secs));
+        let (idle, cap) = resolve_turn_timeouts("agy", Some(max_secs + 100), Some(900), &assistant);
+        assert_eq!(idle, Duration::from_secs(900));
+        assert_eq!(cap, Duration::from_secs(900));
     }
 
     enum StubLoadResult {

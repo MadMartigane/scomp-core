@@ -483,6 +483,22 @@ fn validate_positive_opt_u64(value: Option<u64>, field: &str) -> Result<Option<u
     Ok(value)
 }
 
+fn validate_bounded_opt_u64(
+    value: Option<u64>,
+    field: &str,
+    max: u64,
+) -> Result<Option<u64>, ApiError> {
+    let value = validate_positive_opt_u64(value, field)?;
+    if let Some(v) = value
+        && v > max
+    {
+        return Err(ApiError::bad_request(format!(
+            "{field} must be at most {max}"
+        )));
+    }
+    Ok(value)
+}
+
 fn validate_positive_opt_u32(value: Option<u32>, field: &str) -> Result<Option<u32>, ApiError> {
     if matches!(value, Some(0)) {
         return Err(ApiError::bad_request(format!("{field} must be at least 1")));
@@ -512,10 +528,16 @@ fn build_harness_input(
     let model = validate_model(fields.model)?;
     let args = normalize_args(fields.args)?;
     let workdir = validate_workdir(base_workdir, fields.workdir)?;
-    let turn_timeout_secs =
-        validate_positive_opt_u64(fields.turn_timeout_secs, "turn_timeout_secs")?;
-    let turn_idle_timeout_secs =
-        validate_positive_opt_u64(fields.turn_idle_timeout_secs, "turn_idle_timeout_secs")?;
+    let turn_timeout_secs = validate_bounded_opt_u64(
+        fields.turn_timeout_secs,
+        "turn_timeout_secs",
+        scomp_storage::MAX_TTL_SECS,
+    )?;
+    let turn_idle_timeout_secs = validate_bounded_opt_u64(
+        fields.turn_idle_timeout_secs,
+        "turn_idle_timeout_secs",
+        scomp_storage::MAX_TTL_SECS,
+    )?;
     // Write-time cross-validation: a request carrying BOTH overrides must keep
     // the idle window within the total cap. Single-sided overrides are accepted
     // and resolved/clamped at runtime (see resolve_turn_timeouts in crates/server-core/src/lib.rs).

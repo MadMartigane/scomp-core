@@ -38,15 +38,51 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_CHANNEL_CAPACITY: usize = 256;
 const MAX_REPLAYED_ITEMS: usize = 10_000;
 const MAX_REPLAYED_BYTES: usize = 10 * 1024 * 1024;
+/// Upper bound on any single sleep delay added to a `tokio::time::Instant`,
+/// matching Tokio's internal `safe_delay` limit so extreme durations cannot
+/// overflow or panic timer registration.
+const MAX_SAFE_DELAY: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+fn add_deadline(base: tokio::time::Instant, duration: Duration) -> tokio::time::Instant {
+    let capped = duration.min(MAX_SAFE_DELAY);
+    base.checked_add(capped).unwrap_or(base)
+}
+
+/// Lock-free timestamp tracker for signs of life during a turn or session load.
+///
+/// Stores `elapsed_nanos + 1` relative to `start`, where `0` means no activity
+/// has been observed yet and `1` means activity occurred at `t = 0ns` (so
+/// events emitted at the start instant under paused time are not missed).
+struct ActivityMark {
+    start: tokio::time::Instant,
+    last_elapsed_nanos: AtomicU64,
+}
+
+impl ActivityMark {
+    fn new(start: tokio::time::Instant) -> Self {
+        Self {
+            start,
+            last_elapsed_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn mark(&self) {
+        let elapsed = tokio::time::Instant::now().duration_since(self.start);
+        let nanos = u64::try_from(elapsed.as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        self.last_elapsed_nanos.fetch_max(nanos, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 enum SessionSink {
     Turn {
         sender: Sender<SessionUpdate>,
         /// Sign-of-life marker for the turn's idle deadline. `route_update`
-        /// increments it before every `try_send`, so updates dropped on
+        /// marks it before every `try_send`, so updates dropped on
         /// channel saturation still count as activity.
-        activity: Arc<AtomicU64>,
+        activity: Arc<ActivityMark>,
     },
     Replay(Arc<ReplaySink>),
 }
@@ -56,20 +92,20 @@ struct ReplaySink {
     failed: Notify,
     /// Sign-of-life marker for the `session/load` idle deadline: every
     /// replayed update advances it.
-    activity: AtomicU64,
+    activity: ActivityMark,
 }
 
 impl ReplaySink {
-    fn new() -> Self {
+    fn new(start: tokio::time::Instant) -> Self {
         Self {
             buffer: Mutex::new(Ok(ReplayBuffer::default())),
             failed: Notify::new(),
-            activity: AtomicU64::new(0),
+            activity: ActivityMark::new(start),
         }
     }
 
     fn record(&self, update: &SessionUpdate) {
-        let _ = self.activity.fetch_add(1, Ordering::Relaxed);
+        self.activity.mark();
         let mut guard = match self.buffer.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -107,36 +143,63 @@ struct TurnDeadlines {
     cap_sleep: Pin<Box<Sleep>>,
     idle: Duration,
     cap: Duration,
-    last_activity: u64,
+    last_activity_raw: u64,
 }
 
 impl TurnDeadlines {
-    fn new(idle: Duration, cap: Duration) -> Self {
-        // A single `now` keeps the two deadlines exactly equal when
-        // `idle == cap`, so both sleeps fire in the same timer-wheel pass and
-        // the cap-dominance rule below applies deterministically.
-        let now = tokio::time::Instant::now();
+    fn new(start: tokio::time::Instant, idle: Duration, cap: Duration) -> Self {
+        // Sharing `start` with `ActivityMark` keeps the two deadlines exactly
+        // equal when `idle == cap` (so the cap-dominance rule applies
+        // deterministically) and keeps elapsed timestamps drift-free.
         Self {
-            idle_sleep: Box::pin(tokio::time::sleep_until(now + idle)),
-            cap_sleep: Box::pin(tokio::time::sleep_until(now + cap)),
+            idle_sleep: Box::pin(tokio::time::sleep_until(add_deadline(start, idle))),
+            cap_sleep: Box::pin(tokio::time::sleep_until(add_deadline(start, cap))),
             idle,
             cap,
-            last_activity: 0,
+            last_activity_raw: 0,
         }
     }
 
-    /// Rearms the idle sleep when the activity marker advanced since the last
-    /// poll. Returns `true` when the idle deadline was rearmed.
-    fn poll_activity(&mut self, activity: &AtomicU64) -> bool {
-        let current = activity.load(Ordering::Relaxed);
-        if current == self.last_activity {
+    /// Rearms the idle sleep from the timestamp of the latest recorded sign of
+    /// life when it advanced since the last poll. Returns `true` when the idle
+    /// deadline was rearmed.
+    fn poll_activity(&mut self, activity: &ActivityMark) -> bool {
+        let raw = activity.last_elapsed_nanos.load(Ordering::Relaxed);
+        if raw == 0 || raw == self.last_activity_raw {
             return false;
         }
-        self.last_activity = current;
-        self.idle_sleep
-            .as_mut()
-            .reset(tokio::time::Instant::now() + self.idle);
+        let event_at = add_deadline(activity.start, Duration::from_nanos(raw - 1));
+        let next = add_deadline(event_at, self.idle);
+        self.last_activity_raw = raw;
+        if next <= tokio::time::Instant::now() {
+            return false;
+        }
+        self.idle_sleep.as_mut().reset(next);
         true
+    }
+
+    /// Waits until either the idle window expires without further activity or
+    /// the absolute cap expires. Cancel-safe because both sleeps live inside
+    /// `self`.
+    async fn wait(&mut self, activity: &ActivityMark) -> TimeoutCause {
+        self.poll_activity(activity);
+        loop {
+            tokio::select! {
+                () = self.idle_sleep.as_mut() => {
+                    // Boundary-race guard: the marker may have advanced between
+                    // the last poll and the idle expiry; rearm instead of erroring.
+                    if self.poll_activity(activity) {
+                        continue;
+                    }
+                    // Simultaneous expiry (idle == cap): report the cap cause
+                    // deterministically, no matter which arm `select!` picked.
+                    return self.idle_timeout_cause();
+                }
+                () = self.cap_sleep.as_mut() => {
+                    return TimeoutCause::Cap;
+                }
+            }
+        }
     }
 
     /// Seconds of the deadline selected by `cause` (idle or cap).
@@ -499,9 +562,10 @@ impl AcpHarness {
             .await?;
 
         let (updates_tx, mut updates) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
+        let start = tokio::time::Instant::now();
         // Sign of life for the idle deadline: every routed session update
         // advances it, including updates dropped on channel saturation.
-        let activity = Arc::new(AtomicU64::new(0));
+        let activity = Arc::new(ActivityMark::new(start));
         let mut turn_guard = TurnGuard::register(
             Arc::clone(&self.sinks),
             connection.clone(),
@@ -517,12 +581,14 @@ impl AcpHarness {
             ))
             .block_task();
         tokio::pin!(prompt);
-        let mut deadlines =
-            TurnDeadlines::new(self.config.turn_idle_timeout, self.config.turn_cap_timeout);
+        let mut deadlines = TurnDeadlines::new(
+            start,
+            self.config.turn_idle_timeout,
+            self.config.turn_cap_timeout,
+        );
 
         let mut answer = String::new();
         let stop_reason = loop {
-            deadlines.poll_activity(&activity);
             tokio::select! {
                 response = &mut prompt => {
                     turn_guard.completed();
@@ -530,25 +596,12 @@ impl AcpHarness {
                 }
                 Some(update) = updates.recv() => {
                     // The update already advanced the marker pre-send; the next
-                    // iteration's `poll_activity` rearms the idle sleep.
+                    // iteration's `deadlines.wait` polls and rearms if needed.
                     record_update(&update, &mut answer, &progress);
                 }
-                () = deadlines.idle_sleep.as_mut() => {
-                    // Boundary-race guard: the marker may have advanced between
-                    // the last poll and the idle expiry; rearm instead of erroring.
-                    if deadlines.poll_activity(&activity) {
-                        continue;
-                    }
-                    // Simultaneous expiry (idle == cap): report the cap cause
-                    // deterministically, no matter which arm `select!` picked.
-                    let cause = deadlines.idle_timeout_cause();
+                cause = deadlines.wait(&activity) => {
                     return Err(turn_guard
                         .timeout_error(&mut prompt, &deadlines, cause)
-                        .await);
-                }
-                () = deadlines.cap_sleep.as_mut() => {
-                    return Err(turn_guard
-                        .timeout_error(&mut prompt, &deadlines, TimeoutCause::Cap)
                         .await);
                 }
             }
@@ -577,7 +630,8 @@ impl AcpHarness {
             return Err(HarnessError::LoadUnsupported);
         }
 
-        let replay_sink = Arc::new(ReplaySink::new());
+        let start = tokio::time::Instant::now();
+        let replay_sink = Arc::new(ReplaySink::new(start));
         let mut turn_guard = TurnGuard::register_replay(
             Arc::clone(&self.sinks),
             connection.clone(),
@@ -592,54 +646,40 @@ impl AcpHarness {
             )
             .block_task();
         tokio::pin!(load);
-        let mut deadlines =
-            TurnDeadlines::new(self.config.turn_idle_timeout, self.config.turn_cap_timeout);
+        let mut deadlines = TurnDeadlines::new(
+            start,
+            self.config.turn_idle_timeout,
+            self.config.turn_cap_timeout,
+        );
         let replay_failed = replay_sink.failed.notified();
         tokio::pin!(replay_failed);
 
-        let config_options = loop {
-            deadlines.poll_activity(&replay_sink.activity);
-            tokio::select! {
-                result = &mut load => {
-                    match result {
-                        Ok(response) => break response.config_options,
-                        Err(error) => {
-                            if connection.termination().is_some() {
-                                self.recycle_connection(generation).await;
-                            }
-                            return Err(protocol_error(error));
+        let config_options = tokio::select! {
+            result = &mut load => {
+                match result {
+                    Ok(response) => response.config_options,
+                    Err(error) => {
+                        if connection.termination().is_some() {
+                            self.recycle_connection(generation).await;
                         }
+                        return Err(protocol_error(error));
                     }
                 }
-                () = &mut replay_failed => {
-                    turn_guard.detach_sink();
-                    self.recycle_connection(generation).await;
-                    let Err(error) = replay_sink.take() else {
-                        return Err(HarnessError::Protocol(
-                            "replay failure signaled without error".to_owned(),
-                        ));
-                    };
-                    return Err(error);
-                }
-                () = deadlines.idle_sleep.as_mut() => {
-                    // Boundary-race guard: replayed updates may have advanced
-                    // the marker between the last poll and the idle expiry;
-                    // rearm instead of erroring.
-                    if deadlines.poll_activity(&replay_sink.activity) {
-                        continue;
-                    }
-                    // Simultaneous expiry (idle == cap): report the cap cause
-                    // deterministically, no matter which arm `select!` picked.
-                    let cause = deadlines.idle_timeout_cause();
-                    return Err(self
-                        .load_timeout_error(&deadlines, generation, cause)
-                        .await);
-                }
-                () = deadlines.cap_sleep.as_mut() => {
-                    return Err(self
-                        .load_timeout_error(&deadlines, generation, TimeoutCause::Cap)
-                        .await);
-                }
+            }
+            () = &mut replay_failed => {
+                turn_guard.detach_sink();
+                self.recycle_connection(generation).await;
+                let Err(error) = replay_sink.take() else {
+                    return Err(HarnessError::Protocol(
+                        "replay failure signaled without error".to_owned(),
+                    ));
+                };
+                return Err(error);
+            }
+            cause = deadlines.wait(&replay_sink.activity) => {
+                return Err(self
+                    .load_timeout_error(&deadlines, generation, cause)
+                    .await);
             }
         };
         turn_guard.detach_sink();
@@ -797,7 +837,7 @@ impl TurnGuard {
         connection: ConnectionTo<Agent>,
         session_id: SessionId,
         sink: Sender<SessionUpdate>,
-        activity: Arc<AtomicU64>,
+        activity: Arc<ActivityMark>,
     ) -> Result<Self, HarnessError> {
         Self::register_sink(
             sinks,
@@ -926,7 +966,7 @@ fn route_update(sinks: &Sinks, notification: SessionNotification) {
             SessionSink::Turn { sender, activity } => {
                 // Every routed update is a sign of life, including updates
                 // dropped because the channel is full.
-                let _ = activity.fetch_add(1, Ordering::Relaxed);
+                activity.mark();
                 if let Err(TrySendError::Full(_)) = sender.try_send(notification.update) {
                     tracing::warn!(
                         session_id = %notification.session_id,
@@ -1407,7 +1447,7 @@ mod tests {
         use agent_client_protocol::v1::schema::ToolCall;
 
         let sid = SessionId::new("replay-burst");
-        let replay_sink = Arc::new(ReplaySink::new());
+        let replay_sink = Arc::new(ReplaySink::new(tokio::time::Instant::now()));
         let sinks: Sinks = Arc::default();
         sinks
             .lock()
@@ -1431,7 +1471,7 @@ mod tests {
     async fn replay_sink_latches_first_error_and_notifies() {
         use agent_client_protocol::v1::schema::ContentChunk;
 
-        let replay_sink = Arc::new(ReplaySink::new());
+        let replay_sink = Arc::new(ReplaySink::new(tokio::time::Instant::now()));
         let notified = replay_sink.failed.notified();
         tokio::pin!(notified);
 
@@ -1472,8 +1512,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_deadline_fires_after_exactly_the_idle_duration() {
-        let activity = AtomicU64::new(0);
-        let mut deadlines = TurnDeadlines::new(Duration::from_secs(5), Duration::from_secs(30));
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let mut deadlines =
+            TurnDeadlines::new(start, Duration::from_secs(5), Duration::from_secs(30));
         assert!(!deadlines.poll_activity(&activity), "no sign of life yet");
 
         tokio::time::advance(Duration::from_secs(4)).await;
@@ -1499,14 +1541,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn activity_rearms_the_idle_deadline() {
-        let activity = AtomicU64::new(0);
-        let mut deadlines = TurnDeadlines::new(Duration::from_secs(5), Duration::from_secs(60));
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let mut deadlines =
+            TurnDeadlines::new(start, Duration::from_secs(5), Duration::from_secs(60));
 
         // A sign of life every 3s (less than the 5s idle window) keeps the
         // turn alive far past the old fixed 5s deadline.
         for step in 0..3 {
             tokio::time::advance(Duration::from_secs(3)).await;
-            let _ = activity.fetch_add(1, Ordering::Relaxed);
+            activity.mark();
             assert!(
                 deadlines.poll_activity(&activity),
                 "step {step} must rearm idle"
@@ -1533,13 +1577,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cap_fires_while_activity_keeps_rearming_idle() {
-        let activity = AtomicU64::new(0);
-        let mut deadlines = TurnDeadlines::new(Duration::from_secs(5), Duration::from_secs(12));
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let mut deadlines =
+            TurnDeadlines::new(start, Duration::from_secs(5), Duration::from_secs(12));
 
         // A sign of life every 2s keeps the idle deadline rearmed past the cap.
         for _ in 0..5 {
             tokio::time::advance(Duration::from_secs(2)).await;
-            let _ = activity.fetch_add(1, Ordering::Relaxed);
+            activity.mark();
             assert!(deadlines.poll_activity(&activity));
         }
         // t = 10s: idle rearmed to 15s, cap at 12s still pending.
@@ -1559,8 +1605,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_expiry_with_advanced_marker_rearms_instead_of_erroring() {
-        let activity = AtomicU64::new(0);
-        let mut deadlines = TurnDeadlines::new(Duration::from_secs(5), Duration::from_secs(60));
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let mut deadlines =
+            TurnDeadlines::new(start, Duration::from_secs(5), Duration::from_secs(60));
         assert!(!deadlines.poll_activity(&activity));
 
         tokio::time::advance(Duration::from_secs(4)).await;
@@ -1570,7 +1618,7 @@ mod tests {
 
         // A sign of life arrives at the boundary, after the last poll: the
         // idle branch re-checks the marker and rearms instead of erroring.
-        let _ = activity.fetch_add(1, Ordering::Relaxed);
+        activity.mark();
         assert!(
             deadlines.poll_activity(&activity),
             "marker advanced, must rearm"
@@ -1588,14 +1636,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn simultaneous_idle_and_cap_expiry_always_reports_cap() {
         // idle == cap: both deadline sleeps expire at the same instant (they
-        // share one construction `now`) and `select!` (unbiased) picks a ready
+        // share one construction `start`) and `select!` (unbiased) picks a ready
         // arm at random. Whatever arm wins, the reported cause must
-        // deterministically be Cap: the cap arm is unconditional, and the idle
-        // arm applies the cap-dominance rule after its marker re-check fails.
-        // Loop to demonstrate determinism across many random picks.
+        // deterministically be Cap via `TurnDeadlines::wait`.
         for _ in 0..100 {
-            let activity = AtomicU64::new(0);
-            let mut deadlines = TurnDeadlines::new(Duration::from_secs(5), Duration::from_secs(5));
+            let start = tokio::time::Instant::now();
+            let activity = ActivityMark::new(start);
+            let mut deadlines =
+                TurnDeadlines::new(start, Duration::from_secs(5), Duration::from_secs(5));
             assert!(!deadlines.poll_activity(&activity));
 
             // Poll both sleeps once so they are registered before time advances.
@@ -1606,19 +1654,8 @@ mod tests {
             assert!(idle_sleep_elapsed(&mut deadlines).await);
             assert!(cap_sleep_elapsed(&mut deadlines).await);
 
-            // Both arms are ready; `select!` picks one at random. Each handler
-            // mirrors the corresponding arm of `ask_inner`/`load_session_inner`.
-            let cause = tokio::select! {
-                () = deadlines.idle_sleep.as_mut() => {
-                    // Idle arm: the marker re-check fails (no activity), then
-                    // the cap-dominance rule applies.
-                    assert!(!deadlines.poll_activity(&activity));
-                    deadlines.idle_timeout_cause()
-                }
-                () = deadlines.cap_sleep.as_mut() => TimeoutCause::Cap,
-            };
             assert_eq!(
-                cause,
+                deadlines.wait(&activity).await,
                 TimeoutCause::Cap,
                 "simultaneous expiry must deterministically report Cap"
             );
@@ -1629,8 +1666,10 @@ mod tests {
     async fn idle_only_expiry_still_reports_idle() {
         // idle < cap: when only the idle deadline has been reached, the cause
         // stays Idle.
-        let activity = AtomicU64::new(0);
-        let mut deadlines = TurnDeadlines::new(Duration::from_secs(5), Duration::from_secs(30));
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let mut deadlines =
+            TurnDeadlines::new(start, Duration::from_secs(5), Duration::from_secs(30));
         assert!(!deadlines.poll_activity(&activity));
         assert!(!idle_sleep_elapsed(&mut deadlines).await);
         assert!(!cap_sleep_elapsed(&mut deadlines).await);
@@ -1639,18 +1678,69 @@ mod tests {
         assert!(idle_sleep_elapsed(&mut deadlines).await);
         assert!(!cap_sleep_elapsed(&mut deadlines).await);
 
-        // No sign of life and the cap deadline not yet reached: Idle.
-        assert!(!deadlines.poll_activity(&activity));
-        assert_eq!(deadlines.idle_timeout_cause(), TimeoutCause::Idle);
+        assert_eq!(deadlines.wait(&activity).await, TimeoutCause::Idle);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn extreme_durations_do_not_panic() {
+        for duration in [Duration::from_secs(i64::MAX as u64), Duration::MAX] {
+            let start = tokio::time::Instant::now();
+            let activity = ActivityMark::new(start);
+            let mut deadlines = TurnDeadlines::new(start, duration, duration);
+            assert!(!idle_sleep_elapsed(&mut deadlines).await);
+            assert!(!cap_sleep_elapsed(&mut deadlines).await);
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            activity.mark();
+            assert!(deadlines.poll_activity(&activity));
+            assert!(!idle_sleep_elapsed(&mut deadlines).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_rearms_from_event_timestamp_not_poll_time() {
+        // A single event at t = 1ms followed by silence must expire at
+        // t = 1ms + idle (not t = 2 * idle when polled at t = idle).
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let idle = Duration::from_secs(5);
+        let mut deadlines = TurnDeadlines::new(start, idle, Duration::from_secs(60));
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        activity.mark();
+
+        // Advance to the original idle deadline without polling in between.
+        tokio::time::advance(idle - Duration::from_millis(1)).await; // t = 5s
+        assert!(deadlines.poll_activity(&activity));
+        assert!(!idle_sleep_elapsed(&mut deadlines).await);
+
+        // Only 1ms remains before t = 5.001s.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            idle_sleep_elapsed(&mut deadlines).await,
+            "idle must expire at 1ms + idle, not 2 * idle"
+        );
+
+        // Activity recorded at t = 0 is still observed and expires at t = idle.
+        let start = tokio::time::Instant::now();
+        let activity = ActivityMark::new(start);
+        let mut deadlines = TurnDeadlines::new(start, idle, Duration::from_secs(60));
+        activity.mark();
+        assert!(deadlines.poll_activity(&activity));
+        tokio::time::advance(idle - Duration::from_millis(1)).await;
+        assert!(!idle_sleep_elapsed(&mut deadlines).await);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(idle_sleep_elapsed(&mut deadlines).await);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn route_update_counts_dropped_updates_as_activity() {
         use agent_client_protocol::v1::schema::ToolCall;
 
         let sid = SessionId::new("saturation");
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
-        let activity = Arc::new(AtomicU64::new(0));
+        let start = tokio::time::Instant::now();
+        let activity = Arc::new(ActivityMark::new(start));
         let sinks: Sinks = Arc::default();
         sinks.lock().unwrap().insert(
             sid.clone(),
@@ -1668,23 +1758,24 @@ mod tests {
         };
 
         // Fill the channel to capacity: every update is delivered and counts.
+        tokio::time::advance(Duration::from_millis(10)).await;
         for index in 0..UPDATE_CHANNEL_CAPACITY {
             route_update(&sinks, notify(index));
         }
-        assert_eq!(
-            activity.load(Ordering::Relaxed),
-            UPDATE_CHANNEL_CAPACITY as u64
-        );
+        let after_fill = activity.last_elapsed_nanos.load(Ordering::Relaxed);
+        assert!(after_fill > 0, "delivered updates must mark activity");
         assert_eq!(rx.len(), UPDATE_CHANNEL_CAPACITY);
 
-        // Route more than the channel can hold: the updates are dropped, but
-        // they still count as signs of life.
+        // Advance time and route more than the channel can hold: the updates
+        // are dropped, but they still advance the activity timestamp.
+        tokio::time::advance(Duration::from_millis(10)).await;
         for index in 0..50 {
             route_update(&sinks, notify(UPDATE_CHANNEL_CAPACITY + index));
         }
-        assert_eq!(
-            activity.load(Ordering::Relaxed),
-            (UPDATE_CHANNEL_CAPACITY + 50) as u64
+        let after_drop = activity.last_elapsed_nanos.load(Ordering::Relaxed);
+        assert!(
+            after_drop > after_fill,
+            "dropped updates must advance activity timestamp"
         );
         assert_eq!(
             rx.len(),
@@ -1693,17 +1784,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn replay_sink_record_advances_activity_marker() {
+    #[tokio::test(start_paused = true)]
+    async fn replay_sink_record_advances_activity_marker() {
         use agent_client_protocol::v1::schema::ContentChunk;
 
-        let sink = ReplaySink::new();
-        assert_eq!(sink.activity.load(Ordering::Relaxed), 0);
+        let start = tokio::time::Instant::now();
+        let sink = ReplaySink::new(start);
+        assert_eq!(sink.activity.last_elapsed_nanos.load(Ordering::Relaxed), 0);
         let update =
             SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from("hello")));
         sink.record(&update);
+        let first = sink.activity.last_elapsed_nanos.load(Ordering::Relaxed);
+        assert!(first > 0, "event at t = 0 must be recorded");
+        tokio::time::advance(Duration::from_millis(5)).await;
         sink.record(&update);
-        assert_eq!(sink.activity.load(Ordering::Relaxed), 2);
+        let second = sink.activity.last_elapsed_nanos.load(Ordering::Relaxed);
+        assert!(second > first, "subsequent event must advance timestamp");
     }
 
     fn status_test_config(command: &str) -> AcpHarnessConfig {

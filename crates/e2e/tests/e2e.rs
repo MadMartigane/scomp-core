@@ -2047,6 +2047,58 @@ async fn acp_load_timeout_resets_connection_without_cancelling() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn acp_load_cap_timeout_resets_connection_while_replaying() {
+    use scomp_acp_bridge::{
+        AcpHarness, AcpHarnessConfig, Harness, HarnessError, PermissionDefault, TimeoutCause,
+    };
+
+    within(async {
+        let dir = TempDir::new().unwrap();
+        let cancel_log = dir.path().join("cancel.log");
+        let harness = AcpHarness::new(AcpHarnessConfig {
+            command: FAKE_AGENT.to_owned(),
+            args: vec![
+                "--load-stream-hang".to_owned(),
+                "--cancel-log".to_owned(),
+                cancel_log.to_string_lossy().into_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            workdir: dir.path().to_path_buf(),
+            turn_idle_timeout: Duration::from_secs(1),
+            turn_cap_timeout: Duration::from_secs(2),
+            permission_default: PermissionDefault::Reject,
+            mcp_servers: Vec::new(),
+            model: None,
+        });
+
+        let started = std::time::Instant::now();
+        let error = harness.load_session("hang".to_owned()).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "replay chunks must rearm the 1s idle deadline until the 2s cap, elapsed={elapsed:?}"
+        );
+        assert!(
+            matches!(
+                error,
+                HarnessError::LoadTimedOut {
+                    cause: TimeoutCause::Cap,
+                    secs: 2
+                }
+            ),
+            "expected cap load timeout, got {error:?}"
+        );
+        assert!(!cancel_log.exists());
+
+        let loaded = harness.load_session("other".to_owned()).await.unwrap();
+        assert_eq!(loaded.session_id, "other");
+        assert!(loaded.items.is_empty());
+        harness.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn acp_harness_exposes_wait_free_runtime_status() {
     use std::sync::Arc;
 
